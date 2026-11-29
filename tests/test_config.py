@@ -6,6 +6,7 @@ TOKEN = "123456:ABCdef-ghiJKL_mnoPQR"
 KEY = "sk-oh-test-key-123456"
 
 
+@pytest.mark.smoke
 def test_loads_required_values():
     cfg = load_config(
         {

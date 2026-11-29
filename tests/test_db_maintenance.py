@@ -1,9 +1,12 @@
 """TASK 04D-15: صيانة تكامل SQLite (فحص سريع، تحسين، checkpoint، وعدم الإسقاط)."""
 import sqlite3
 
+import pytest
+
 from bot.db import Database
 
 
+@pytest.mark.smoke
 def test_quick_and_full_check_pass_on_fresh_db(tmp_path):
     db = Database(str(tmp_path / "t.sqlite3"))
     assert db.quick_check() is True

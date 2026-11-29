@@ -36,6 +36,7 @@ def make_config(tmp_path) -> Config:
     )
 
 
+@pytest.mark.smoke
 def test_build_application_wires_lifecycle_and_state(tmp_path):
     app = build_application(make_config(tmp_path))
     assert callable(app.post_init)

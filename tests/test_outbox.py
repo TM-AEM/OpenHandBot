@@ -84,6 +84,7 @@ def test_claim_does_not_take_unknown_failed_sent(tmp_path):
     assert db.claim_outbox("t") is None
 
 
+@pytest.mark.smoke
 def test_oldest_pending_id(tmp_path):
     db = make_db(tmp_path)
     assert db.oldest_pending_id() is None

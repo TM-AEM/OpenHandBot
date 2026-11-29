@@ -30,6 +30,7 @@ def _env(tmp_path: Path, **extra) -> dict:
 # ---------------------------------------------------------------- python check
 
 
+@pytest.mark.smoke
 def test_check_python_accepts_supported():
     boot.check_python((3, 11, 0))  # لا يرمي
     boot.check_python((3, 13, 5))
@@ -46,6 +47,7 @@ def test_check_python_rejects_old():
 # ---------------------------------------------------------------- happy path
 
 
+@pytest.mark.smoke
 def test_prepare_runtime_first_run_creates_dirs(tmp_path):
     env = _env(tmp_path)
     res = boot.prepare_runtime(env, version_info=(3, 13, 0))
