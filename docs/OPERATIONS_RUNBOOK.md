@@ -197,15 +197,21 @@ python -m pytest -q
     خُد نسخة احتياطية من ملف SQLite (أو استخدم `VACUUM INTO` على نسخة منفصلة) وافحص
     `PRAGMA table_info(conversation_views)` بعد الإقلاع.
 - **الصيانة عند بدء التشغيل (`run_startup_maintenance`):** فحص سريع (`PRAGMA
-  quick_check`) ثم `PRAGMA optimize` + `incremental_vacuum` (لو متاح) + `wal_checkpoint(TRUNCATE)`.
+  quick_check`) ثم `PRAGMA optimize` + `PRAGMA incremental_vacuum` (لو `auto_vacuum`
+  مفعّل) + `wal_checkpoint(TRUNCATE)`. فشل `incremental_vacuum` وحده
+  (`sqlite3.OperationalError` لما `auto_vacuum` مش مفعّل) بيتجاهَل بهدوء جوه `optimize()`
+  — **مش** فشل صيانة. أي `sqlite3.DatabaseError` من `quick_check` **مايتبلعش**:
+  بيتسجّل `ERROR`، والنتيجة `False`، والبوت مايبدأش (مفيش إصلاح تلقائي).
   - لو القاعدة سليمة: البوت يكمل.
   - لو الفحص فشل: **البوت مابيبدأش** — `main.py` يخرج بكود غير صفري (1) قبل أي polling، ومفيش
     workers ولا ادّعاء جاهزية. **مفيش إصلاح/حذف تلقائي** — راجع القاعدة يدويًا. (لو الفشل حصل
     جوه `_post_init` بعد الإقلاع، بيتسجّل `startup_failed` وبيتمنع التشغيل برضه.)
   - لو الصيانة نفسها فشلت (مش حرجة): بيسجّل `WARNING` ويكمل.
-- **الإغلاق النظيف (`app._post_shutdown`):** يوقف الـ workers/المراقب، يقفل عميل httpx،
-  يعمل `wal_checkpoint(TRUNCATE)` تاني، وبعدين `db.close()`. لو الـ checkpoint فشل،
-  بيسجّل `WARNING` ويكمل الإغلاق.
+- **الإغلاق النظيف (`app._post_shutdown`):** بالترتيب — يوقف `outbox_worker` و
+  `creation_worker` و`completion_worker` و`refresh_worker` و`watcher` و`notifier`،
+  يلغي مهام التنظيف (`cancel_cleanup_tasks`)، يقفل عميل httpx (`client.aclose`)،
+  يعمل `db.checkpoint()` (`wal_checkpoint(TRUNCATE)`) تاني، وبعدين `db.close()`.
+  لو الـ checkpoint فشل، بيسجّل `WARNING` ويكمل الإغلاق.
 - **نسخ/استرجاع (مهم):** لأن WAL مفعّل، وقت التشغيل في ملفات `-wal` و`-shm` جنب الملف
   الرئيسي. انسخ **التلاتة مع بعض** وقت توقف البوت (أو بعد checkpoint) عشان تاخد نسخة
   متّسقة. ما تنسخش الملف الرئيسي لوحده وقت التشغيل — ممكن تاخد نسخة ناقصة.
@@ -344,16 +350,24 @@ python -m pytest -q tests/test_watcher.py tests/test_u01_watcher.py
 مرتين **طول ما سجله لسه موجود**. السجل نفسه (`processed_updates`) **محدود الحجم**، فالحماية
 **مش دائمة**. التفاصيل:
 
-**سياسة الاحتفاظ (retention):**
-- الثابت `PROCESSED_UPDATES_KEEP = 50_000` (`bot/handlers.py`). القيمة دي **عدد صفوف
-  محتفظ بيها (retention count)** — مش مدة زمنية، ومش حجم دفعة حذف.
-- التقليم بيحصل **مرة واحدة عند الإقلاع** (`bot/app.py::_post_init`، البند 1.1b) عبر
-  `Database.prune_processed_updates(keep)` (`bot/db.py`).
-- الترتيب المستخدم: **`ORDER BY processed_at DESC, update_id DESC`** ⇒ بيُحتفظ بأحدث
-  `keep` صف، والأقدم بيتحذف.
+**سياسة الاحتفاظ (retention) — واعية بحدّ الإقرار (Stage 3):**
+- الثابت `PROCESSED_UPDATES_KEEP = 50_000` في `bot/handlers.py` (مش على `Database`؛
+  النداء بيستخدم `handlers.PROCESSED_UPDATES_KEEP`). القيمة دي **سقف عدد صفوف** إضافي
+  — مش مدة زمنية، ومش حجم دفعة حذف.
+- التقليم بيحصل **مرة واحدة عند الإقلاع** (`bot/app.py::_post_init`، البند 1.1b):
+  بيقرا الحدّ المحفوظ عبر `db.get_acknowledgment_boundary()` ثم ينادي
+  `db.prune_processed_updates(handlers.PROCESSED_UPDATES_KEEP, boundary)`.
+- القاعدة: بيتشال بس الصفوف `update_id <= boundary` (الحدّ **مونوتوني**، وحلقة الاستطلاع
+  بتستأنف من `boundary+1` ⇒ تيليجرام مش هيعيد تسليمها). الصفوف `> boundary`
+  (**الذيل غير المؤكَّد**) **بتفضل دايمًا**.
+- `keep` سقف إضافي **جوه `<= boundary` بس**: بيسيب أحدث `keep` صف
+  (`ORDER BY processed_at DESC, update_id DESC`) ويشيل الأقدم.
+- `boundary is None` (مفيش حدّ مثبَّت) ⇒ **no-op**: مفيش تقليم بلا حدّ مؤكَّد.
 - لو التقليم فشل، بيتسجّل `WARNING` و**مايمنعش الإقلاع** (مقصود: التقليم غير حرج).
-- **مهم:** الـ 50,000 **مش** «نافذة آمنة لإعادة التسليم». هو مجرد حدّ لحجم السجل؛ أي
-  `update_id` أقدم من آخر 50,000 سجل «معالَج» **مش محميّ** من إعادة التنفيذ.
+- **مهم:** الـ 50,000 مش «نافذة آمنة» بحد ذاته؛ الأمان جاي من **حدّ الإقرار**، مش من
+  العدد. الصفوف فوق الحدّ محمية دايمًا.
+- `update_failures` **مش** بيتقلّم بـ`prune_processed_updates` (الدالة بتحذف من
+  `processed_updates` بس).
 
 **طبيعة الضمان:**
 - `processed_updates` بيوفّر **كشف تكرار دائم للسجلات اللي لسه متخزّنة** (مفتاح أساسي
@@ -361,9 +375,14 @@ python -m pytest -q tests/test_watcher.py tests/test_u01_watcher.py
 - التسجيل الدائم **بيحصل ذرّيًا مع كتابة العملية** في نفس معاملة SQLite (المسارات:
   `add_or_group_outbox`، `add_creation_job`، `consume_one_shot_awaiting`،
   `toggle_notifications_once`) ⇒ إما الاتنين يتكتبوا أو ولا واحد.
-- **بعد ما السجل يتقلّم، الحاجز مابيعرفش الـ `update_id` ده تاني.** لو نفس التحديث اتسلّم
-  تاني بعد كده، **ممكن يعدّي الحاجز وينفّذ عمليته تاني**.
-- يعني الميكانيزم **كشف تكرار محدود (bounded)**، **مش ضمان exactly-once**.
+- الصفوف اللي بتتقلّم هي `<= boundary` **بس**؛ وبما إن حلقة الاستطلاع بتستأنف من
+  `boundary+1`، تيليجرام **مش** هيعيد تسليمها ⇒ الحاجز مش محتاجها. الذيل `> boundary`
+  بيفضل محفوظ دايمًا لحماية إعادة التسليم بعد انهيار.
+- يفضل **مش ضمان exactly-once** خارجي: التسليم الخارجي at-most-once، والاعتماد على
+  صحة الحدّ المونوتوني المحفوظ. الحدّ **مونوتوني بالبناء** (بيتحدّث بس لو القيمة الجديدة
+  أكبر)، فالرجوع لورا مش مسار طبيعي؛ الخطر النظري الوحيد هو تلف القيمة المحفوظة لقيمة
+  **أكبر** من الحقيقي (تعديل يدوي للقاعدة مثلًا) ثم تصحيحها لاحقًا ⇒ ممكن يكون اتقلّم صف
+  لسه قابل لإعادة التسليم. ده قيد نظري ضيّق، مش سلوك متوقع.
 - **استثناء مقصود:** عمليات مابتكتبش سجل تكرار دائم (أوامر، تنقّل، أزرار قراءة،
   `watch:`/`unwatch:`) ⇒ إعادة تسليمها بتعيد التنفيذ عادي (أغلبها idempotent/قابلة
   للتكرار عمدًا). ده **مختلف** عن مسار الحماية العادي اللي بيسجّل `update_id`.
@@ -399,9 +418,12 @@ python -m pytest -q tests/test_watcher.py tests/test_u01_watcher.py
 مفيش طبقة فيهم بتوفّر ضمان «مرة واحدة بالظبط» بشكل مستقل.
 
 **المخاطر والحدود** (بحسب أدلة تحقيق `OHB2-PROCESSED-UPDATES-PRUNING-INVESTIGATION`):
-- تجربة **معزولة داخل الذاكرة** أثبتت إن تقليم سجل بيسمح لنفس `update_id` إنه يعدّي
-  الحاجز الحالي وينفّذ عملية دائمة تاني. التجربة بتثبت **الميكانيزم على مستوى التطبيق**،
-  **مش** إعادة تسليم فعلية من تيليجرام.
+- **تاريخي (قبل Stage 3):** التقليم الأعمى كان ممكن يسمح لنفس `update_id` إنه يعدّي
+  الحاجز لو لسه هيترسل تاني. ده **اتعالج** بالتقليم الواعي بالحدّ.
+- **الوضع الحالي:** الصفوف `<= boundary` مش هتترسل تاني (الحلقة بتستأنف من `boundary+1`)،
+  فتقليمها آمن. الاختبارات: `test_prune_noop_without_boundary`،
+  `test_prune_without_keep_removes_all_at_or_below_boundary`،
+  `test_prune_never_deletes_above_boundary`، `test_prune_keep_window_applies_only_below_boundary`.
 - **إعادة التسليم الفعلية في الإنتاج لسه غير مُثبَتة**، والاحتمالية العملية **منخفضة جدًا**
   في الإعداد الحالي (التقليم عند الإقلاع فقط + استئناف الحدّ الدائم بدل رمي المعلّق).
 - ده **قيد احتفاظ محدود (bounded-retention limitation)**، **مش** دليل على فساد بيانات
@@ -414,8 +436,10 @@ python -m pytest -q tests/test_watcher.py tests/test_u01_watcher.py
 
 **مراجع المصدر:** `bot/handlers.py` (`PROCESSED_UPDATES_KEEP`، `dedupe_update`)،
 `bot/db.py` (`processed_updates`، `update_is_processed`، `_mark_processed_nocommit`،
-`prune_processed_updates`، دوال الكتابة الذرّية)، `bot/app.py` (استدعاء التقليم في
-`_post_init`)، `main.py` (`asyncio.run(run_bot(app))` — حلقة مخصّصة بدل `run_polling`)،
+`acknowledgment_boundary`، `get_acknowledgment_boundary`، `prune_processed_updates`،
+دوال الكتابة الذرّية)، `bot/update_outcomes.py` (`acknowledgment_boundary`)،
+`bot/app.py` (استدعاء التقليم في `_post_init`)، `bot/polling.py` (استئناف من `boundary+1`)،
+`main.py` (`asyncio.run(run_bot(app))` — حلقة مخصّصة بدل `run_polling`)،
 `.venv/.../telegram/ext/_updater.py` (تقدّم `offset`).
 
 ## 8) الفحص والتسوية اليدوية
