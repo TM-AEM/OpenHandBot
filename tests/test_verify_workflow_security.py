@@ -130,6 +130,10 @@ def _ci_errors(ci_text: str) -> list[str]:
         errors.append("ci.yml pull_request trigger missing")
     if "agent/**" in ci_text:
         errors.append("ci.yml now contains agent/** (verify workflow leaked into ci.yml)")
+    if "openhands-workspace" in ci_text:
+        errors.append(
+            "ci.yml now contains openhands-workspace (verify workflow leaked into ci.yml)"
+        )
     if "head_sha" in ci_text:
         errors.append("ci.yml now contains head_sha (verify workflow leaked into ci.yml)")
     return errors
@@ -144,6 +148,8 @@ def validate_workflow(text: str, ci_text: str = CI) -> list[str]:
         errors.append("push trigger missing")
     if "agent/**" not in on_block:
         errors.append("push trigger does not cover agent/**")
+    if "openhands-workspace-*" not in on_block:
+        errors.append("push trigger does not cover openhands-workspace-*")
     if "workflow_dispatch:" not in on_block:
         errors.append("workflow_dispatch missing")
     if "head_sha:" not in on_block:
@@ -216,6 +222,24 @@ def test_push_trigger_covers_agent_branches():
     on_block = _top_block(VERIFY, "on")
     assert "push:" in on_block
     assert "agent/**" in on_block
+
+
+def test_push_trigger_covers_workspace_branches():
+    on_block = _top_block(VERIFY, "on")
+    assert "push:" in on_block
+    assert "openhands-workspace-*" in on_block
+
+
+def test_push_trigger_keeps_agent_and_workspace_patterns():
+    push_block = _top_block(VERIFY, "on").split("push:", 1)[1].split("workflow_dispatch:", 1)[0]
+    assert '"agent/**"' in push_block
+    assert '"openhands-workspace-*"' in push_block
+
+
+def test_workspace_pattern_does_not_leak_into_ci():
+    assert "openhands-workspace" not in CI
+    assert "agent/**" not in CI
+    assert _ci_errors(CI) == []
 
 
 def test_manual_dispatch_accepts_explicit_head_sha():
@@ -334,6 +358,10 @@ def test_ci_workflow_is_not_replaced():
             VERIFY.replace("run: npm run lint", "run: npm run lint && git push", 1),
             "forbidden run command present: git push",
         ),
+        (
+            VERIFY.replace('      - "openhands-workspace-*"\n', "", 1),
+            "push trigger does not cover openhands-workspace-*",
+        ),
     ],
 )
 def test_negative_controls_reject_insecure_workflows(mutated, expected_fragment):
@@ -359,3 +387,9 @@ def test_negative_control_rejects_replaced_ci_workflow():
     mutated_ci = CI + "\n# agent/** head_sha\n"
     errors = validate_workflow(VERIFY, ci_text=mutated_ci)
     assert any("ci.yml now contains" in error for error in errors), errors
+
+
+def test_negative_control_rejects_workspace_leak_into_ci():
+    mutated_ci = CI + "\n# openhands-workspace-*\n"
+    errors = validate_workflow(VERIFY, ci_text=mutated_ci)
+    assert any("openhands-workspace" in error for error in errors), errors

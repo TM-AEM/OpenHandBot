@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - "agent/**"
+      - "openhands-workspace-*"
   workflow_dispatch:
     inputs:
       head_sha:
@@ -88,8 +89,79 @@ jobs:
         run: python -m pip_audit -r requirements-dev.txt
       - name: SAST (bandit)
         run: python -m bandit -r bot/ automation/ tools/ main.py -lll -s B613
-      - name: Tests (pytest)
-        run: python -m pytest -q
+      - name: Tests (pytest, line coverage)
+        run: python -m pytest -q --cov=bot --cov=main --cov-report=term --cov-report=json:coverage.json
+      - name: Coverage ratchet (fail-closed, integer)
+        run: |
+          python - <<'PY'
+          # --- coverage-ratchet-begin ---
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          coverage_path = Path(os.environ.get("COVERAGE_JSON", "coverage.json"))
+          baseline_path = Path(os.environ.get("COVERAGE_BASELINE", "docs/quality/COVERAGE-BASELINE.md"))
+          version = f"{sys.version_info.major}.{sys.version_info.minor}"
+          marker = re.compile(
+              r"<!--\s*coverage-ratchet:\s*python=(\d+\.\d+)\s+covered=(\d+)\s+total=(\d+)\s*-->"
+          )
+
+
+          def abort(message):
+              print(f"coverage-ratchet: ERROR: {message}", file=sys.stderr)
+              raise SystemExit(2)
+
+
+          if not baseline_path.is_file():
+              abort(f"baseline file not found: {baseline_path}")
+          try:
+              baseline_text = baseline_path.read_text(encoding="utf-8")
+          except (OSError, UnicodeDecodeError) as exc:
+              abort(f"baseline unreadable: {exc}")
+          rows = marker.findall(baseline_text)
+          if not rows:
+              abort(f"no coverage-ratchet markers in {baseline_path}")
+          selected = [(int(covered), int(total)) for name, covered, total in rows if name == version]
+          if len(selected) != 1:
+              abort(f"expected one baseline row for Python {version}, found {len(selected)}")
+          baseline_covered, baseline_total = selected[0]
+          if baseline_total <= 0 or not 0 <= baseline_covered <= baseline_total:
+              abort(f"invalid baseline for Python {version}: {baseline_covered}/{baseline_total}")
+
+          if not coverage_path.is_file():
+              abort(f"coverage json not found: {coverage_path}")
+          try:
+              payload = json.loads(coverage_path.read_text(encoding="utf-8"))
+          except (OSError, ValueError) as exc:
+              abort(f"coverage json unreadable or invalid: {exc}")
+          totals = payload.get("totals") if isinstance(payload, dict) else None
+          if not isinstance(totals, dict):
+              abort("coverage json has no totals object")
+          current_covered = totals.get("covered_lines")
+          current_total = totals.get("num_statements")
+          for field, value in (("covered_lines", current_covered), ("num_statements", current_total)):
+              if isinstance(value, bool) or not isinstance(value, int):
+                  abort(f"coverage json {field} must be an integer, got {value!r}")
+          if current_total <= 0 or not 0 <= current_covered <= current_total:
+              abort(f"invalid coverage totals: {current_covered}/{current_total}")
+
+          baseline_bp = baseline_covered * 10000 // baseline_total
+          current_bp = current_covered * 10000 // current_total
+          print(
+              f"coverage-ratchet: python={version} baseline={baseline_covered}/{baseline_total} "
+              f"({baseline_bp} bp) current={current_covered}/{current_total} ({current_bp} bp)"
+          )
+          if current_covered * baseline_total < baseline_covered * current_total:
+              print(
+                  f"coverage-ratchet: FAIL regression below baseline ({current_bp} bp < {baseline_bp} bp)",
+                  file=sys.stderr,
+              )
+              raise SystemExit(1)
+          print("coverage-ratchet: PASS (non-decreasing)")
+          # --- coverage-ratchet-end ---
+          PY
 
   frontend:
     name: Frontend tests (Node)
