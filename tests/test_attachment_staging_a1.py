@@ -11,6 +11,7 @@ import os
 import re
 import sqlite3
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
@@ -421,5 +422,5 @@ def test_a0_owner_scope_unchanged(tmp_path):
 def test_gitignore_ignores_staging_dir(tmp_path):
     # القاعدة موجودة في .gitignore الفعلي للمستودع.
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    text = open(os.path.join(repo_root, ".gitignore"), encoding="utf-8").read()
+    text = Path(os.path.join(repo_root, ".gitignore")).read_text(encoding="utf-8")
     assert "attachment_staging/" in text

@@ -24,6 +24,7 @@ import asyncio
 import os
 import sqlite3
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
@@ -500,8 +501,9 @@ def test_case18_identity_retention_d33_d34_d35(tmp_path):
     ).fetchone()["c"]
     assert before == 1 and after == 1
     # حارس مصدري: مفيش DELETE/UPDATE على جدول الهوية في وحدة الـ staging.
-    src = open(os.path.join(os.path.dirname(__file__), "..", "bot", "attachments.py"),
-               encoding="utf-8").read()
+    src = Path(
+        os.path.join(os.path.dirname(__file__), "..", "bot", "attachments.py")
+    ).read_text(encoding="utf-8")
     assert "DELETE FROM attachment_message_identity" not in src
     assert "UPDATE attachment_message_identity" not in src
     assert "ON DELETE CASCADE" not in src

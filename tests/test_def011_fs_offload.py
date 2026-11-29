@@ -17,6 +17,7 @@
 import asyncio
 import threading
 from datetime import datetime, timezone
+from pathlib import Path
 
 import anyio
 import pytest
@@ -429,7 +430,7 @@ def test_T11b_no_reservation_ledger_introduced():
     """T-11b: مفيش أي سجل حجز/تحفّظ حصص اتضاف للوحدة."""
     import bot.attachments as att
 
-    src = open(att.__file__, encoding="utf-8").read()
+    src = Path(att.__file__).read_text(encoding="utf-8")
     for banned in ("reserve", "reservation", "release_reservation", "reserved_bytes"):
         assert banned not in src, f"ظهر عنصر سجل حجز ممنوع: {banned}"
 
@@ -438,7 +439,7 @@ def test_T12_schema_table_count_unchanged():
     """T-12: عدد الجداول 27 — R2/R5/R6 أضافوا جداول المراجعة، والتحديث التلقائي جدول عرض."""
     import bot.db as dbmod
 
-    src = open(dbmod.__file__, encoding="utf-8").read()
+    src = Path(dbmod.__file__).read_text(encoding="utf-8")
     import re
 
     tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS ([a-z_]+)", src))

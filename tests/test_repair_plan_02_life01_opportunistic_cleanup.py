@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import os
 from datetime import datetime, timezone
+from pathlib import Path
 
 from bot import attachments
 from bot.attachments import (
@@ -376,7 +377,7 @@ def test_sweeper_introduces_no_worker_task_or_connection(tmp_path):
 
 
 def test_attachments_module_has_no_asyncio_or_task():
-    src = open(attachments.__file__, encoding="utf-8").read()
+    src = Path(attachments.__file__).read_text(encoding="utf-8")
     assert "asyncio" not in src
     assert "create_task" not in src
 
