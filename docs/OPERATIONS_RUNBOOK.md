@@ -268,8 +268,15 @@ python -m bandit -r bot/ automation/ tools/ main.py -lll -s B613  # SAST: مفي
 python -m pytest -q                                        # كل الاختبارات لازم تعدّي
 ```
 
-- نفس الخطوات بتشتغل تلقائيًا في CI على `push`/`pull_request` لـ `main`، على
-  **Python 3.11 و3.13** (وظيفتان: «Tests & lint» للـ Python + «Frontend tests (Node)»).
+- نفس الخطوات بتشتغل تلقائيًا في GitHub Actions:
+  - `.github/workflows/ci.yml` — `push`/`pull_request` على `main` فقط، على
+    **Python 3.11 و3.13** (وظيفتان: «Tests & lint» + «Frontend tests (Node)»).
+  - `.github/workflows/verify.yml` — `push` على `agent/**` و`openhands-workspace-*`،
+    ويدويًا عبر `workflow_dispatch` بمدخل `head_sha` (SHA كامل 40 حرفًا)؛ نفس فحوص
+    Python/الواجهة، مع وظيفة `validate` تتحقق من الـ SHA المطلوب والمُستخرَج.
+- مفيش مهلة لكل اختبار: `pytest-timeout` مش مثبَّت و`pytest.ini` مافيهوش `timeout`؛
+  أي hang بيتحدّد بس بمهلة وظيفة CI. التحذيرات بتُسجَّل ولا تفشّل البوابة. (تفاصيل في
+  `docs/REGRESSION_GATE.md`.)
 - `pyflakes` بقى يغطّي `automation/` كمان (فحص ثابت AST، مش استيراد/تنفيذ ⇒ مفيش تشغيل
   لأتمتة/autopush). `pip-audit` و`bandit` اتضافوا في OHB2-PHASE1E، و`bandit` كمان بقى
   يغطّي `automation/` (AUD-07) — نفس سياسة الفشل عند أي نتيجة عالية الخطورة.

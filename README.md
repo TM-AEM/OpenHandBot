@@ -123,9 +123,16 @@ node --test tests/frontend/*.test.js                       # اختبارات ا
 بوابة الانحدار الكاملة (فحص ثابت + SCA + SAST + اختبارات) في `docs/REGRESSION_GATE.md`،
 وبتشتغل تلقائيًا في CI.
 
-CI (`.github/workflows/`) بيشتغل على `push`/`pull_request` على `main` بـ Python **3.11** و**3.13**
-(مصفوفة)، وبيشغّل نفس الفحوص (`pyflakes` على كل وحدات المشروع + `pip-audit` + `bandit` +
-`pytest`)، بالإضافة لوظيفة اختبارات الواجهة على Node.
+مفيش مهلة لكل اختبار (`pytest-timeout` مش مثبَّت و`pytest.ini` مافيهوش `timeout`)، وأي hang
+بيتحدّد بس بمهلة وظيفة CI؛ والتحذيرات بتُسجَّل ولا تفشّل البوابة. التفاصيل في
+`docs/REGRESSION_GATE.md` §«مهلة الاختبارات وسياسة التحذيرات».
+
+CI في `.github/workflows/` فيه سير عملين:
+- `ci.yml` — على `push`/`pull_request` لـ `main` بـ Python **3.11** و**3.13** (مصفوفة)،
+  وبيشغّل نفس الفحوص (`pyflakes` على كل وحدات المشروع + `pip-audit` + `bandit` + `pytest`)،
+  بالإضافة لوظيفة اختبارات الواجهة على Node.
+- `verify.yml` — على `push` للفروع `agent/**` و`openhands-workspace-*`، وكمان يدويًا عبر
+  `workflow_dispatch` بمدخل `head_sha` (SHA كامل 40 حرفًا)، بنفس فحوص Python/الواجهة.
 
 ## الاستضافة والنشر — الحالة الراهنة (Enzonic)
 
