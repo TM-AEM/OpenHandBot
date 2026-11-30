@@ -124,30 +124,6 @@ MUTATIONS: list[dict] = [
                    "tests/test_batch_c_integration.py::test_prompt_cross_owner_denied_creates_no_row_and_no_protected_fetch"],
     },
     {
-        "id": "M10",
-        "target": "Bypass Telegram reply_prompt authorization",
-        "file": "bot/handlers.py",
-        "old": (
-            "    conv, message = await _authorized_conversation(\n"
-            '        context.bot_data["client"], context, conversation_id\n'
-            "    )\n"
-            "    if conv is None:\n"
-            "        await _safe_edit(q, message)\n"
-            "        return\n"
-            '    db.set_awaiting(update.effective_user.id, conversation_id, "reply")'
-        ),
-        "new": (
-            "    conv, message = await _authorized_conversation(\n"
-            '        context.bot_data["client"], context, conversation_id\n'
-            "    )\n"
-            "    # M10 mutation: reply_prompt authorization bypassed\n"
-            '    db.set_awaiting(update.effective_user.id, conversation_id, "reply")'
-        ),
-        "detect": ["pytest",
-                   "tests/test_b06_file_routing.py::test_reply_prompt_other_owner_denied_no_awaiting",
-                   "tests/test_batch_c_integration.py::test_telegram_reply_prompt_denied_sets_no_awaiting_and_no_upstream"],
-    },
-    {
         "id": "M11",
         "target": "Weaken file allowlist or path validation",
         "file": "bot/files.py",

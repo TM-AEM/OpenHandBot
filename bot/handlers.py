@@ -2503,45 +2503,6 @@ async def browse_back(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     mark_explicitly_ignored(update, context)
 
 
-async def reply_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    q = update.callback_query
-    await _invalidate_refresh_target(update, context)
-    await _safe_answer(q)
-    if not _allowed(update, context.bot_data["config"]):
-        # OHB2-MANUAL-POLLING-HANDLER-OUTCOME: رفض تفويض مقصود ⇒ نتيجة صريحة.
-        _authorization_ignored(update, context)
-        return
-    conversation_id = q.data.split(":", 1)[1]
-    db = context.bot_data["db"]
-    # OHB2-09-A2-02/B2-06-04: تفويض ملكية الشات **قبل** أي توجيه لبرومت — نفس عقد
-    # باقي مسارات الشات (ملفات/حالة/تفاصيل). كده مايتفتحش توجيه برومت لشات
-    # مش مملوك (فشل مغلق عند غياب/عدم تطابق المالك).
-    conv, status, message, auth_exc = await _authorized_conversation_status(
-        context.bot_data["client"], context, conversation_id
-    )
-    if conv is None:
-        await _safe_edit(q, message)
-        # OHB2-WP-03 (DEF-004): الفشل التشغيلي (5xx/429/بلا كود) ⇒ `failed_transient`
-        # غير مؤهّل؛ الرفض النهائي المتوقّع ⇒ تجاهل صريح مؤهّل.
-        if status is FileStatus.UPSTREAM_ERROR and not _is_expected_upstream_rejection(auth_exc):
-            mark_operational_failure(update, context, "reply_prompt_upstream_failure")
-            return
-        mark_explicitly_ignored(update, context)
-        return
-    db.set_awaiting_and_record_outcome(
-        update.effective_user.id, conversation_id, "reply",
-        _update_id(update), outbox.now_iso(), update_outcomes.DURABLE_COMPLETED,
-        last_accessed_conversation_id=conversation_id,
-    )
-    await _safe_edit(
-        q,
-        "ابعت البرومت اللي عايز تبعته للشات ده دلوقتي.",
-        reply_markup=kb.conversation_actions(
-            conversation_id, files_cb=_files_open_cb(context, conversation_id)
-        ),
-    )
-
-
 # OHB2-UNSUPPORTED-FILE-SAFE-REJECTION: رسالة الرفض الوحيدة للمرفقات غير المدعومة.
 # نص ثابت عربي، **ما بيوعدش** بحفظ/طابور/تسليم، وبيوجّه المستخدم للنص العادي. نسخة
 # منفصلة تُستخدم فقط لو استقبال المستندات مفعّل صراحةً (OD-03) — من غير ما نوعد

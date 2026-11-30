@@ -51,7 +51,7 @@ def test_core_actions_remain_available_in_menu_and_conversation():
     menu = _callbacks(kb.main_menu())
     assert "list:0" in menu and "newchat" in menu  # العمليات الأساسية ظاهرة
     convo = _callbacks(kb.conversation_actions("c1"))
-    for cb in ("reply:c1", "status:c1", "list:0"):
+    for cb in ("status:c1", "list:0"):
         assert cb in convo
     assert "open:c1" not in convo
     assert "cancelroute" not in convo
@@ -75,7 +75,7 @@ def test_app_registers_deferred_handlers_when_restored(tmp_path):
     for prefix in (r"^files:", r"^file:", r"^cost:", r"^watch:", r"^unwatch:", r"^watched:"):
         assert prefix in pats, prefix
     # الأساسيات لسه متسجّلة.
-    for prefix in (r"^list:", r"^open:", r"^reply:", r"^status:", r"^newchat$"):
+    for prefix in (r"^list:", r"^open:", r"^status:", r"^newchat$"):
         assert prefix in pats, prefix
 
 

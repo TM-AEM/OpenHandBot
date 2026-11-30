@@ -180,7 +180,6 @@ _CALLERS = [
     ("watch", h.watch_conversation, "watch:A"),
     ("delete_prompt", h.delete_conversation_prompt, "delete:A"),
     ("delete_confirm", h.delete_conversation_confirm, "deleteok:A"),
-    ("reply_prompt", h.reply_prompt, "reply:A"),
 ]
 
 
@@ -211,13 +210,6 @@ def test_identity_upstream_does_not_permit_watch(tmp_path):
     ctx.bot = RecBot()
     asyncio.run(h.watch_conversation(_t55_cb_update(CQ("watch:A")), ctx))
     assert ctx.bot_data["db"].list_watched() == []
-
-
-def test_identity_upstream_does_not_permit_reply_prompt(tmp_path):
-    ctx = make_context(1, tmp_path, client=IdentityUpstreamClient(CONV55))
-    ctx.bot = RecBot()
-    asyncio.run(h.reply_prompt(_t55_cb_update(CQ("reply:A")), ctx))
-    assert ctx.bot_data["db"].get_awaiting(1) == (None, None)
 
 
 def test_list_files_identity_upstream_not_shown_as_unauthorized(tmp_path):

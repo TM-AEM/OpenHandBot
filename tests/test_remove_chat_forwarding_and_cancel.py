@@ -132,7 +132,7 @@ def test_manual_copy_buttons_remain(tmp_path):
     ]
     assert "copy:A" in callbacks
     assert "txt:A" in callbacks
-    assert "reply:A" in callbacks
+    assert not any(cb.startswith("reply:") for cb in callbacks)
     assert "open:A" not in callbacks
     assert "cancelroute" not in callbacks
 

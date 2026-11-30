@@ -492,13 +492,12 @@ def test_expired_session_401_no_stale_protected_data(tmp_path):
     assert api.convs_calls == 0 and api.files_calls == 0 and api.file_calls == 0
 
 
-# ------- 22) Telegram reply_prompt authz failure → no awaiting, no upstream
-def test_telegram_reply_prompt_denied_sets_no_awaiting_and_no_upstream(tmp_path):
-    """فشل تفويض `reply_prompt` (مالك مختلف) ⇒ مفيش توجيه برومت ومفيش أي نداء محمي.
+# ------- 22) Telegram open authz failure → no destination, no upstream
+def test_telegram_open_denied_sets_no_destination_and_no_upstream(tmp_path):
+    """فشل تفويض `open_conversation` (مالك مختلف) ⇒ مفيش هدف توجيه ومفيش أي نداء محمي.
 
-    الحدود: handler البوت → `_authorized_conversation` → عميل الشات. مختلف عن
-    `test_reply_prompt_other_owner_denied_no_awaiting` (بيفحص awaiting بس) — هنا
-    بنثبت كمان إن **مفيش** أي جلب قايمة ملفات/قراءة اتعمل (فشل مغلق قبل أي بيانات).
+    الحدود: handler البوت → `_authorized_conversation` → عميل الشات. بعد إزالة زر الرد،
+    ده مسار اختيار الهدف الوحيد: فشل مغلق قبل أي بيانات.
     """
     import bot.handlers as h
     from tests.test_b06_file_routing import FileFlowClient
@@ -506,10 +505,9 @@ def test_telegram_reply_prompt_denied_sets_no_awaiting_and_no_upstream(tmp_path)
 
     client = FileFlowClient(conv_owner="someone-else")
     ctx = _ctx_with(tmp_path, client)
-    update = _cb_update(1, "prompt:c1")
-    asyncio.run(h.reply_prompt(update, ctx))
-    conv_id, kind = ctx.bot_data["db"].get_awaiting(1)
-    assert conv_id is None and kind is None  # مفيش توجيه برومت
+    update = _cb_update(1, "open:c1")
+    asyncio.run(h.open_conversation(update, ctx))
+    assert ctx.bot_data["db"].get_last_accessed_conversation(1) is None
     assert client.list_calls == 0 and client.read_calls == 0  # مفيش أي قراءة محمية
     assert "مش مسموح" in update.callback_query.edits[-1]
 

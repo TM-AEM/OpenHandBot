@@ -114,12 +114,6 @@ def test_unwatch_conversation_records_durable_completed(tmp_path):
     assert ctx.bot_data["db"].update_outcome(9202) == uo.DURABLE_COMPLETED
 
 
-def test_reply_prompt_records_durable_completed(tmp_path):
-    update, ctx = _cb(tmp_path, DetailClient({"id": "c1", "title": "شات"}), "reply:c1", 9203)
-    asyncio.run(h.reply_prompt(update, ctx))
-    assert ctx.bot_data["db"].update_outcome(9203) == uo.DURABLE_COMPLETED
-
-
 def test_pick_repo_records_durable_completed(tmp_path):
     update, ctx = _cb(tmp_path, DetailClient(None), "pickrepo:7:0", 9204)
     ctx.bot_data["repo_nav"] = {OWNER_ID: {"gen": 7, "names": ["owner/repo"], "query": ""}}

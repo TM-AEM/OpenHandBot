@@ -170,7 +170,6 @@ def build_application(config: Config) -> Application:
     # OHB2-BOT-REPLY-TXT-FILE-BUTTON: تنزيل الرد الكامل كملف .txt (إجراء منفصل عن copy/full).
     app.add_handler(CallbackQueryHandler(handlers.send_reply_txt, pattern=r"^txt:"))
     app.add_handler(CallbackQueryHandler(handlers.show_status, pattern=r"^status:"))
-    app.add_handler(CallbackQueryHandler(handlers.reply_prompt, pattern=r"^reply:"))
     app.add_handler(CallbackQueryHandler(handlers.start_new_chat, pattern=r"^newchat$"))
     app.add_handler(CallbackQueryHandler(handlers.new_chat_no_repo, pattern=r"^norepo$"))
     # OHB2-C7: حذف محلي لشات — تأكيد صريح مطلوب (delete ⇒ prompt، deleteok ⇒ تنفيذ).

@@ -130,7 +130,7 @@ def test_expired_branch_is_atomic_on_outcome_failure(tmp_path, monkeypatch):
 
 
 # ============================================================================
-# 3) ضبط التوجيه + النتيجة ذرّيًّا (NEW-DEF-03): reply_prompt / pick_repo / ...
+# 3) ضبط التوجيه + النتيجة ذرّيًّا (NEW-DEF-03): open_conversation / pick_repo / ...
 # ============================================================================
 def test_set_helper_rolls_back_state_when_outcome_write_fails(tmp_path, monkeypatch):
     """الحاسم: فشل كتابة النتيجة **مايخلّيش** حالة التوجيه مضبوطة (الاتنين يتراجعوا)."""
@@ -152,18 +152,22 @@ def test_set_helper_rolls_back_state_when_outcome_write_fails(tmp_path, monkeypa
     db.close()
 
 
-def test_reply_prompt_is_atomic_on_outcome_failure(tmp_path, monkeypatch):
-    """الحاسم: فشل تسجيل النتيجة في `reply_prompt` **مايسيبش** حالة `reply` مضبوطة.
+def test_open_conversation_is_atomic_on_outcome_failure(tmp_path, monkeypatch):
+    """الحاسم: فشل تسجيل النتيجة في `open_conversation` **مايغيّرش** الهدف المحفوظ.
 
-    على الكود القديم (`set_awaiting` بـcommit مستقل ثم `mark_durable_completed`) كانت
-    الحالة هتفضل مضبوطة بلا نتيجة ⇒ الاختبار يفشل.
+    على الكود القديم (`set_awaiting`/حفظ الهدف بـcommit مستقل ثم `mark_durable_completed`)
+    كان الهدف هيتغيّر بلا نتيجة ⇒ الاختبار يفشل.
     """
-    from tests.test_handlers import DetailClient, _cb_update
+    from tests.test_4b import OpenClient, Q, cb_update
 
-    ctx = make_context(OWNER_ID, tmp_path, client=DetailClient({"id": "c1", "title": "شات"}))
+    ctx = make_context(OWNER_ID, tmp_path)
+    ctx.bot_data["client"] = OpenClient(
+        {"id": "c1", "title": "شات", "execution_status": "finished"}
+    )
     db = ctx.bot_data["db"]
     db.set_awaiting(OWNER_ID, "old", "route", title="t")
-    update = _cb_update(OWNER_ID, "reply:c1")
+    db.set_last_accessed_conversation(OWNER_ID, "old")
+    update = cb_update(Q("open:c1"))
     update.update_id = 5301
 
     def _boom(*_a, **_k):
@@ -171,7 +175,8 @@ def test_reply_prompt_is_atomic_on_outcome_failure(tmp_path, monkeypatch):
 
     monkeypatch.setattr(db, "mark_update_outcome", _boom)
     with pytest.raises(RuntimeError):
-        asyncio.run(h.reply_prompt(update, ctx))
+        asyncio.run(h.open_conversation(update, ctx))
 
     assert db.get_awaiting(OWNER_ID) == ("old", "route")
+    assert db.get_last_accessed_conversation(OWNER_ID) == "old"
     assert db.update_outcome(5301) is None

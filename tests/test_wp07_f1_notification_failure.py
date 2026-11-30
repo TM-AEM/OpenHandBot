@@ -1,7 +1,7 @@
 """OHB2-WP07-F1 — اختبارات انحدار على **فشل إشعار تيليجرام بعد الالتزام المحلي**.
 
 السياق (F-1، قرار المالك: الخيار C): مسارات الاختيار/التوجيه الباقية
-(`reply_prompt`، `repo_search_prompt`، `pick_repo`، `new_chat_no_repo`) بتلتزم بحالة SQLite
+(`repo_search_prompt`، `pick_repo`، `new_chat_no_repo`) بتلتزم بحالة SQLite
 المحلية **مع** نتيجة `durable_completed` في معاملة واحدة (WP-07)، **وبعدين** تبعت
 رسالة/تعدّل رسالة تيليجرام. لو الإرسال فشل، الالتزام المحلي
 والنتيجة **يفضلوا كما هما** (مفيش تراجع/تخفيض/حذف)، والتحديث يفضل **مؤهّلًا للإقرار**
@@ -34,10 +34,7 @@ from bot import update_outcomes as uo
 from bot.db import Database
 from tests.test_duplicate_update_dispatch import (
     CHAT_ID,
-    CID_A,
     OWNER_ID,
-    FakeOpenHands,
-    _conv,
     make_config,
 )
 
@@ -135,18 +132,6 @@ def _assert_f1_preserved(db: Database, update_id: int, *, failure: str) -> None:
 # ============================================================================
 # 1) لكل مسار: فشل الإشعار بعد الالتزام ⇒ durable_completed + مؤهّل + دليل فشل منفصل
 # ============================================================================
-def test_reply_prompt_notification_failure_preserves_commit(tmp_path, monkeypatch):
-    client = FakeOpenHands({CID_A: _conv(CID_A)})
-    app = _build_app(tmp_path, monkeypatch, client=client, edit_exc=TimedOut())
-    db = app.bot_data["db"]
-
-    _drive(app, _cb_update(app, 9003, f"reply:{CID_A}"))
-
-    assert db.get_awaiting(OWNER_ID) == (CID_A, "reply")
-    _assert_f1_preserved(db, 9003, failure=uo.FAILED_TRANSIENT)
-    db.close()
-
-
 def test_repo_search_prompt_notification_failure_preserves_commit(tmp_path, monkeypatch):
     app = _build_app(tmp_path, monkeypatch, edit_exc=TimedOut())
     db = app.bot_data["db"]

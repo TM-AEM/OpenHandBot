@@ -422,8 +422,8 @@ def test_ownership_mismatch_conversation_not_used(tmp_path, monkeypatch):
     foreign = _conv(CID_A, "owner/repo")
     foreign["created_by_user_id"] = "someone-else"
     h = _harness(tmp_path, monkeypatch, FakeOpenHands({CID_A: foreign}))
-    # نفتح الشات عبر callback reply (بيمر بتفويض الملكية) — لازم يترفض.
-    h.process(h.callback_update(9201, f"reply:{CID_A}"))
+    # نفتح الشات عبر callback open (بيمر بتفويض الملكية) — لازم يترفض.
+    h.process(h.callback_update(9201, f"open:{CID_A}"))
     # مفيش توجيه اتفتح، فبرومت لاحق مالوش وجهة.
     h.process(h.text_update(9202, "برومت"))
     h.deliver_pending()

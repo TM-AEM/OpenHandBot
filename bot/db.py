@@ -4974,7 +4974,7 @@ class Database:
     ) -> bool:
         """OHB2-WP-07 (NEW-DEF-03): يضبط حالة انتظار **ويسجّل نتيجة التحديث ذرّيًّا**.
 
-        المسارات اللي بتفتح توجيه (`reply_prompt`/`pick_repo`/`repo_search_prompt`/
+        المسارات اللي بتحدّد توجيه (`open_conversation`/`pick_repo`/`repo_search_prompt`/
         `new_chat_no_repo`) كانت بتعمل `set_awaiting` (commit مستقل) **قبل** تسجيل النتيجة
         (`mark_durable_completed`) — commit تانٍ. عطل بين الكتابتين كان يسيب حالة توجيه
         مضبوطة **بلا** نتيجة ⇒ حجب حدّ الإقرار بلا سبب. هنا الاتنين في **معاملة واحدة**.

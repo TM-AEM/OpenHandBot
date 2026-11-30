@@ -140,7 +140,6 @@ _DISPLAY_SITES = [
     ("watch", h.watch_conversation, "watch:A"),
     ("delete_prompt", h.delete_conversation_prompt, "delete:A"),
     ("delete_confirm", h.delete_conversation_confirm, "deleteok:A"),
-    ("reply_prompt", h.reply_prompt, "reply:A"),
 ]
 
 

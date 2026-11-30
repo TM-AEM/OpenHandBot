@@ -92,8 +92,8 @@ def test_conversations_menu_second_page_has_previous():
 
 def test_conversation_actions_has_new_buttons():
     cbs = _callbacks(kb.conversation_actions("c1"))
-    # الأساسيات (رد/حالة/رجوع) بتفضل ظاهرة؛ زر التحديث وإلغاء التوجيه اتشالوا.
-    for expected in ("reply:c1", "status:c1", "list:0"):
+    # الأساسيات (حالة/رجوع) بتفضل ظاهرة؛ زر الرد والتحديث وإلغاء التوجيه اتشالوا.
+    for expected in ("status:c1", "list:0"):
         assert expected in cbs
     assert "open:c1" not in cbs
     assert "cancelroute" not in cbs

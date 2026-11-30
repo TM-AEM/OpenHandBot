@@ -124,21 +124,6 @@ def test_start_clears_transient_state_but_chat_restores_last_accessed(tmp_path):
     assert ctx.bot_data["db"].get_last_accessed_conversation(OWNER) == "A"
 
 
-def test_reply_selection_updates_last_accessed(tmp_path):
-    ctx = make_context(OWNER, tmp_path)
-    ctx.bot_data["client"] = OpenClient(
-        {"id": "B", "title": "B", "execution_status": "finished"}
-    )
-    update = cb_update(Q("reply:B"))
-    update.update_id = 9001
-
-    asyncio.run(h.reply_prompt(update, ctx))
-
-    assert ctx.bot_data["db"].get_last_accessed_conversation(OWNER) == "B"
-    assert ctx.bot_data["db"].get_awaiting(OWNER) == ("B", "reply")
-    assert ctx.bot_data["db"].update_outcome(9001) == uo.DURABLE_COMPLETED
-
-
 def test_start_behavior_unchanged(tmp_path):
     ctx = make_context(OWNER, tmp_path)
     _open(ctx, "A")

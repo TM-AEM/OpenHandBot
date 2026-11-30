@@ -114,7 +114,6 @@ def test_navigation_supersedes_claimed_target_delete_and_menu(tmp_path):
         (h.show_status, f"status:{CID}"),
         (h.show_cost, f"cost:{CID}"),
         (h.list_files, f"files:{CID}:0"),
-        (h.reply_prompt, f"reply:{CID}"),
         (h.list_conversations, "list:0"),
     ):
         client = ListClient(exchange=("برومت", "رد"))
