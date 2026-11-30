@@ -1278,15 +1278,21 @@ def test_f02_M1_anyio_fail_after_during_write(tmp_path):
     store._write_to_path = _w
 
     async def run():
-        # نفكّ العامل من داخل الحلقة أثناء التصريف (مش بعد انتهاء المهلة).
-        asyncio.get_running_loop().call_later(0.15, release.set)
+        task = asyncio.ensure_future(
+            store.store_async(**_store_kwargs(item_id="i1"))
+        )
+        # بدء خيط العامل سباق مستقل عن نافذة الإلغاء: ننتظره بمهلة بدء سخية خارج
+        # `fail_after`، وإلا فحِمل الـrunner بيخلي الـ50ms تنتهي قبل ما العامل يبدأ.
+        startup_deadline = asyncio.get_running_loop().time() + _F02_TIMEOUT
+        while not entered.is_set():
+            if asyncio.get_running_loop().time() >= startup_deadline:
+                release.set()  # تحرير العامل فورًا على مسار الفشل (بدل انتظار مهلة الكاتب)
+                raise AssertionError("العامل ما بدأش خلال مهلة البدء")
+            await anyio.sleep(0)
+        # العامل الآن جوّه الكتابة ومحجوب على `release` ⇒ نافذة الإلغاء تبدأ من هنا.
+        asyncio.get_running_loop().call_later(0.5, release.set)
         try:
             with anyio.fail_after(0.05):
-                task = asyncio.ensure_future(
-                    store.store_async(**_store_kwargs(item_id="i1"))
-                )
-                while not entered.is_set():
-                    await anyio.sleep(0)
                 try:
                     await asyncio.wait_for(asyncio.shield(task), timeout=_F02_TIMEOUT)
                     return "completed"

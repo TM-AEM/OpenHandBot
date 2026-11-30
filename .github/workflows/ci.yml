@@ -128,7 +128,7 @@ jobs:
           # --- coverage-ratchet-end ---
           PY
       - name: Upload coverage.json (Python 3.11 diagnostics)
-        # تشخيص فقط: يعمل حتى لو فشلت البوابة، ولا يغيّر نتيجة المهمة.
+        # تشخيص فقط: يعمل حتى لو فشلت البوابة؛ غياب الملف يُحذّر فقط، لكن فشل الرفع يُفشل المهمة (مقايضة مقبولة للحفاظ على منع تعطيل الخطوات عالميًا).
         if: always() && matrix.python-version == '3.11'
         uses: actions/upload-artifact@v4
         with:
@@ -136,7 +136,6 @@ jobs:
           path: coverage.json
           retention-days: 14
           if-no-files-found: warn
-        continue-on-error: true
 
   frontend:
     name: Frontend tests (Node)
