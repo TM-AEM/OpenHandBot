@@ -157,8 +157,18 @@ class TelegramPoller:
 
         بترجّع الحدّ الجديد (أو None). الـ offset بيتقدّم **بس** لو الحدّ طلع قيمة (يعني
         فيه بادئة مؤهّلة)؛ لو أول تحديث غير مؤهّل ⇒ الحدّ مايتقدّمش ⇒ إعادة تسليم.
+
+        **OD-02 Option B:** تحديث اتسجّل له `operator_skipped` نهائيًّا **مايتوزّعش** تاني؛
+        النتيجة المحفوظة بتتقرا في `collect_outcomes` عاديًّا فالحدّ يتقدّم.
         """
         for update in updates:
+            update_id = getattr(update, "update_id", None)
+            if self._is_operator_skipped(update_id):
+                log.info(
+                    "تخطّي إرسال تحديث محسوم بتخطّي مشغّل (%s) — النتيجة محفوظة، الحدّ هيتقدّم.",
+                    update_id,
+                )
+                continue
             await self.dispatch_and_wait(update)
         pairs = self.collect_outcomes(updates)
         new_boundary = self.db.commit_batch_outcomes(pairs, outbox.now_iso())
@@ -171,6 +181,21 @@ class TelegramPoller:
                 getattr(updates[0], "update_id", None),
             )
         return new_boundary
+
+    def _is_operator_skipped(self, update_id) -> bool:
+        """هل التحديث محسوم نهائيًّا بتخطّي مشغّل صريح؟ (قراءة من مصدر الحكم الوحيد).
+
+        بيعيد `True` **فقط** لو النتيجة المتينة `operator_skipped` (قيمة `OPERATOR_SKIPPED`
+        القياسية) — أي فئة تانية (`failed_*`/`rejected_ineligible`/`partial_or_unknown`/None)
+        بترجّع `False` ⇒ الإرسال/إعادة المحاولة زي ما هي.
+
+        سباق متبقٍّ: لو التخطّي اتسجّل **بعد** القراءة دي (مثلًا أمر `/updates_skip N`
+        في نفس الدفعة اللي فيها `N`)، فـ`N` هيتوزّع مرة واحدة في الدورة الحالية؛
+        الحماية تبدأ من الدورة التالية. مفيش ادّعاء حماية داخل نفس الدفعة.
+        """
+        if not isinstance(update_id, int):
+            return False
+        return self.db.update_outcome(update_id) == update_outcomes.OPERATOR_SKIPPED
 
     async def dispatch_and_wait(self, update) -> None:
         """يحطّ التحديث في طابور PTB وينتظر اكتمال معالجته (نجاح أو فشل مُسجَّل)."""

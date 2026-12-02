@@ -1541,15 +1541,15 @@ def test_bot_list_recovers_after_transient_db_failure(tmp_path):
     assert "list_cache" in ctx.bot_data
 
     # فلتر قابل للتحكّم: بيفشل مؤقتًا ثم يتعافى (على نفس كائن القاعدة).
-    real = db.is_deleted
+    real = db.deleted_conversation_ids
     state = {"failing": True}
 
-    def flaky(cid):
+    def flaky():
         if state["failing"]:
             raise RuntimeError("database unavailable")
-        return real(cid)
+        return real()
 
-    db.is_deleted = flaky  # type: ignore[assignment]
+    db.deleted_conversation_ids = flaky  # type: ignore[assignment]
 
     # 1) الفشل: الفلترة تفشل ⇒ رسالة فشل **عامة**، وممنوع «ما فيهاش شاتات» الكاذبة.
     second = _t55_cb_update(CQ("list:0"))
@@ -1579,11 +1579,11 @@ def test_bot_list_permanent_db_error_shows_generic_not_empty(tmp_path):
 
     calls = {"n": 0}
 
-    def permanent(_cid):
+    def permanent():
         calls["n"] += 1
         raise sqlite3.OperationalError("no such table: deleted_conversations")
 
-    db.is_deleted = permanent  # type: ignore[assignment]
+    db.deleted_conversation_ids = permanent  # type: ignore[assignment]
 
     second = _t55_cb_update(CQ("list:0"))
     asyncio.run(h.list_conversations(second, ctx))
@@ -1595,17 +1595,19 @@ def test_bot_list_permanent_db_error_shows_generic_not_empty(tmp_path):
 
 
 def test_bot_without_deleted_no_partial_list_on_late_failure(tmp_path):
-    """فشل بعد نجاح بعض القراءات ⇒ **مفيش** قايمة جزئية؛ الاستثناء ينتشر."""
+    """فشل القراءة ⇒ **مفيش** قايمة جزئية؛ الاستثناء ينتشر.
+
+    OHB2-F03: القراءة بقت دفعية واحدة، فمفيش «نجاح جزئي» ممكن أصلًا — الاختبار
+    بيتأكد إن الفشل الوحيد بيمنع أي نتيجة وبيطلع للمستدعي.
+    """
     items = [{"id": "c1"}, {"id": "c2"}, {"id": "c3"}]
     calls = {"n": 0}
 
-    class _LateFail:
-        def is_deleted_with_retry(self, cid):
+    class _Fail:
+        def deleted_conversation_ids(self):
             calls["n"] += 1
-            if calls["n"] == 3:  # فشل عند العنصر التالت
-                raise RuntimeError("boom")
-            return False
+            raise RuntimeError("boom")
 
     with pytest.raises(RuntimeError, match="boom"):
-        h._without_deleted(_LateFail(), items)
-    assert calls["n"] == 3
+        h._without_deleted(_Fail(), items)
+    assert calls["n"] == 1

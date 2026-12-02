@@ -297,10 +297,10 @@ def test_nav03_exit_db_filter_failure_records_failure_not_ignored(tmp_path):
     db = ctx.bot_data["db"]
     db.set_awaiting(OWNER_ID, "conv-A", "route", title="t")
 
-    def boom(_cid):
+    def boom():
         raise RuntimeError("db down")
 
-    db.is_deleted = boom  # type: ignore[assignment]
+    db.deleted_conversation_ids = boom  # type: ignore[assignment]
 
     update = _cb("list:0", 7605)
     asyncio.run(h.list_conversations(update, ctx))

@@ -969,6 +969,9 @@ def dispatch_and_wait(u):
    بقوا **بند إقلاع صريح** (مش `run_polling`) ⇒ **موافقة**.
 4. **[G] مخطط منفصل:** `ack_offset_submitted`/`ack_offset_confirmed` (§18.1) وعلم تجاوز
    poison (§18.6) ⇒ **تغييرات مخطط منفصلة تحتاج موافقة**.
+   **→ تحديث الحالة (OHB2-F01):** شقّ «علم تجاوز poison» **اتحسم واتنفّذ** في §v7
+   (`update_resolutions` + `operator_skipped`). شقّ `ack_offset_submitted`/`ack_offset_confirmed`
+   **لسه مؤجّل وغير منفَّذ**. نصّ البند أعلاه محفوظ كسجل تاريخي.
 5. **[G] «تحديث مؤكَّد عند تيليجرام» مستحيل يُعرف بيقين بعد انهيار** (§18.1) — التصميم آمن
    بإعادة الإرسال Idempotent، **بس** مفيش ضمان مطلق.
 
@@ -1181,3 +1184,228 @@ offset يتقدّموا فوقه ⇒ **مفيش إعادة محاولة** بعد
 يتوقّفوا عند أول تحديث عالق (حجب head-of-line) لحد التعافي أو تدخّل مصرَّح به. ده سلوك fail-closed
 **مقصود** (نفس حدّ §22.2/§18.6)، **مش** عيب. لا يوجد مسار تجاوز تلقائي — التعافي يحتاج أن الفشل يزول
 (إعادة تسليم ناجحة) أو قرارًا منفصلًا لتجاوز poison (§28.4، مؤجّل).
+
+# v7 — تنفيذ F-01 (استرجاع المشغّل لتحديث فاشل) — OHB2-F01-OPERATOR-RECOVERY-IMPLEMENTATION
+
+**الحالة:** مُنفَّذ محليًّا (لم يُنشر ولم يُدفع). كل النصّ التاريخي في §1–§32 **محفوظ بايت-ببايت**؛
+هذا القسم **إضافة** بتسجّل ما اتحسم واتنفّذ فعلًا.
+
+## v7.1 — القرار الحاكم
+
+F-01: التحديث اللي بيفشل فشلًا دائمًا كان بيتعاد تنفيذه بلا حدّ (لأن `FAILED_PERMANENT` مش
+مؤهّل للإقرار وبالتالي `dedupe_update` مش شايفه). الحلّ المُعتمد: **مسار مشغّل صريح** لتخطّي
+تحديث **واحد**، بدون أي تخطّي تلقائي.
+
+**C4 (§19) وC11 (§19) لسه ساريين حرفيًّا:**
+- مفيش تخطّي تلقائي. مفيش حدّ محاولات يتحوّل لتخطّي، ومفيش `max+1`.
+- النظام يفضل fail-closed لو المشغّل ماتدخّلش: التحديث الفاشل يعيد المحاولة، والحدّ يقف عنده.
+- «تحديث مؤكَّد عند تيليجرام» **لسه مستحيل يُعرف بيقين** بعد انهيار (§18.1/§28.5). إحنا بنضمن
+  بس إن **تقديم الـ offset** بيحصل بعد تسجيل نتيجة متينة مؤهّلة — مش إن تيليجرام استلم.
+
+## v7.2 — القرارات المعتمدة (موافقة مالك صريحة، مش اقتراحات)
+
+| البند | القرار | ما اتنفّذ |
+|---|---|---|
+| OD-1 | جدول تدقيق **جديد** `update_resolutions`؛ **مفيش** `ALTER` على `update_failures` | `bot/db.py::_init_schema` |
+| OD-2 | قيمة نتيجة مستقلة `operator_skipped` (مش `explicitly_ignored`) | `bot/update_outcomes.py` |
+| OD-3 | العقد: `/updates_skip <update_id> confirm <reason>` | `bot/handlers.py::updates_skip` |
+| OD-4 | سبب حرّ إلزامي ≤200 محرف، بلا محارف تحكّم، وتحذير من الأسرار | `handlers._is_valid_skip_reason` |
+| OD-5 | تخطّي `failed_transient` مسموح مع تحذير واضح | `db._SKIPPABLE_OUTCOMES` + رسالة الـ handler |
+| OD-6 | مفيش أمر retry يدوي (الحلقة بتعيد تلقائيًا) | — (لا شيء أُضيف) |
+| OD-7 | إصلاح N1 (السبب مايتمحوش) + تصحيح docstring N2 | `db.mark_update_outcome`, `db.commit_batch_outcomes` |
+| OD-8 | `update_failures` للأبد بلا تقليم | — (لا شيء أُضيف) |
+| OD-9 | التخطّي التلقائي ممنوع | — (لا مسار يكتب `operator_skipped` غير الأمر) |
+
+## v7.3 — دلالات القرار (transaction semantics)
+
+`bot/db.py::record_operator_skip` — معاملة `BEGIN IMMEDIATE` واحدة:
+1. قراءة الحدّ من `settings` **جوه المعاملة** (نفس الأمر اللي بيبدأه `commit_batch_outcomes`
+   ⇒ مفيش قراءة-ثم-كتابة متسابقة).
+2. رفض لو `processed_updates` فيه `update_id` (محسوم/ناجح) ⇒ `already_resolved`.
+3. رفض لو `update_id <= boundary` ⇒ `already_acknowledged`.
+4. رفض لو مفيش صف `update_failures` ⇒ `unknown_update` (تحديث ماوصلناش/مش فاشل).
+5. رفض لو الفئة مش `failed_permanent`/`failed_transient` ⇒ `not_skippable`.
+6. `INSERT OR IGNORE` في `update_resolutions` (الفهرس الفريد `(update_id, action)` = CAS).
+7. كتابة `processed_updates.outcome='operator_skipped'`.
+8. commit للاتنين معًا؛ أي فشل ⇒ rollback للاتنين. **`update_failures` مايتلمسش.**
+
+## v7.4 — ما **لم** يتغيّر (تحقّق)
+
+- `acknowledgment_boundary` (§19) — نفس قاعد البادئة بلا تعديل.
+- حارس المونوتونية في `commit_batch_outcomes` — بلا تعديل.
+- `dedupe_update` / `update_is_processed` — بلا تعديل (السرّ إن `operator_skipped` بقى صفًا في
+  `processed_updates`، فالحماية من إعادة التنفيذ بقت مجانية).
+- `polling.py` (offset/استئناف) — **بلا أي تعديل**.
+- `update_failures` (المخطط والدلالات) — بلا تعديل؛ اتصلح بس **فقدان `reason`** (N1).
+- Mini App/frontend — خارج النطاق تمامًا.
+
+## v7.5 — الاختبارات
+
+`tests/test_f01_operator_recovery.py` — 53 اختبارًا يغطّون: الأهلية، محلّل الأوامر، ذرّية
+المعاملة، الحتمية، العزل، حفظ الدليل، N1، إعادة المحاولة عبر دورات الاستطلاع، أثر
+post-commit crash، restart، والتفويض/التأكيد/السبب.
+
+## v7.6 — حدّ متبقٍّ (موثَّق، يحتاج قرار مالك)
+
+`partial_or_unknown` **مش قابل للتخطّي اليدوي**، لأن OD-5 حدّد `failed_permanent` و
+`failed_transient` بس. تحديث عالق في الفئة دي هيحجب الحدّ بلا مسار استرجاع. التوسيع
+قرار مالك جديد، مش استنتاج من هذا الـ ADR.
+
+**→ عولج في §v8 (OHB2-F01-L1).** النصّ أعلاه محفوظ كسجل تاريخي.
+
+# v8 — توسيع التخطّي اليدوي لـ `partial_or_unknown` (OHB2-F01-L1)
+
+**الحالة:** مُنفَّذ محليًّا (لم يُنشر ولم يُدفع). نصّ §v7 و§1–§32 محفوظ؛ هذا القسم إضافة.
+
+## v8.1 — القرار
+
+حدود §v7.6 (L1) اترفعت بقرار مالك صريح: التخطّي اليدوي بقى يشمل `partial_or_unknown`
+بالإضافة لـ `failed_permanent` و`failed_transient`.
+
+**مبدأ تفسيري مُعتمد:** `partial_or_unknown` معناه إن **أثرًا خارجيًا ممكن يكون حصل
+جزئيًا أو نتيجته مجهولة**. التخطّي:
+- **بيمنع إعادة تنفيذ الـ handler مستقبلًا بس**؛
+- **مش** إثبات نجاح، **مش** إلغاء للأثر، **مش** تسوية/مصالحة مع OpenHands.
+
+المشغّل مسؤول عن مراجعة الحالة الخارجية بنفسه؛ الأداة مش بتقوم بذلك نيابةً عنه.
+
+## v8.2 — ما اتنفّذ
+
+| البند | التغيير |
+|---|---|
+| قائمة القبول | `bot/db.py::_SKIPPABLE_OUTCOMES` = `{failed_permanent, failed_transient, partial_or_unknown}` — **allow-list مغلقة**؛ أي قيمة تانية ⇒ `not_skippable` |
+| تحذير أقوى | `bot/handlers.py::updates_skip` — فرع `PARTIAL_OR_UNKNOWN` يوضّح: أثر خارجي جزئي/مجهول محتمل، التخطّي بيمنع إعادة التنفيذ بس، ومش بيثبت/بيلغي/بيسوّي |
+| عقد الأمر | **بلا تغيير**: `/updates_skip <update_id> confirm <reason>`، مالك + محادثة خاصة + `confirm` + سبب ≤200 بلا محارف تحكّم |
+| الذرّية | **بلا تغيير**: `BEGIN IMMEDIATE` واحدة، سجل + `processed_updates` معًا أو rollback |
+| الدليل | **بلا تغيير**: `update_failures` مايتلمسش |
+| المعاملة/الـ offset | **بلا تغيير** |
+
+## v8.3 — اللي **ما** اتغيّرش
+
+`acknowledgment_boundary`، حارس المونوتونية، `dedupe_update`، `polling.py`،
+`update_failures` schema، ومنع التخطّي التلقائي/الجماعي (C4/C11) — كلهم كما هم.
+
+## v8.4 — الاختبارات
+
+`tests/test_f01_operator_recovery.py` — **64 اختبارًا**، منها 11 جديدة لـ L1: قبول
+`partial_or_unknown`، التحذير الأقوى، رفض غير المالك/المجموعة/الصيغة الناقصة، حفظ الدليل،
+rollback عند فشل الـ commit، الحتمية، وعدم وجود تخطّي تلقائي عبر دورات الاستطلاع.
+
+## v8.5 — خارج النطاق
+
+**L2** (صفوف `processed_updates` القديمة بـ`outcome=NULL`) **لم يُعالج**: لسه بترفض
+بـ`already_resolved`. يحتاج قرار مالك منفصل.
+
+# v9 — استرجاع المشغّل لصفوف قديمة بلا نتيجة (OHB2-F01-L2)
+
+**الحالة:** مُنفَّذ محليًّا (لم يُنشر ولم يُدفع). نصّ §1–§v8 محفوظ؛ هذا القسم إضافة.
+
+## v9.1 — القرار
+
+قرارات المالك D1–D6 (بعد تحقيق `OHB2-F01-L2-…-INVESTIGATION`):
+
+| # | القرار | التنفيذ |
+|---|---|---|
+| D1 | مسار حسم منفصل لصفوف `outcome IS NULL` بفئة `legacy_null` | `Database.record_legacy_null_resolution` + `update_outcomes.LEGACY_NULL` |
+| D2 | أمر منفصل `/updates_skip_legacy <id> confirm-legacy <reason>` | `handlers.updates_skip_legacy`؛ `/updates_skip` **ما بيعالجش** الصفوف دي |
+| D3 | صف واحد لكل نداء | لا نطاق/لا قائمة/لا تخطّي تلقائي |
+| D4 | قسم legacy منفصل في `/updates_status` | `count_legacy_null_rows` + `list_legacy_null_rows(limit=10)` |
+| D5 | تصنيف صف الفشل المشتقّ كـ`legacy_null` مع حفظ السبب/الدليل | `_classify_legacy_null_failures_nocommit` (UPDATE مقيّد بـ`partial_or_unknown`) |
+| D6 | `log.warning` عند الفتح بعدد الصفوف | `Database.log_legacy_null_summary` من `bot/app.py` بعد إنشاء القاعدة |
+
+## v9.2 — القيد المعماري الحاكم
+
+**`processed_updates.outcome` بيفضل `NULL`.** مفيش كتابة على الصف إطلاقًا. عشان الحدّ
+يتقدّم من غير مسّ العمود، الأهلية بقت **مدركة للقرار**:
+
+- `_outcome_in_txn(id)`: صف موجود بـ`NULL` ⇒ `operator_skipped` لو فيه صف
+  `update_resolutions` بـ`prior_outcome='legacy_null'`، وإلا `legacy_null` (غير مؤهّل).
+- `update_outcome(id)`: نفس المنطق (مصدر واحد للحقيقة لكل القرّاء، بما فيهم
+  `is_update_acknowledgment_eligible` و`collect_outcomes`).
+- `commit_batch_outcomes`: لما النتيجة تكون `operator_skipped` والصف NULL وعليه قرار،
+  بيتخطّى الـupsert تمامًا ⇒ **مفيش محو لـNULL**، والحدّ بيتحسب من `_outcome_in_txn`
+  اللي بيرجّع `operator_skipped` ⇒ البادئة بتتقدّم.
+
+`_ACK_ELIGIBLE` **ما اتغيّرش**. `legacy_null` فئة جديدة **غير مؤهّلة** (fail-closed)،
+ومضافة لـ`_INELIGIBLE` للتوثيق.
+
+## v9.3 — المعاملة
+
+```
+BEGIN IMMEDIATE
+  boundary  := settings['acknowledgment_boundary']
+  processed := SELECT outcome FROM processed_updates WHERE update_id=?
+  إذا مفيش صف            ⇒ rollback; unknown_update
+  إذا outcome IS NOT NULL ⇒ rollback; not_legacy
+  إذا id <= boundary      ⇒ rollback; already_acknowledged
+  INSERT OR IGNORE update_resolutions(id,'skip','legacy_null',reason,actor,now)
+  إذا rowcount != 1       ⇒ rollback; already_resolved      (فهرس فريد = CAS)
+  UPDATE update_failures SET outcome='legacy_null'
+        WHERE update_id=? AND outcome='partial_or_unknown'  (السبب/التوقيت بلا مسّ)
+COMMIT
+```
+مفيش كتابة على `processed_updates`. مفيش replay. مفيش نداء خارجي.
+
+## v9.4 — التصنيف عند الفتح (D5)
+
+`_init_schema` بيفحص وجود صف فشل مشتقّ (`partial_or_unknown` لصف NULL) **بقراءة أولًا**،
+وبينفّذ UPDATE بس لو فيه حاجة فعلية ⇒ قاعدة سليمة = صفر كتابة عند الفتح (مفيش قفل/انتظار).
+الفئات الحقيقية (`failed_permanent`/`failed_transient`) **ما بتُلمسش**، ومفيش صف بيتولّد.
+
+## v9.5 — اللي **ما** اتغيّرش
+
+`_ACK_ELIGIBLE` · دلالات offset/الاستطلاع · ترتيب المعالجة · الديدَب · `prune_processed_updates`
+· منع التخطّي التلقائي/الجماعي (C4/C11) · مسار L1 (`/updates_skip` بيكتب `operator_skipped`
+على الصف زي ما هو) · المخطط (مفيش هجرة جديدة).
+
+## v9.6 — قيود معروفة
+
+- الحدّ بيتقدّم في **دورة الاستطلاع الجاية**، مش لحظيًا.
+- `prune_processed_updates` ممكن يشيل الصف بعد ما الحدّ يعدّيه؛ الدليل الدائم هو
+  `update_resolutions` (append-only، مش بيتقلّم).
+- «الانهيار/التزامن» في الاختبارات **محاكاة داخل العملية**، مش `kill` حقيقي ولا تعدد عمليات.
+- مفيش طريقة تثبت إن الصف القديم «نجح» أو «ضاع» — والتصميم **مابيدّعيش** أي منهما.
+
+## v9.7 — تصحيح M1: أسبقية فئة الفشل الحقيقية على `legacy_null`
+
+**العيب (مُثبَت بالمراجعة):** صف `processed_updates.outcome IS NULL` مع
+`update_failures.outcome='failed_permanent'` كان `update_outcome` بيرجّع `legacy_null`،
+فـ`collect_outcomes` بتبعت `legacy_null` و`commit_batch_outcomes` بيكتبها فوق الفئة
+الحقيقية ⇒ **محو دليل التصنيف** (السبب كان بيفضل، الفئة لأ).
+
+**الإصلاح (أصغر تغيير آمن):** `Database._legacy_outcome_in_txn` بقى بأسبقية صريحة:
+
+1. قرار مشغّل مسجّل ⇒ `operator_skipped` (مؤهّل).
+2. فئة فشل **حقيقية** مخزّنة في `update_failures` (أي قيمة غير مشتقّة) ⇒ **هي اللي تغلب**،
+   والقيمة اللي بتترجّع هي نفسها المخزّنة ⇒ كتابة `commit_batch_outcomes` تبقى no-op.
+3. وإلا ⇒ `legacy_null`.
+
+**الفئات المشتقّة** (`partial_or_unknown` من غياب النتيجة، و`legacy_null` نفسها) مش دليل
+فشل ⇒ مايغلبوش، وD5 بيفضل يصنّفها `legacy_null`.
+
+**الأثر:** صفر على الأهلية — `legacy_null` و`failed_permanent` و`failed_transient` كلهم
+غير مؤهّلين، فالحدّ والـoffset بيتصرفوا زي ما هم. `_ACK_ELIGIBLE` و`record_legacy_null_resolution`
+و`_classify_legacy_null_failures_nocommit` **بلا تغيير**.
+
+## v9.8 — إغلاق فجوتين في L2: عرض `/updates_status` والحالة بعد التقليم
+
+### v9.8.1 — (A) كل معرّف يظهر مرة واحدة
+`/updates_status` بقى بينادي `list/count_outstanding_update_failures(..., outstanding_only=True)`:
+صف الفشل **مش معلّق** لو عليه قرار مشغّل مسجّل، أو ليه صف `processed_updates` بـNULL
+(ده بيتعرض في قسم legacy المخصص). العدّاد بقى
+`عدد المعلّق: N (فشل: X · قديم بلا نتيجة: Y)` — مجموع فريد.
+«أول عائق» = أصغر معرّف بين القسمين، و«أول فشل» بيتعرض **دايمًا** لو فيه فشل حقيقي
+(عشان مايتخفيش سجل لما الصف القديم يبقى هو الأول). الافتراضي `outstanding_only=False`
+⇒ أي مستدعٍ آخر/اختبار قديم بيفضل على السلوك السابق.
+
+### v9.8.2 — (B) الحالة المحسومة بعد التقليم
+`_legacy_resolution_in_txn` بقى بيفحص `update_resolutions` **مستقلًا عن وجود الصف** في
+`processed_updates`. فلو الصف اتقلّم بعد ما الحدّ عدّاه، `update_outcome` و`_outcome_in_txn`
+لسه بيرجّعوا `operator_skipped` (القرار الـappend-only هو المصدر الدائم). حارس
+`commit_batch_outcomes` بيستخدم نفس الدالة ⇒ **ما بيعيدش إنشاء** صف متقلّم.
+مفيش تحويل NULL لنجاح، ومفيش replay، ومفيش ادّعاء نجاح: `operator_skipped` = «المشغّل
+اختار التخطّي»، مش «العملية نجحت».
+
+### v9.8.3 — الأثر على ACK
+صفر: `legacy_null` و`failed_*` لسه غير مؤهّلين؛ الصف المتقلّم غير المحسوم لسه `None`
+(غير مؤهّل)؛ المحسوم بقى مؤهّل زي ما كان قبل التقليم. `_ACK_ELIGIBLE` بلا تغيير.

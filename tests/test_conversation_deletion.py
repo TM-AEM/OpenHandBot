@@ -781,6 +781,11 @@ class _RaisingDB:
         # نفس عقد القاعدة الحقيقية: ترفع بعد الإعادة المحدودة.
         return self.is_deleted(conversation_id)
 
+    def deleted_conversation_ids(self):
+        # OHB2-F03: العقد بقى قراءة دفعية واحدة لكل الشواهد — ونفس سلوك الفشل (يرفع).
+        self.calls += 1
+        raise self._exc
+
 
 def test_bot_without_deleted_propagates_db_error():
     """handlers._without_deleted: خطأ قاعدة ⇒ **يُرفع** (مش قايمة فاضية مضلّلة)."""
@@ -823,10 +828,10 @@ def test_miniapp_list_returns_500_on_db_error(tmp_path):
     assert tc.get("/api/v1/conversations?refresh=1").status_code == 200  # يملأ الكاش
 
     # نخرّب قراءة الشواهد فقط (بعد ما الكاش اتملى) ⇒ الفلترة تفشل ⇒ 500 عام.
-    def _boom(_cid):
+    def _boom():
         raise RuntimeError("db down")
 
-    db.is_deleted = _boom  # type: ignore[assignment]
+    db.deleted_conversation_ids = _boom  # type: ignore[assignment]
     r = tc.get("/api/v1/conversations?refresh=1")
     assert r.status_code == 500
     body = r.json()
@@ -851,15 +856,15 @@ def test_miniapp_list_recovers_after_transient_db_failure(tmp_path):
     assert tc.get("/api/v1/conversations?refresh=1").status_code == 200
 
     # فلتر قابل للتحكّم: بيفشل مؤقتًا ثم يتعافى (نفس كائن القاعدة اللي الخدمة ماسكاه).
-    real = db.is_deleted
+    real = db.deleted_conversation_ids
     state = {"failing": True}
 
-    def flaky(cid):
+    def flaky():
         if state["failing"]:
             raise RuntimeError("database unavailable")
-        return real(cid)
+        return real()
 
-    db.is_deleted = flaky  # type: ignore[assignment]
+    db.deleted_conversation_ids = flaky  # type: ignore[assignment]
 
     # 1) الفشل: الفلترة تفشل ⇒ 500 عام (مفيش رد 200 فاضي مضلّل).
     r1 = tc.get("/api/v1/conversations?refresh=1")

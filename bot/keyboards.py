@@ -9,6 +9,93 @@ from .messages import get_status, state_label
 CALLBACK_DATA_LIMIT = 64  # حد تيليجرام بالبايت
 
 
+# OHB2-F05/D2: معرّف الشات بيُحطّ جوّه الـcallback، وأقصى طول مسموح لمعرّف شات صالح هو
+# `MAX_CONVERSATION_ID_LEN` (64) — أطول من سقف تيليجرام نفسه. عشان كده بنقيس **بايتات
+# UTF-8** قبل البناء، ولو مش هيدخل: مفيش اقتطاع/هاش/استبدال (ده ممكن يستهدف شات غلط)،
+# وبنسلّم لوحة بديلة بمعرّفات ثابتة + نص مرئي فيه المعرّف كامل والمسار البديل.
+_CONVERSATION_CALLBACK_SHAPES: tuple[str, ...] = (
+    "open:{id}",
+    "txt:{id}",
+    "watch:{id}",
+    "status:{id}",
+    "unwatch:{id}",
+    "delete:{id}",
+    "deleteok:{id}",
+    "copy:{id}",
+    "full:{id}",
+    "cost:{id}",
+    "files:{id}:0",
+    "files:{id}:0:0",
+    "file:{id}:0:0",
+)
+
+LONG_ID_FALLBACK_TEXT = (
+    "⚠️ معرّف الشات أطول من حد أزرار تيليجرام (64 بايت)، فالأزرار مش متاحة للمحادثة دي.\n"
+    "المعرّف: {cid}\n"
+    "تقدر تفتحها من التطبيق المصغّر: /app"
+)
+
+# OHB2-F05/P2: التطبيق المصغّر ممكن يكون متعطّل (`MINI_APP_ENABLED=0` أو رابط ناقص)،
+# وساعتها `/app` مسار ميت. النص البديل لازم يقول الحقيقة والمسارات المدعومة فعلًا:
+# `/chat` (أمر موجود بيفتح آخر محادثة فتحها المالك) + المعرّف الكامل للاستخدام خارج البوت.
+LONG_ID_FALLBACK_TEXT_NO_MINI_APP = (
+    "⚠️ معرّف الشات أطول من حد أزرار تيليجرام (64 بايت)، فالأزرار مش متاحة للمحادثة دي.\n"
+    "المعرّف: {cid}\n"
+    "مفيش مسار بالأزرار لفتحها، والتطبيق المصغّر متعطّل.\n"
+    "لو دي آخر محادثة فتحتها: /chat هيفتحها. غير كده افتحها من OpenHands Cloud بالمعرّف فوق."
+)
+
+
+def callback_fits(callback_data: str) -> bool:
+    """هل الـ`callback_data` في حدود تيليجرام (64 بايت UTF-8)؟"""
+    return len(callback_data.encode("utf-8")) <= CALLBACK_DATA_LIMIT
+
+
+def conversation_callbacks_fit(conversation_id: str) -> bool:
+    """هل كل الأزرار المبنية من المعرّف ده هتدخل في الحد؟"""
+    if not isinstance(conversation_id, str) or not conversation_id:
+        return False
+    return all(
+        callback_fits(shape.format(id=conversation_id))
+        for shape in _CONVERSATION_CALLBACK_SHAPES
+    )
+
+
+def _item_conversation_id(item) -> str:
+    if isinstance(item, dict):
+        return item.get("id") or ""
+    return getattr(item, "conversation_id", "") or ""
+
+
+def skipped_long_id_items(items: list) -> list[str]:
+    """معرّفات العناصر اللي مش هينفع نعملها أزرار — عشان الواجهة تعلنها بدل ما تخفيها."""
+    return [
+        _item_conversation_id(item)
+        for item in items
+        if not conversation_callbacks_fit(_item_conversation_id(item))
+    ]
+
+
+def long_id_fallback_text(conversation_id: str, *, mini_app_available: bool = False) -> str:
+    """نص بديل مرئي: المعرّف كامل (للنسخ) + مسار عملي **موجود فعلًا** — بلا اقتطاع.
+
+    `mini_app_available` بيحدّد المسار: `/app` لو التطبيق المصغّر مفعّل، وإلا مسارات
+    البوت المدعومة (`/chat`) + المعرّف للاستخدام خارج البوت.
+    """
+    template = LONG_ID_FALLBACK_TEXT if mini_app_available else LONG_ID_FALLBACK_TEXT_NO_MINI_APP
+    return template.format(cid=conversation_id)
+
+
+def long_id_fallback_menu() -> InlineKeyboardMarkup:
+    """لوحة بديلة بمعرّفات ثابتة قصيرة بس (رجوع للقائمة/الشاتات)."""
+    return InlineKeyboardMarkup(
+        [
+            [_btn(MY_CHATS, callback_data="list:0")],
+            [_btn(BACK, callback_data="menu")],
+        ]
+    )
+
+
 def _btn(text: str, callback_data: str) -> InlineKeyboardButton:
     """زر بـ callback_data متحقَّق منه: أي قيمة أطول من 64 بايت ترفع خطأ بدل ما تتكسر عند الإرسال."""
     if len(callback_data.encode("utf-8")) > CALLBACK_DATA_LIMIT:
@@ -81,6 +168,9 @@ def notifications_menu(enabled: bool) -> InlineKeyboardMarkup:
 
 
 def watches_menu(items: list, page: int, has_more: bool) -> InlineKeyboardMarkup:
+    # OHB2-F05: العناصر اللي معرّفها أطول من حد الـcallback بتتعلن في نص الرسالة
+    # (`skipped_long_id_items`) بدل ما تتخفي — مفيش اقتطاع ولا استبدال معرّف.
+    items = [w for w in items if conversation_callbacks_fit(w.conversation_id)]
     rows: list[list[InlineKeyboardButton]] = []
     for w in items:
         title = (w.title or "بدون عنوان")[:32]
@@ -103,6 +193,8 @@ def watches_menu(items: list, page: int, has_more: bool) -> InlineKeyboardMarkup
 
 
 def conversations_menu(items: list[dict], page: int, has_more: bool) -> InlineKeyboardMarkup:
+    # OHB2-F05: نفس السياسة — العناصر الطويلة تتعلن في النص، مش تتخفي.
+    items = [conv for conv in items if conversation_callbacks_fit(conv.get("id") or "")]
     rows: list[list[InlineKeyboardButton]] = []
     for conv in items:
         title = (conv.get("title") or "بدون عنوان")[:40]
@@ -128,6 +220,10 @@ def conversation_actions(
     mini_app_url: str = "",
     files_cb: str | None = None,
 ) -> InlineKeyboardMarkup:
+    # OHB2-F05: معرّف مش هيدخل في 64 بايت ⇒ لوحة بديلة بمعرّفات ثابتة، والنص البديل
+    # (`long_id_fallback_text`) بيتعرض من المستدعي. مفيش اقتطاع ولا زر بيضيع بصمت.
+    if not conversation_callbacks_fit(conversation_id):
+        return long_id_fallback_menu()
     # الميزات المؤجّلة (القرار 4): الملفات/التكلفة مخفية، وزر المتابعة اليدوية
     # (تابع/إلغاء المتابعة) مخفي مع «متابعاتي». زر الرجوع يفضل ظاهر.
     toggle = (
@@ -179,6 +275,8 @@ def files_only_menu(files_cb: str) -> InlineKeyboardMarkup:
 
 def delete_confirm_menu(conversation_id: str) -> InlineKeyboardMarkup:
     """تأكيد حذف الشات (OHB2-MINIAPP): زر تأكيد صريح + زر إلغاء. الحذف بعيد فعلي (من OpenHands) ثم تثبيت محلي."""
+    if not conversation_callbacks_fit(conversation_id):
+        return long_id_fallback_menu()
     return InlineKeyboardMarkup(
         [
             [_btn(DELETE_CONFIRM, callback_data=f"deleteok:{conversation_id}")],
@@ -190,6 +288,8 @@ def delete_confirm_menu(conversation_id: str) -> InlineKeyboardMarkup:
 def files_menu(
     conversation_id: str, files: list[str], start: int, page: int, has_more: bool, gen: int
 ) -> InlineKeyboardMarkup:
+    if not conversation_callbacks_fit(conversation_id):
+        return long_id_fallback_menu()
     # callback data بحد 64 بايت، فبنستخدم رقم النسخة ورقم الملف مش مساره الكامل.
     # gen بيربط الزرار بالنسخة الحالية للذاكرة، فزرار من تحديث أقدم بيتجاهل بأمان.
     rows: list[list[InlineKeyboardButton]] = []

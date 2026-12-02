@@ -286,10 +286,10 @@ def test_list_conversations_db_failure_records_failure(tmp_path, monkeypatch):
     )
     ctx = make_context(1, tmp_path, client=client)
 
-    def boom(_cid):
+    def boom():
         raise RuntimeError("db down")
 
-    ctx.bot_data["db"].is_deleted = boom  # type: ignore[assignment]
+    ctx.bot_data["db"].deleted_conversation_ids = boom  # type: ignore[assignment]
     update = _t55_cb_update(CQ("list:0"))
     update.update_id = 6300
     asyncio.run(h.list_conversations(update, ctx))

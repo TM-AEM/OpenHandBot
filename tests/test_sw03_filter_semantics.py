@@ -74,7 +74,7 @@ def test_all_tombstoned_produces_genuine_empty(tmp_path, name, flt):
 @pytest.mark.parametrize("name,flt", FILTERS)
 def test_genuine_empty_input_no_db_calls(tmp_path, name, flt):
     class _NoCallDB:
-        def is_deleted_with_retry(self, cid):  # pragma: no cover
+        def deleted_conversation_ids(self):  # pragma: no cover
             raise AssertionError("ممنوع نداء القاعدة على مدخل فاضي")
 
     assert flt(_NoCallDB(), []) == []
@@ -83,7 +83,7 @@ def test_genuine_empty_input_no_db_calls(tmp_path, name, flt):
 @pytest.mark.parametrize("name,flt", FILTERS)
 def test_error_on_first_item_propagates(tmp_path, name, flt):
     class _Boom:
-        def is_deleted_with_retry(self, cid):
+        def deleted_conversation_ids(self):
             raise RuntimeError("boom")
 
     with pytest.raises(RuntimeError, match="boom"):
@@ -95,14 +95,17 @@ def test_error_after_successful_lookups_no_partial_list(tmp_path, name, flt):
     calls = {"n": 0}
 
     class _LateFail:
-        def is_deleted_with_retry(self, cid):
+        def deleted_conversation_ids(self):
             calls["n"] += 1
-            if calls["n"] == 2:  # فشل بعد نجاح الأول
+            if calls["n"] == 2:  # فشل بعد قراءة ناجحة
                 raise RuntimeError("late boom")
-            return False
+            return frozenset()
 
+    db = _LateFail()
+    items = [_conv("c1"), _conv("c2"), _conv("c3")]
+    assert flt(db, items) == items  # أول قراءة نجحت
     with pytest.raises(RuntimeError, match="late boom"):
-        flt(_LateFail(), [_conv("c1"), _conv("c2"), _conv("c3")])
+        flt(db, items)  # الفشل بينتشر ⇒ مفيش قايمة جزئية
     assert calls["n"] == 2
 
 

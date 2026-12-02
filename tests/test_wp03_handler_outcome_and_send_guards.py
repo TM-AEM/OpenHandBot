@@ -386,11 +386,12 @@ def test_send_prompt_concurrent_winner_keeps_winner_outcome(tmp_path, monkeypatc
 # 10) فروع نتائج `DEF-004` الدقيقة: رفض نهائي مؤهّل مقابل غموض غير مؤهّل
 #     (كانت بلا اختبار مباشر: تغيير النتيجة لـ `explicitly_ignored` ما كانش يكسر أي اختبار.)
 # ============================================================================
-def test_send_reply_txt_oversized_records_permanent(tmp_path, monkeypatch):
-    """`TextDocumentTooLargeError` ⇒ `mark_failed_permanent` (غير مؤهّل)، مش تجاهل مؤهّل.
+def test_send_reply_txt_oversized_records_rejected_ineligible(tmp_path, monkeypatch):
+    """`TextDocumentTooLargeError` + إشعار ناجح ⇒ `rejected_ineligible` **مؤهّل** (OD-02 Option B).
 
-    الحد الأقصى لحجم ملف `.txt` رفض نهائي مؤكّد (مفيش إعادة محاولة مفيدة) ⇒ لازم يوقف
-    الحدّ (fail-closed). لو اتحوّل لتجاهل مؤهّل كان هيتخطّى التحديث رغم إن العملية فشلت.
+    الرفض حتميّ (حدّ حجم تيليجرام) ومعروف قبل التنفيذ، والمستخدم اتبلّغ فعلًا ⇒ إعادة
+    التسليم مش هتغيّر النتيجة، فالقرار يتسجّل مؤهّلًا للحدّ. القرار المعتمد 2026-11-30
+    (Option B) — قبل كده كان `failed_permanent` غير مؤهّل ويوقف الحدّ بلا فايدة.
     """
     def boom(*_a, **_k):
         raise TextDocumentTooLargeError()
@@ -401,8 +402,31 @@ def test_send_reply_txt_oversized_records_permanent(tmp_path, monkeypatch):
     )
     assert raised is None
     db = ctx.bot_data["db"]
-    assert db.update_outcome(9100) == uo.FAILED_PERMANENT
-    assert db.is_update_acknowledgment_eligible(9100) is False
+    assert db.update_outcome(9100) == uo.REJECTED_INELIGIBLE
+    assert db.is_update_acknowledgment_eligible(9100) is True
+
+
+def test_send_reply_txt_oversized_notice_failure_stays_transient(tmp_path, monkeypatch):
+    """`TextDocumentTooLargeError` + فشل الإشعار ⇒ `failed_transient` **غير مؤهّل**.
+
+    الشرط الملزم في Option B: لا إقرار لرفض لم يصل للمستخدم. فشل عرض الإشعار ⇒ إعادة
+    محاولة (fail-closed)، وممنوع يُسجَّل كرفض مؤهّل.
+    """
+    def boom(*_a, **_k):
+        raise TextDocumentTooLargeError()
+
+    async def notice_failed(*_a, **_k):
+        return False
+
+    monkeypatch.setattr(h, "send_text_document", boom)
+    monkeypatch.setattr(h, "_safe_send_html", notice_failed)
+    _update, ctx, raised = _run_cb(
+        h.send_reply_txt, tmp_path, ExchangeClient(CONV55, reply="ردي"), "txt:A", 9101
+    )
+    assert raised is None
+    db = ctx.bot_data["db"]
+    assert db.update_outcome(9101) == uo.FAILED_TRANSIENT
+    assert db.is_update_acknowledgment_eligible(9101) is False
 
 
 def test_delete_confirm_remote_failed_records_ambiguous(tmp_path, monkeypatch):

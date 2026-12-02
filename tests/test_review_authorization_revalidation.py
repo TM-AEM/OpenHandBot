@@ -347,7 +347,9 @@ def test_database_error_during_deletion_lookup_retries_safely(tmp_path, monkeypa
     def fail(*args, **kwargs):
         raise sqlite3.OperationalError("forced deletion read failure")
 
-    monkeypatch.setattr(db, "is_deleted_with_retry", fail)
+    # OHB2-F03: المسار بقى قراءة بلا نوم (`is_deleted`)، والـ retryable error بيتحوّل
+    # لإعادة محاولة على مستوى الدورة. نفس النتيجة المقصودة، بلا تجميد للحلقة.
+    monkeypatch.setattr(db, "is_deleted", fail)
     provider, _ = _run(db, claim)
     cycle = db.get_auto_review(review_id)
     assert provider.calls == []
@@ -556,17 +558,18 @@ def test_authorization_denial_preserves_evidence_and_report(tmp_path):
 def test_retryable_database_failure_preserves_recoverable_work(tmp_path, monkeypatch):
     db, review_id, _report = _delivery_cycle(tmp_path)
     item = _claim_outbox(db, review_id)
-    original = db.is_deleted_with_retry
+    original = db.is_deleted
 
     def fail(*args, **kwargs):
         raise sqlite3.OperationalError("forced deletion read failure")
 
-    monkeypatch.setattr(db, "is_deleted_with_retry", fail)
+    # OHB2-F03: القراءة بلا نوم على الحلقة؛ الفشل العابر = retryable ⇒ الصندوق يعيد.
+    monkeypatch.setattr(db, "is_deleted", fail)
     bot = FakeBot()
     asyncio.run(_post_claimed(None, db, bot, item, review_owner_id=7))
     assert db.get_outbox(item.id).status == "pending"
     assert db.get_auto_review(review_id).lifecycle_state == AUTO_REVIEW_LIFECYCLE_DELIVERY_PENDING
-    monkeypatch.setattr(db, "is_deleted_with_retry", original)
+    monkeypatch.setattr(db, "is_deleted", original)
     reclaimed = db.claim_outbox_by_id(item.id, R6_T2)
     assert reclaimed is not None
     asyncio.run(_post_claimed(None, db, bot, reclaimed, review_owner_id=7))

@@ -350,6 +350,15 @@ def test_repeated_post_init_starts_single_watcher_and_notifier(tmp_path, monkeyp
     """إعادة تهيئة مكرّرة ما تعملش task مراقب/مُبلّغ تاني (NTF-07.4)."""
     starts = {"watcher": 0, "notifier": 0}
 
+    # QW-P1: `_post_init` بيسجّل الأوامر على تيليجرام فعليًا. الاختبار ده مش بيختبر
+    # التسجيل، و`Application.post_init` هنا بيتنادى مباشرة (بلا `Application.initialize`)،
+    # فـ`bot.shutdown()` بيخرج فورًا ويسيب socket مفتوح ⇒ ResourceWarning غير قابل للالتقاط
+    # بعدين. نمنع النداء الشبكي بدل ما نُخفي التحذير.
+    async def _no_register(application, owner_id):
+        return None
+
+    monkeypatch.setattr("bot.app._register_commands", _no_register)
+
     def w_start(self):
         starts["watcher"] += 1
 

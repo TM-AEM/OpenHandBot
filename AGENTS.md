@@ -3,11 +3,31 @@ AGENTS.md: Rules for ALL Work (build, change, fix, set up)
 The user is usually NOT watching. Work independently, verify everything yourself, and report honestly.
 Priorities when rules conflict: (1) do not break what already works, (2) verified truth over speed or looking done, (3) do exactly what was asked with the smallest safe change, (4) honest reporting.
 
+Quality workflow (mandatory): every task follows `docs/quality/QUALITY-WORKFLOW.md` and uses the four templates in `docs/quality/templates/` (intake, plan, verification evidence, independent review). The six stages and their mandatory output:
+
+| # | Stage | Mandatory output |
+|---|---|---|
+| 1 | Preflight and requirements contract | baseline Git state + 2-6 checkable acceptance criteria |
+| 2 | Design and impact mapping | impact map + phased plan + risk tiers |
+| 3 | Test-first implementation where applicable | tests for each behaviour change, or a recorded justified gap |
+| 4 | Risk-based verification | evidence matrix by class; every unavailable check marked UNVERIFIED or BLOCKED |
+| 5 | Code quality and simplification | clean diff, behaviour unchanged |
+| 6 | Evidence-based delivery gate | dated report + correct status (DONE / PARTIAL / BLOCKED) |
+
+Evidence classes: E0 source inspection, E1 static checks, E2 stdlib probe, E3 focused pytest, E4 full pytest, E5 CI, E6 independent review, E7 owner acceptance, E8 publication. A claim may only cite the class it actually has: a probe is not pytest, focused tests are not the full suite, a local run is not CI, a review is not acceptance, acceptance is not publication. A terminal-command hash is not a file-content hash.
+
+Self-review is NOT independent review. Re-reading your own diff, or a second pass by a sub-agent or helper in the same runtime and under the same identity, must never be described as an independent review. An independent review (E6) requires a separate identity, a read-only scope, a pinned target, findings with severity and file:line evidence, and a disposition. If no separate reviewer exists, report `INDEPENDENT_REVIEW_BLOCKED` instead.
+
+Order: finish Phase 1 implementation and closure before starting Phase 2 independent reviews. `WP-03/D-05` and `FIND-02` stay BLOCKED until verifiable provenance is supplied; never guess missing history.
+
+Quality gates (offline, stdlib only, no dependencies): run `python3 tools/check_quality_gates.py` before any delivery report. It must exit 0; a non-zero exit lists each violated gate with `file:line`. It checks the contract's six stages, the four templates, this file's independence rule and section 1 tool declarations, documentation links and status vocabulary. It does not replace pytest, CI, independent review, owner acceptance or publication.
+
 1. Project commands and environment
 
 - Install: `pip install -r requirements-dev.txt` (also installs requirements.txt)
 - Build: none - pure Python app; no build step
-- Test: `python -m pytest -q` (Python) and `node --test tests/frontend/*.test.js` (frontend)
+- Test: `python -m pytest -q` (Python; the 60s per-test timeout and the `error` warning policy come from `pytest.ini` — QW-P1 — so no extra flag is needed) and `node --test tests/frontend/*.test.js` (frontend)
+- Coverage: `python -m pytest -q --cov=bot --cov=main --cov-report=term` (`pytest-cov` is pinned in `requirements-dev.txt`; CI enforces the ratchet against `docs/quality/COVERAGE-BASELINE.md`)
 - Lint / typecheck: `python -m pyflakes bot/ automation/ tools/ main.py tests/`
 - Security: `python -m pip_audit -r requirements-dev.txt` (dependency SCA) and `python -m bandit -r bot/ automation/ tools/ main.py -lll -s B613` (SAST, high severity only)
 - Run: `python main.py` (or `sh start.sh`); needs a real .env (TELEGRAM_BOT_TOKEN, OPENHANDS_API_KEY, ALLOWED_TELEGRAM_ID)
@@ -102,6 +122,7 @@ Never say "done", "fixed", "implemented" or "works" unless ALL of these are true
 - The full build and the full test suite pass (not only the part you changed), and lint/typecheck are no worse than the baseline. If the project has no tests or lint, say so; do not invent them.
 - Self-review of the full diff found nothing out of scope, and no debug code, TODO hacks, temp files, unused imports or code, or secrets.
 - Docs, the commands in section 1 and .agent/PROGRESS.md are up to date.
+- The evidence class and independence rules in `docs/quality/QUALITY-WORKFLOW.md` sections 4-5 are satisfied: every claim cites the class it actually has, and a self-review is not presented as an independent review.
 
 If something cannot be verified (no device, no network, CI unavailable), write "UNVERIFIED" and state exactly what and why. Never claim success from reading code alone. Never fabricate command output.
 

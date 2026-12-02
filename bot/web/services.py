@@ -631,13 +631,16 @@ class MiniAppService:
         """يشيل أي شات عليه شاهد حذف محلي (OHB2-C7) من قايمة الـ Mini App.
 
         OHB2-SW03 (كان OHB2-AUDIT-FIX-04): فشل قراءة الشواهد **مايتحوّلش** لقايمة فاضية.
-        بنستخدم `db.is_deleted_with_retry` (إعادة محدودة للعابر BUSY/LOCKED ثم رفع الاستثناء
+        بنستخدم `db.deleted_conversation_ids` (قراءة واحدة، إعادة محدودة للعابر BUSY/LOCKED ثم رفع الاستثناء
         الأصلي)، والفشل بينتشر لحد ما الـ route يحوّله لـ 500 عام — بدل رد 200 فاضي مضلّل.
         الفراغ الحقيقي (مدخل فاضي أو كل الشاتات متشاهدة) لسه بيرجّع `[]` بشكل مشروع.
         """
         if self._db is None or not items:
             return items
-        return [c for c in items if not self._db.is_deleted_with_retry(c.get("id") or "")]
+        # OHB2-F03: قراءة **واحدة** لكل الشواهد بميزانية إعادة واحدة (بدل فحص كل شات لوحده
+        # على خيط الحلقة)، والفلترة في الذاكرة. نفس سياسة الأخطاء: الفشل بينتشر.
+        deleted = self._db.deleted_conversation_ids()
+        return [c for c in items if (c.get("id") or "") not in deleted]
 
     def _list_item(self, conv: dict, watched: dict[str, str | None] | set[str]) -> dict:
         cid = conv.get("id") or ""

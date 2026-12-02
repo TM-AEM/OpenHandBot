@@ -71,6 +71,9 @@ BOT_COMMANDS: tuple[tuple[str, str], ...] = (
     ("outbox_status", "تفاصيل سجل صندوق"),
     ("outbox_discard", "شطب سجل صندوق"),
     ("outbox_mark_sent", "تأكيد إرسال سجل صندوق"),
+    ("updates_status", "حالة إقرار التحديثات"),
+    ("updates_skip", "تخطّي تحديث فاشل واحد"),
+    ("updates_skip_legacy", "حسم صف قديم بلا نتيجة"),
 )
 
 
@@ -89,9 +92,9 @@ def build_application(config: Config) -> Application:
     # OHB2-WP-07 (DEF-006): `concurrent_updates(False)` يفرض معالجة تحديثات
     # `update_queue` تسلسليًّا على مستوى `Application`، بدل الاعتماد فقط على أن حلقة
     # `bot.polling::TelegramPoller` (`dispatch_and_wait`: تحطّ التحديث في الطابور وتستنّى
-    # `update_queue.join()` قبل اللي بعده) هي المنتج الوحيد. التزامن داخل الدفعة
-    # (`OD-04`) **ممنوع** بلا إثبات أمان على `Database._conn` وترتيب المستخدم؛ سياسة
-    # الاستطلاع المتسلسل مطابقة لـ `docs/OPERATIONS_RUNBOOK.md`.
+    # `update_queue.join()` قبل اللي بعده) هي المنتج الوحيد. التزامن داخل الدفعة **ممنوع**:
+    # المالك اعتمد `OD-04` **Option A** (2026-11-30) — سياسة معالجة متسلسلة، وهي مطابقة
+    # لـ `docs/OPERATIONS_RUNBOOK.md`. لا إثبات سلامة مستقلّ للتزامن مُدَّعى هنا.
     # ملاحظة: هذا لا يسلسل النداءات المباشرة إلى `Application.process_update()` خارج
     # `update_queue`، ولا العمليات الخلفية المنفصلة.
     # OHB2-STAGE2 (D0): نبني التطبيق **بدون Updater** (`updater(None)`) ⇒ PTB بيسييب
@@ -106,6 +109,9 @@ def build_application(config: Config) -> Application:
     )
     client = OpenHandsClient(config.openhands_base_url, config.openhands_api_key)
     db = Database(config.db_path)
+    # OHB2-F01-L2/D6: تحذير تشغيلي بعد ما الحدّ المحفوظ بقى متاح — عدد الصفوف القديمة
+    # بلا نتيجة اللي لسه محتاجة قرار مشغّل. رقم بس: مفيش محتوى رسائل ولا معرّفات مستخدمين.
+    db.log_legacy_null_summary()
     report_service = ReviewReportService(db, owner_id=config.owner_id)
     identity = IdentityCache(client)
     browser_cache = BrowserCache()
@@ -157,6 +163,12 @@ def build_application(config: Config) -> Application:
     app.add_handler(CommandHandler("outbox_status", handlers.outbox_status))
     app.add_handler(CommandHandler("outbox_discard", handlers.outbox_discard))
     app.add_handler(CommandHandler("outbox_mark_sent", handlers.outbox_mark_sent))
+    # OHB2-F01: استرجاع المشغّل لتحديثات فاشلة (أوامر نصّية فقط — مفيش أزرار callback،
+    # والتفويض عبر `_guard`/`_allowed` = مالك + محادثة خاصة).
+    app.add_handler(CommandHandler("updates_status", handlers.updates_status))
+    app.add_handler(CommandHandler("updates_skip", handlers.updates_skip))
+    # OHB2-F01-L2: حسم صف قديم بلا نتيجة — أمر منفصل بتأكيد `confirm-legacy` (مفيش replay).
+    app.add_handler(CommandHandler("updates_skip_legacy", handlers.updates_skip_legacy))
     app.add_handler(CallbackQueryHandler(handlers.show_menu, pattern=r"^menu$"))
     app.add_handler(CallbackQueryHandler(handlers.app_open, pattern=r"^app:open$"))
     app.add_handler(CallbackQueryHandler(handlers.notifications_menu, pattern=r"^notif:menu$"))

@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 
-from . import update_outcomes
+from . import callback_refs, update_outcomes
 
 log = logging.getLogger(__name__)
 
@@ -1465,6 +1465,23 @@ class Database:
                 reason      TEXT,
                 failed_at   TEXT NOT NULL
             );
+            -- OHB2-F01 (OD-1/OD-8): سجل تدقيق **إضافي فقط** لقرارات المشغّل على تحديثات
+            -- فاشلة. append-only من ناحية الكود (مفيش UPDATE/DELETE)، و`update_failures`
+            -- مايتغيّرش إطلاقًا ⇒ دليل الفشل الأصلي (outcome + reason + failed_at) محفوظ
+            -- بايت-ببايت. الفهرس الفريد على (update_id, action) بيخلّي **القرار الأول**
+            -- غير قابل للتغيير وبيمنع أي قرار مكرّر/متزامن (idempotent).
+            -- `CREATE TABLE IF NOT EXISTS` ⇒ إضافي وغير مدمّر للقواعد القديمة.
+            CREATE TABLE IF NOT EXISTS update_resolutions (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                update_id     INTEGER NOT NULL,
+                action        TEXT NOT NULL CHECK (action IN ('skip')),
+                prior_outcome TEXT NOT NULL,
+                reason        TEXT NOT NULL,
+                actor_id      INTEGER NOT NULL,
+                created_at    TEXT NOT NULL
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_update_resolutions_once
+                ON update_resolutions(update_id, action);
             -- OHB2-P0-A0 (المخطّط فقط): حالة الدفعة/العنصر المحلية للمرفقات في قاعدة
             -- SQLite القائمة (نفس المالك — I2/I3/I5، بلا قاعدة ثانية/عمّال/مجدول).
             -- الدفعة **client-side** (I4/I6/§8.4): `t0` ختم UTC مطلق لأول ملف،
@@ -1786,10 +1803,33 @@ class Database:
             );
             CREATE INDEX IF NOT EXISTS idx_auto_review_owner_acceptance_review
                 ON auto_review_owner_acceptance(review_id, report_version);
+
+            -- OHB2-DEF-010 / O-5 (schema 17 → 18): مراجع callback قصيرة العمر. إضافي فقط:
+            -- `CREATE TABLE IF NOT EXISTS` ⇒ القواعد القديمة تاخد الجدول فاضي، ولا صفّ
+            -- قائم بيتغيّر (لا `ALTER` ولا إعادة كتابة بيانات). الرمز 12 حرفًا (72 بت)،
+            -- مربوط بالمالك/المحادثة/النطاق، ومؤقت (TTL 30 دقيقة، `REAL` epoch زي
+            -- `web_sessions`) ومُستهلك مرّة واحدة. الضمان: **أثر واحد على الأكثر لكل
+            -- رمز** — لا ادّعاء exactly-once لتسليم تيليجرام ولا ذرّية SQLite↔تيليجرام.
+            CREATE TABLE IF NOT EXISTS callback_refs (
+                token           TEXT PRIMARY KEY,
+                telegram_id     INTEGER NOT NULL,
+                conversation_id TEXT NOT NULL,
+                action_scope    TEXT NOT NULL,
+                created_at      REAL NOT NULL,
+                expires_at      REAL NOT NULL,
+                consumed_at     REAL,
+                CONSTRAINT ck_action_scope_nonempty CHECK (length(action_scope) > 0)
+            );
+            CREATE INDEX IF NOT EXISTS idx_callback_refs_expires ON callback_refs(expires_at);
+            CREATE INDEX IF NOT EXISTS idx_callback_refs_owner
+                ON callback_refs(telegram_id, conversation_id);
             """
         )
         self._migrate()
         self._conn.executescript(CONVERSATION_VIEWS_INDEX_SQL)
+        # OHB2-F01-L2/D5: أول رصد لصفوف قديمة بلا نتيجة ⇒ نصحّح تصنيف صف الفشل المشتقّ
+        # (`partial_or_unknown` → `legacy_null`) من غير مسّ السبب/التوقيت. idempotent.
+        self._classify_legacy_null_failures_nocommit()
         self._conn.commit()
 
     def _migrate(self) -> None:
@@ -3857,6 +3897,35 @@ class Database:
                 )
                 time.sleep(delay)
 
+    def deleted_conversation_ids(self) -> frozenset[str]:
+        """معرّفات الشاتات اللي عليها شاهد حذف — **قراءة واحدة** بميزانية إعادة واحدة.
+
+        OHB2-F03: المسار القديم كان بيفحص كل شات لوحده (`is_deleted_with_retry`)، فميزانية
+        الانتظار (0.25+0.5+1.0ث) كانت بتتحسب **لكل شات** على خيط الحلقة ⇒ تجميد يطول
+        بعدد الشاتات. هنا الميزانية بتتصرف **مرة واحدة** لكل طلب، والفلترة بعدها في الذاكرة.
+
+        نفس سياسة `is_deleted_with_retry`: العابر (BUSY/LOCKED) بس بيتعاد، والدائم أو
+        استنفاد الميزانية بيرفع **الاستثناء الأصلي** — فشل القاعدة **مايتحوّلش** لمجموعة
+        فاضية (الفراغ الحقيقي بس هو اللي بيرجّع مجموعة فاضية).
+        """
+        attempt = 0
+        while True:
+            try:
+                rows = self._conn.execute(
+                    "SELECT conversation_id FROM deleted_conversations"
+                ).fetchall()
+                return frozenset(r["conversation_id"] for r in rows)
+            except Exception as exc:  # noqa: BLE001 — التصنيف بيقرّر: عابر يُعاد، دائم يُرفع
+                if not is_transient_sqlite_error(exc) or attempt >= len(DEDUPE_RETRY_DELAYS):
+                    raise
+                delay = DEDUPE_RETRY_DELAYS[attempt]
+                attempt += 1
+                log.warning(
+                    "قراءة شواهد الحذف: فشل SQLite عابر (%s) — إعادة محاولة %d/%d بعد %.2fث",
+                    type(exc).__name__, attempt, len(DEDUPE_RETRY_DELAYS), delay,
+                )
+                time.sleep(delay)
+
     def _tombstone_nocommit(self, conversation_id: str, now: str) -> None:
         """يسجّل شاهد الحذف **داخل معاملة المستدعي** (idempotent: أول مرة بس تحفظ وقت الحذف)."""
         self._conn.execute(
@@ -5103,11 +5172,15 @@ class Database:
     ) -> None:
         """يسجّل **نتيجة دائمة** لتحديث (بـ upsert).
 
-        - النتائج **المؤهّلة** (`durable_*`/`explicitly_ignored`/`duplicate_completed`)
-          بتتكتب في `processed_updates.outcome` (دليل الإقرار).
+        - النتائج **المؤهّلة** (`durable_*`/`explicitly_ignored`/`duplicate_completed`/
+          `rejected_ineligible`/`operator_skipped`) بتتكتب في `processed_updates.outcome`
+          (دليل الإقرار).
         - النتائج **غير المؤهّلة** (`failed_*`/`partial_or_unknown`) بتتكتب في
-          `update_failures` (قرار مُوثَّق) **و** `processed_updates.outcome` (للرصد) —
-          فمستحيل تتحوّل لنجاح.
+          `update_failures` **بس** — **مش** في `processed_updates` — لأن `processed_updates`
+          هو مصدر الديدَب: صف فشل فيه كان هيتقري «مكرّر» فتُفقد إعادة التسليم. غياب النتيجة
+          من `processed_updates` = غير مؤهّل (fail-closed) + إعادة التسليم تنفّذ.
+        - `reason` عند التحديث: قيمة غير `NULL` تستبدل القديمة، و`NULL` **مايمحوش** سببًا
+          محفوظًا (OHB2-F01/N1).
 
         `commit=False` للاستخدام **جوه معاملة المستدعي** (ذرّية مع العملية الدائمة).
         """
@@ -5127,8 +5200,12 @@ class Database:
             self._conn.execute(
                 "INSERT INTO update_failures(update_id, outcome, reason, failed_at) "
                 "VALUES(?, ?, ?, ?) "
+                # OHB2-F01/N1: سبب `NULL` **مايمحوش** سببًا محفوظًا؛ سبب أحدث غير `NULL`
+                # يستبدل القديم (آخر تشخيص معروف هو الأنفع للمشغّل).
                 "ON CONFLICT(update_id) DO UPDATE SET "
-                "outcome=excluded.outcome, reason=excluded.reason, failed_at=excluded.failed_at",
+                "outcome=excluded.outcome, "
+                "reason=COALESCE(excluded.reason, update_failures.reason), "
+                "failed_at=excluded.failed_at",
                 (int(update_id), outcome, reason, now),
             )
         if commit:
@@ -5140,12 +5217,24 @@ class Database:
         بتقرا `processed_updates.outcome` الأول (دليل الإقرار)، وترجع لـ
         `update_failures.outcome` لو التحديث مسجّل فشل بس (للرصد). `None` لو مالوش أي
         نتيجة مسجّلة (⇒ غير مؤهّل، fail-closed).
+
+        OHB2-F01-L2: صف قديم بـ`outcome IS NULL` بيدّي `legacy_null`، أو `operator_skipped`
+        لو المشغّل حسمه صراحةً — القرار في `update_resolutions`، والعمود نفسه بيفضل NULL.
         """
+        from . import update_outcomes as _uo
+
         row = self._conn.execute(
             "SELECT outcome FROM processed_updates WHERE update_id=?", (int(update_id),)
         ).fetchone()
-        if row is not None and row["outcome"] is not None:
-            return row["outcome"]
+        if row is not None:
+            if row["outcome"] is not None:
+                return row["outcome"]
+            return self._legacy_outcome_in_txn(update_id)
+        # OHB2-F01-L2/B: الصف اتقلّم بعد ما الحدّ عدّاه — القرار المسجّل في
+        # `update_resolutions` (append-only) لسه بيمثّل الحالة المحسومة. من غير كده كان
+        # الحسم بيضيع من العرض بعد التقليم.
+        if self._legacy_resolution_in_txn(update_id):
+            return _uo.OPERATOR_SKIPPED
         return self.update_failure(update_id)
 
     def update_failure(self, update_id: int) -> str | None:
@@ -5154,6 +5243,344 @@ class Database:
             "SELECT outcome FROM update_failures WHERE update_id=?", (int(update_id),)
         ).fetchone()
         return row["outcome"] if row else None
+
+    # ------------------------------------------------- OHB2-F01: قرار المشغّل
+    # رموز نتيجة `record_operator_skip` (حتمية، بيستخدمها الـ handler للرسائل).
+    SKIP_RESOLUTION_ACTION = "skip"
+    SKIP_OK = "skipped"
+    SKIP_ALREADY_RESOLVED = "already_resolved"
+    SKIP_ALREADY_ACKNOWLEDGED = "already_acknowledged"
+    SKIP_UNKNOWN_UPDATE = "unknown_update"
+    SKIP_NOT_SKIPPABLE = "not_skippable"
+    # OHB2-F01-L2: رموز قرار المشغّل على **صف قديم بلا نتيجة** (`outcome IS NULL`).
+    LEGACY_SKIP_OK = "legacy_skipped"
+    LEGACY_SKIP_NOT_LEGACY = "not_legacy"
+    # الفئات اللي المشغّل يقدر يتخطّاها صراحةً: الدائم والعابر (OD-5) والغامض/الجزئي
+    # (OHB2-F01-L1). القائمة **مغلقة** (allow-list) ⇒ أي فئة تانية — أو قيمة غريبة —
+    # بترجع `not_skippable`. التخطّي هنا بيمنع إعادة تنفيذ الـ handler بس؛ **مش** إثبات
+    # ولا إصلاح ولا تسوية لأي أثر خارجي.
+    _SKIPPABLE_OUTCOMES = frozenset(
+        {"failed_permanent", "failed_transient", "partial_or_unknown"}
+    )
+
+    def record_operator_skip(
+        self, update_id: int, *, reason: str, actor_id: int, now: str
+    ) -> str:
+        """قرار مشغّل صريح بتخطّي **تحديث فاشل واحد** (append-only + نتيجة مؤهّلة).
+
+        كل الحالة بتتقرأ وتتكتب **جوه معاملة `BEGIN IMMEDIATE` واحدة**:
+          1. الحدّ المحفوظ (`acknowledgment_boundary`) — نفس المعاملة ⇒ مفيش قراءة-ثم-
+             كتابة متسابقة مع `commit_batch_outcomes` (اللي بيبدأ بنفس الأمر).
+          2. رفض لو `processed_updates` فيه الصف (سبق حسمه/نجح).
+          3. رفض لو `update_id <= الحدّ` (متأكَّد عند تيليجرام بالفعل).
+          4. رفض لو مفيش صف `update_failures` مطابق (تحديث ماوصلناش/مش فاشل).
+          5. رفض لو فئة الفشل بره `_SKIPPABLE_OUTCOMES` (القائمة المغلقة).
+          6. إدخال سجل تدقيق واحد (الفهرس الفريد يمنع أي تكرار/تزامن).
+          7. كتابة `processed_updates.outcome = operator_skipped`.
+        الـ commit بيغطّي (6)+(7) معًا؛ أي فشل ⇒ rollback للاتنين. `update_failures`
+        **مايتلمسش** ⇒ دليل الفشل الأصلي محفوظ.
+
+        بترجّع رمزًا حتميًا من `SKIP_*`.
+        """
+        from . import update_outcomes as _uo
+
+        conn = self._conn
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key=?", (self.ACK_BOUNDARY_KEY,)
+            ).fetchone()
+            boundary = (
+                int(row["value"]) if row is not None and row["value"] is not None else None
+            )
+            if conn.execute(
+                "SELECT 1 FROM processed_updates WHERE update_id=?", (int(update_id),)
+            ).fetchone():
+                conn.rollback()
+                return self.SKIP_ALREADY_RESOLVED
+            if boundary is not None and int(update_id) <= boundary:
+                conn.rollback()
+                return self.SKIP_ALREADY_ACKNOWLEDGED
+            failure = conn.execute(
+                "SELECT outcome FROM update_failures WHERE update_id=?", (int(update_id),)
+            ).fetchone()
+            if failure is None:
+                conn.rollback()
+                return self.SKIP_UNKNOWN_UPDATE
+            prior = failure["outcome"]
+            if prior not in self._SKIPPABLE_OUTCOMES:
+                conn.rollback()
+                return self.SKIP_NOT_SKIPPABLE
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO update_resolutions("
+                "update_id, action, prior_outcome, reason, actor_id, created_at) "
+                "VALUES(?, ?, ?, ?, ?, ?)",
+                (
+                    int(update_id),
+                    self.SKIP_RESOLUTION_ACTION,
+                    prior,
+                    reason,
+                    int(actor_id),
+                    now,
+                ),
+            )
+            if cur.rowcount != 1:
+                # الفهرس الفريد رفض الإدخال ⇒ قرار سابق بنفس (update_id, action).
+                conn.rollback()
+                return self.SKIP_ALREADY_RESOLVED
+            conn.execute(
+                "INSERT INTO processed_updates(update_id, processed_at, outcome) "
+                "VALUES(?, ?, ?) "
+                "ON CONFLICT(update_id) DO UPDATE SET outcome=excluded.outcome",
+                (int(update_id), now, _uo.OPERATOR_SKIPPED),
+            )
+            conn.commit()
+            return self.SKIP_OK
+        except Exception:
+            conn.rollback()
+            raise
+
+    # -------------------------------------------- OHB2-F01-L2: صفوف قديمة (NULL)
+    def _legacy_resolution_in_txn(self, update_id: int) -> bool:
+        """فيه قرار مشغّل مسجّل (append-only) للتحديث ده؟
+
+        المصدر الدائم للحالة المحسومة هو `update_resolutions` نفسه — **مش** الصف في
+        `processed_updates` (الصف ممكن يتقلّم بعد ما الحدّ يعدّيه). عشان كده الفحص ما
+        بيعتمدش على وجود الصف (OHB2-F01-L2/B).
+        """
+        return (
+            self._conn.execute(
+                "SELECT 1 FROM update_resolutions WHERE update_id=? AND action=? LIMIT 1",
+                (int(update_id), self.SKIP_RESOLUTION_ACTION),
+            ).fetchone()
+            is not None
+        )
+
+    def _legacy_outcome_in_txn(self, update_id: int) -> str:
+        """نتيجة صف قديم (بلا نتيجة في `processed_updates`) — بأسبقية صريحة:
+
+        1. قرار مشغّل مسجّل ⇒ `operator_skipped` (مؤهّل).
+        2. **فئة فشل حقيقية** محفوظة في `update_failures` (`failed_permanent`/
+           `failed_transient`/أي قيمة مخزّنة غير مشتقّة) ⇒ **هي اللي تغلب**، بلا أي
+           إعادة كتابة ⇒ دليل التصنيف الأصلي محفوظ (OHB2-F01-L2/M1).
+        3. وإلا ⇒ `legacy_null` (غير مؤهّل).
+
+        الفئات **المشتقّة آليًا** (`partial_or_unknown` من غياب النتيجة، و`legacy_null`
+        نفسها) **مش** دليل فشل ⇒ مايغلبوش الحالة القديمة (D5 بيصنّفها `legacy_null`).
+        """
+        from . import update_outcomes as _uo
+
+        if self._legacy_resolution_in_txn(update_id):
+            return _uo.OPERATOR_SKIPPED
+        row = self._conn.execute(
+            "SELECT outcome FROM update_failures WHERE update_id=?", (int(update_id),)
+        ).fetchone()
+        if row is not None and row["outcome"] not in (
+            _uo.PARTIAL_OR_UNKNOWN,
+            _uo.LEGACY_NULL,
+            None,
+            "",
+        ):
+            return row["outcome"]
+        return _uo.LEGACY_NULL
+
+    def record_legacy_null_resolution(
+        self, update_id: int, *, reason: str, actor_id: int, now: str
+    ) -> str:
+        """قرار مشغّل صريح على **صف قديم بلا نتيجة** (`processed_updates.outcome IS NULL`).
+
+        الصفوف دي سابقة لعمود `outcome`، ومصدرها **غير معروف**: ممكن المعالجة نجحت، أو
+        فشلت، أو ضاعت (نافذة الفقد قبل P1). عشان كده:
+        - **مفيش replay ولا إعادة تنفيذ** لأي handler.
+        - **مفيش ادّعاء نجاح**: `processed_updates.outcome` بيفضل **NULL** (دليل تاريخي)،
+          والقرار بيتسجّل في `update_resolutions` بس (`prior_outcome='legacy_null'`).
+        - `update_failures` المشتقّ (لو موجود بـ`partial_or_unknown`) بيتصنّف `legacy_null`
+          **من غير** مسّ `reason` أو `failed_at`، ومفيش صف جديد بيتولّد.
+
+        كل ده جوه `BEGIN IMMEDIATE` واحدة: قراءة الحدّ + إعادة فحص الأهلية + سجل التدقيق.
+        الفهرس الفريد على `(update_id, action)` بيمنع أي قرار مكرّر/متزامن، وأي فشل ⇒ rollback.
+
+        بترجّع رمزًا حتميًا من `LEGACY_SKIP_*` / `SKIP_*`.
+        """
+        from . import update_outcomes as _uo
+
+        conn = self._conn
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key=?", (self.ACK_BOUNDARY_KEY,)
+            ).fetchone()
+            boundary = (
+                int(row["value"]) if row is not None and row["value"] is not None else None
+            )
+            processed = conn.execute(
+                "SELECT outcome FROM processed_updates WHERE update_id=?", (int(update_id),)
+            ).fetchone()
+            if processed is None:
+                conn.rollback()
+                return self.SKIP_UNKNOWN_UPDATE
+            if processed["outcome"] is not None:
+                conn.rollback()
+                return self.LEGACY_SKIP_NOT_LEGACY
+            if boundary is not None and int(update_id) <= boundary:
+                conn.rollback()
+                return self.SKIP_ALREADY_ACKNOWLEDGED
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO update_resolutions("
+                "update_id, action, prior_outcome, reason, actor_id, created_at) "
+                "VALUES(?, ?, ?, ?, ?, ?)",
+                (
+                    int(update_id),
+                    self.SKIP_RESOLUTION_ACTION,
+                    _uo.LEGACY_NULL,
+                    reason,
+                    int(actor_id),
+                    now,
+                ),
+            )
+            if cur.rowcount != 1:
+                conn.rollback()
+                return self.SKIP_ALREADY_RESOLVED
+            conn.execute(
+                "UPDATE update_failures SET outcome=? WHERE update_id=? AND outcome=?",
+                (_uo.LEGACY_NULL, int(update_id), _uo.PARTIAL_OR_UNKNOWN),
+            )
+            conn.commit()
+            return self.LEGACY_SKIP_OK
+        except Exception:
+            conn.rollback()
+            raise
+
+    def list_legacy_null_rows(self, boundary: int | None, limit: int = 10) -> list:
+        """صفوف قديمة (`outcome IS NULL`) **غير محسومة** بعد الحدّ — قراءة فقط.
+
+        بترجّع `update_id` + وقت التسجيل + فئة/سبب الفشل المشتقّ (لو موجود). مفيش أي
+        محتوى رسائل ولا معرّفات مستخدمين.
+        """
+        sql = (
+            "SELECT p.update_id AS update_id, p.processed_at AS processed_at, "
+            "       f.outcome AS failure_outcome, f.reason AS failure_reason "
+            "FROM processed_updates p "
+            "LEFT JOIN update_failures f ON f.update_id = p.update_id "
+            "WHERE p.outcome IS NULL "
+            "  AND NOT EXISTS ("
+            "    SELECT 1 FROM update_resolutions r WHERE r.update_id = p.update_id"
+            "  )"
+        )
+        params: list = []
+        if boundary is not None:
+            sql += " AND p.update_id > ?"
+            params.append(int(boundary))
+        sql += " ORDER BY p.update_id ASC LIMIT ?"
+        params.append(int(limit))
+        return list(self._conn.execute(sql, params).fetchall())
+
+    def count_legacy_null_rows(self, boundary: int | None) -> int:
+        """عدد الصفوف القديمة غير المحسومة بعد الحدّ (قراءة فقط)."""
+        sql = (
+            "SELECT COUNT(*) AS n FROM processed_updates p WHERE p.outcome IS NULL "
+            "AND NOT EXISTS (SELECT 1 FROM update_resolutions r WHERE r.update_id = p.update_id)"
+        )
+        params: list = []
+        if boundary is not None:
+            sql += " AND p.update_id > ?"
+            params.append(int(boundary))
+        return int(self._conn.execute(sql, params).fetchone()["n"])
+
+    def _classify_legacy_null_failures_nocommit(self) -> int:
+        """D5: تصنيف صفوف `update_failures` المشتقّة للصفوف القديمة كـ`legacy_null`.
+
+        بيمسّ **بس** الفئة المشتقّة آليًا `partial_or_unknown` (اللي بتتولّد من غياب
+        النتيجة، مش من فشل حقيقي) واللي ليها صف `processed_updates` بـNULL.
+        `reason` و`failed_at` **مايتغيّرش**، ومفيش صف جديد بيتولّد. idempotent.
+        """
+        from . import update_outcomes as _uo
+
+        # فحص قراءة أولًا: الفتح ما بياخدش قفل كتابة إلا لو فيه حاجة فعلية للتصنيف
+        # (قاعدة سليمة = صفر كتابة، ومفيش انتظار لقفل حد تاني).
+        pending = self._conn.execute(
+            "SELECT 1 FROM update_failures f "
+            "JOIN processed_updates p ON p.update_id = f.update_id "
+            "WHERE f.outcome=? AND p.outcome IS NULL LIMIT 1",
+            (_uo.PARTIAL_OR_UNKNOWN,),
+        ).fetchone()
+        if pending is None:
+            return 0
+        cur = self._conn.execute(
+            "UPDATE update_failures SET outcome=? "
+            "WHERE outcome=? AND update_id IN ("
+            "  SELECT update_id FROM processed_updates WHERE outcome IS NULL"
+            ")",
+            (_uo.LEGACY_NULL, _uo.PARTIAL_OR_UNKNOWN),
+        )
+        return cur.rowcount
+
+    def log_legacy_null_summary(self) -> int:
+        """D6: تحذير عند الفتح بعدد الصفوف القديمة المعلّقة — بلا أي بيانات حساسة."""
+        count = self.count_legacy_null_rows(self.get_acknowledgment_boundary())
+        if count:
+            log.warning(
+                "صفوف تحديث قديمة بلا نتيجة (legacy NULL) بعد حدّ الإقرار: %d — "
+                "محتاجة قرار مشغّل صريح عبر /updates_skip_legacy. مفيش إعادة تنفيذ تلقائية.",
+                count,
+            )
+        return count
+
+    # OHB2-F01-L2/A: صف الفشل **مش معلّق** لو:
+    #   - عليه قرار مشغّل مسجّل (محسوم ⇒ مش مستني إجراء)، أو
+    #   - ليه صف `processed_updates` بـNULL (صف قديم ⇒ بيتعرض في قسمه المخصص).
+    # الشرط بيتفعّل بـ`outstanding_only=True` من `/updates_status` بس، عشان أي مستدعي
+    # تاني (أو اختبار قديم) يفضل شايف نفس السلوك السابق.
+    _NOT_OUTSTANDING_SQL = (
+        " AND NOT EXISTS ("
+        "   SELECT 1 FROM update_resolutions r WHERE r.update_id = update_failures.update_id"
+        " )"
+        " AND NOT EXISTS ("
+        "   SELECT 1 FROM processed_updates p"
+        "   WHERE p.update_id = update_failures.update_id AND p.outcome IS NULL"
+        " )"
+    )
+
+    def list_outstanding_update_failures(
+        self, boundary: int | None, limit: int = 20, *, outstanding_only: bool = False
+    ) -> list:
+        """صفوف الفشل **بعد** الحدّ (مرتّبة بالمعرّف) — قراءة فقط، بدون أي محتوى رسائل."""
+        sql = (
+            "SELECT update_id, outcome, reason, failed_at FROM update_failures WHERE 1=1"
+        )
+        params: list = []
+        if boundary is not None:
+            sql += " AND update_id > ?"
+            params.append(int(boundary))
+        if outstanding_only:
+            sql += self._NOT_OUTSTANDING_SQL
+        sql += " ORDER BY update_id ASC LIMIT ?"
+        params.append(int(limit))
+        return list(self._conn.execute(sql, tuple(params)).fetchall())
+
+    def count_outstanding_update_failures(
+        self, boundary: int | None, *, outstanding_only: bool = False
+    ) -> int:
+        """عدد صفوف الفشل بعد الحدّ (قراءة فقط)."""
+        sql = "SELECT COUNT(*) AS n FROM update_failures WHERE 1=1"
+        params: list = []
+        if boundary is not None:
+            sql += " AND update_id > ?"
+            params.append(int(boundary))
+        if outstanding_only:
+            sql += self._NOT_OUTSTANDING_SQL
+        row = self._conn.execute(sql, tuple(params)).fetchone()
+        return int(row["n"]) if row is not None else 0
+
+    def list_recent_update_resolutions(self, limit: int = 5) -> list:
+        """آخر قرارات المشغّل (الأحدث أولًا) — قراءة فقط."""
+        return list(
+            self._conn.execute(
+                "SELECT update_id, action, prior_outcome, created_at, actor_id "
+                "FROM update_resolutions ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        )
 
     def is_update_acknowledgment_eligible(self, update_id: int) -> bool:
         """هل التحديث مؤهّل للإقرار؟ (fail-closed: أي نتيجة غير مؤهّلة أو NULL ⇒ False)."""
@@ -5195,6 +5622,14 @@ class Database:
         try:
             for update_id, outcome in outcomes:
                 if _uo.is_ack_eligible(outcome):
+                    # OHB2-F01-L2: صف قديم حسمه المشغّل ⇒ القرار مسجّل في
+                    # `update_resolutions` بس، و`processed_updates.outcome` بيفضل **NULL**
+                    # (دليل تاريخي). بنعدّيه كمؤهّل للحدّ من غير أي كتابة على الصف —
+                    # كتابة `operator_skipped` هنا كانت هتمحو حقيقة NULL.
+                    if outcome == _uo.OPERATOR_SKIPPED and self._legacy_resolution_in_txn(
+                        update_id
+                    ):
+                        continue
                     conn.execute(
                         "INSERT INTO processed_updates(update_id, processed_at, outcome) "
                         "VALUES(?, ?, ?) "
@@ -5207,8 +5642,12 @@ class Database:
                     conn.execute(
                         "INSERT INTO update_failures(update_id, outcome, reason, failed_at) "
                         "VALUES(?, ?, ?, ?) "
+                        # OHB2-F01/N1: هنا بنوصل بـ `reason=None` عمدًا (النتيجة نفسها مش
+                        # بتشيل سبب). من غير `COALESCE` كان السبب اللي سجّله
+                        # `record_update_failure` بيتمحى في نفس الدفعة ⇒ فقد دليل تشخيصي.
                         "ON CONFLICT(update_id) DO UPDATE SET "
-                        "outcome=excluded.outcome, reason=excluded.reason, "
+                        "outcome=excluded.outcome, "
+                        "reason=COALESCE(excluded.reason, update_failures.reason), "
                         "failed_at=excluded.failed_at",
                         (int(update_id), outcome, None, now),
                     )
@@ -5240,10 +5679,19 @@ class Database:
             raise
 
     def _outcome_in_txn(self, update_id: int) -> str | None:
+        from . import update_outcomes as _uo
+
         row = self._conn.execute(
             "SELECT outcome FROM processed_updates WHERE update_id=?", (int(update_id),)
         ).fetchone()
-        return row["outcome"] if row else None
+        if row is None:
+            # OHB2-F01-L2/B: صف متقلّم + قرار مشغّل مسجّل ⇒ الحالة المحسومة محفوظة.
+            return _uo.OPERATOR_SKIPPED if self._legacy_resolution_in_txn(update_id) else None
+        if row["outcome"] is not None:
+            return row["outcome"]
+        # OHB2-F01-L2: صف قديم بلا نتيجة ⇒ `legacy_null` (غير مؤهّل)، أو `operator_skipped`
+        # لو المشغّل حسمه. **مفيش** أي كتابة على العمود (الدليل التاريخي بيفضل NULL).
+        return self._legacy_outcome_in_txn(update_id)
 
     def get_acknowledgment_boundary(self) -> int | None:
         """الحدّ المحلي المُثبَّت (None لو مفيش). ده **مش** إقرار تيليجرام."""
@@ -10045,8 +10493,168 @@ class Database:
             # OHB2-PHASE1A: تنظيف جلسات الـ Mini App المنتهية عند الإقلاع (داخل نفس
             # دورة الصيانة — مفيش worker/مجدول جديد). غير حرج: لو فشل ما نوقفش الإقلاع.
             self.prune_web_sessions(time.time())
+            # OHB2-DEF-010/O-3: مراجع الـcallback المنتهية — دفعة محدودة (200)، ونفس
+            # الميزانية للصفوف الزائدة. `prune_callback_refs` ما بترميش على فشل القاعدة.
+            self.prune_callback_refs(time.time())
         except sqlite3.Error as exc:
             # الصيانة مش حرجة: القاعدة سليمة، فمنعطّلش البوت عشانها.
             log.warning("صيانة قاعدة البيانات اتخطّت (%s)", type(exc).__name__)
         self.integrity_ok = True
         return True
+
+    # ------------------------------------------------------------------
+    # OHB2-DEF-010 / O-1..O-7: مراجع callback قصيرة العمر (schema 18)
+    # ------------------------------------------------------------------
+    def issue_callback_ref(
+        self,
+        conversation_id: str,
+        telegram_id: int,
+        action_scope: str,
+        *,
+        now: float | None = None,
+    ) -> str:
+        """يُصدر رمزًا جديدًا مربوطًا بالمالك/المحادثة/النطاق (O-1/O-2/O-3).
+
+        **يملك معاملته**: `with self._conn` (BEGIN/commit ضمنيًا). يُستدعى وقت بناء
+        الـkeyboard، ولا يُستدعى من داخل معاملة مفتوحة (وإلا لأُنهيت معاملة المستدعي).
+
+        سقف الصفوف (`MAX_ROWS`) يُطبَّق **قبل** الإدراج (insert-path cap، O-3).
+        تصادم المفتاح الأساسي ⇒ رمز جديد، بحد أقصى `ISSUE_RETRIES` محاولات.
+        """
+        if not callback_refs.is_known_scope(action_scope):
+            raise ValueError(f"unknown callback action scope: {action_scope!r}")
+        if not conversation_id or len(conversation_id) > 64:
+            raise ValueError("conversation_id must be 1..64 chars")
+        issued_at = float(now) if now is not None else time.time()
+        expires_at = issued_at + callback_refs.TTL_SECONDS
+        for attempt in range(callback_refs.ISSUE_RETRIES):
+            token = callback_refs.generate_token()
+            live = 0
+            try:
+                with self._conn:
+                    # A4-a: تنظيف **المنتهي فقط** قبل الإدراج؛ لا إبطال لمرجع حيّ.
+                    self._cap_callback_refs_nocommit(issued_at)
+                    live = self._count_callback_refs_nocommit()
+                    if live < callback_refs.MAX_ROWS:
+                        self._conn.execute(
+                            "INSERT INTO callback_refs "
+                            "(token, telegram_id, conversation_id, action_scope, created_at, "
+                            "expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+                            (
+                                token,
+                                int(telegram_id),
+                                conversation_id,
+                                action_scope,
+                                issued_at,
+                                expires_at,
+                            ),
+                        )
+                        return token
+                # وصلنا هنا فقط عند الامتلاء: معاملة التنظيف اتعملت commit، ولا صف جديد اتكتب.
+                self._report_capacity_exhausted(live, action_scope)
+                raise callback_refs.CallbackRefCapacityExhausted(
+                    live, callback_refs.MAX_ROWS, action_scope
+                )
+            except sqlite3.IntegrityError:
+                if attempt == callback_refs.ISSUE_RETRIES - 1:
+                    raise
+        raise AssertionError("unreachable")
+
+    def _report_capacity_exhausted(self, live: int, action_scope: str) -> None:
+        """تحذير واحد مقيّد لكل حدث رفض (A4-a) — أعداد ونطاق فقط، بلا رموز أو معرّفات."""
+        log.warning(
+            "سعة مراجع الـcallback ممتلئة — رفض إصدار جديد (live=%d, max=%d, scope=%s)",
+            int(live),
+            int(callback_refs.MAX_ROWS),
+            action_scope,
+        )
+
+    def _cap_callback_refs_nocommit(self, now: float) -> None:
+        """سقف الإدراج (O-3): لو وصلنا `MAX_ROWS` ننظّف أولًا — داخل معاملة المستدعي."""
+        live = int(
+            self._conn.execute("SELECT COUNT(*) AS n FROM callback_refs").fetchone()["n"]
+        )
+        if live >= callback_refs.MAX_ROWS:
+            self._prune_callback_refs_nocommit(now, callback_refs.PRUNE_BATCH)
+
+    def lookup_callback_ref(self, token: str) -> dict | None:
+        """قراءة صف الرمز كما هو (بلا حكم) — للتشخيص/الاختبارات."""
+        row = self._conn.execute(
+            "SELECT token, telegram_id, conversation_id, action_scope, created_at, "
+            "expires_at, consumed_at FROM callback_refs WHERE token = ?",
+            (token,),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def consume_callback_ref_nocommit(
+        self, token: str, *, telegram_id: int, action_scope: str, now: float
+    ) -> tuple[dict | None, str]:
+        """يستهلك الرمز **داخل معاملة المستدعي** (O-4): لا BEGIN/commit/rollback هنا.
+
+        يرجّع `(row, status)` حيث status ∈ {ok, missing, expired, consumed, owner,
+        scope, raced}. لا إجراء عند أي status غير `ok`. الاستهلاك ذرّي بالشرط
+        `consumed_at IS NULL` — أثر واحد على الأكثر لكل رمز (لا exactly-once للإرسال).
+        """
+        row = self._conn.execute(
+            "SELECT token, telegram_id, conversation_id, action_scope, created_at, "
+            "expires_at, consumed_at FROM callback_refs WHERE token = ?",
+            (token,),
+        ).fetchone()
+        if row is None:
+            return None, callback_refs.MISSING
+        try:
+            expires_at = float(row["expires_at"])
+        except (TypeError, ValueError):
+            return None, callback_refs.EXPIRED
+        if float(now) >= expires_at:
+            return None, callback_refs.EXPIRED
+        if row["consumed_at"] is not None:
+            return None, callback_refs.CONSUMED
+        if int(row["telegram_id"]) != int(telegram_id):
+            return None, callback_refs.OWNER
+        if str(row["action_scope"]) != str(action_scope):
+            return None, callback_refs.SCOPE
+        cur = self._conn.execute(
+            "UPDATE callback_refs SET consumed_at = ? WHERE token = ? AND consumed_at IS NULL",
+            (float(now), token),
+        )
+        if cur.rowcount != 1:
+            return None, callback_refs.RACED
+        return dict(row), callback_refs.OK
+
+    def prune_callback_refs(
+        self, now: float, *, batch: int = callback_refs.PRUNE_BATCH
+    ) -> int:
+        """تنظيف محدود (O-3). غير حرج: أي فشل قاعدة ⇒ 0 بلا رمي."""
+        try:
+            with self._conn:
+                return self._prune_callback_refs_nocommit(now, batch)
+        except sqlite3.Error as exc:
+            log.warning("تنظيف مراجع الـcallback اتخطّى (%s)", type(exc).__name__)
+            return 0
+
+    def _prune_callback_refs_nocommit(self, now: float, batch: int) -> int:
+        """يحذف **المنتهي فقط** (`expires_at <= now`)، الأقدم انتهاءً، بحدّ `batch`.
+
+        A4-a: لا يوجد أي مسار يحذف مرجعًا غير منتهٍ لصنع مساحة. الامتلاء بمراجع حيّة
+        يُعالَج برفض الإصدار (`CallbackRefCapacityExhausted`)، لا بالحذف.
+        """
+        limit = max(int(batch), 0)
+        if limit == 0:
+            return 0
+        cur = self._conn.execute(
+            "DELETE FROM callback_refs WHERE token IN ("
+            "  SELECT token FROM callback_refs WHERE expires_at <= ?"
+            "  ORDER BY expires_at LIMIT ?)",
+            (float(now), limit),
+        )
+        return max(cur.rowcount, 0)
+
+    def _count_callback_refs_nocommit(self) -> int:
+        """عدد الصفوف الحالي — داخل معاملة المستدعي (بلا BEGIN)."""
+        return int(
+            self._conn.execute("SELECT COUNT(*) AS n FROM callback_refs").fetchone()["n"]
+        )
+
+    def count_callback_refs(self) -> int:
+        return self._count_callback_refs_nocommit()

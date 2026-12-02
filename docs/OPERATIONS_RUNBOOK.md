@@ -65,7 +65,7 @@ python -m pytest -q
 | `MINI_APP_RATE_MAX_KEYS` | لا | `4096` | رقم صحيح موجب |
 | `MINI_APP_TRUSTED_PROXIES` | لا | — | IPs/CIDRs مفصولة بفواصل؛ قيمة غير صالحة ⇒ `ConfigError` |
 | `ATTACHMENT_DOCUMENT_INTAKE_ENABLED` | لا | `0` | `1`/`0` (مفتاح تخزين المستندات؛ `1` تفعيل صريح لمسار التخزين المحلي — راجع `OD-03`) |
-| `REVIEW_ENABLED` | لا | `0` | `1`/`0`؛ `1` يفعّل **التحقق من إعدادات المراجعة** ويجعل الدورة مؤهلة للإعداد فقط. **لا يفعّل worker المراجعة ولا يبدأ أي تنفيذ خارجي** (R2–R7) |
+| `REVIEW_ENABLED` | لا | `0` | `1`/`0`. **`1` مرفوض حاليًا بـ`ConfigError`** (OHB2-F02/D1): تنفيذ المراجعة غير مدعوم لأن `ReviewWorker` غير موصول بدورة حياة التطبيق. الافتراضي `0` و`0` الصريح يعملان عادي بلا مفاتيح مراجعة |
 | `REVIEW_REPOS` | عند التفعيل | — | قائمة `owner/repo` مفصولة بفواصل؛ مطلوبة عند `REVIEW_ENABLED=1` |
 | `REVIEWER_PROVIDER` | عند التفعيل | — | معرّف provider صالح (حروف صغيرة/أرقام/_/-)؛ مطلوب عند التفعيل |
 | `REVIEWER_API_BASE` | عند التفعيل | — | `http(s)://` بلا userinfo/fragment/query؛ `https` لمضيف خارجي؛ مطلوب عند التفعيل |
@@ -93,17 +93,24 @@ python -m pytest -q
   - `PRAGMA journal_mode=WAL` — يسمح بالقراءة أثناء الكتابة (الـ handlers والمراقب
     بيكتبوا في وقت واحد).
   - `PRAGMA busy_timeout=5000` — بدل ما يرمي `database is locked`، بيستنى لحد 5 ثواني.
-  - `CREATE TABLE IF NOT EXISTS` للجداول (المصدر: `bot/db.py::_init_schema`؛ **27** جدول):
+  - `CREATE TABLE IF NOT EXISTS` للجداول (المصدر: `bot/db.py::_init_schema`؛ **29** جدول):
     `watched`, `user_state`, `conversation_views`, `outbox`, `creation_jobs`, `completion_pending`,
     `settings`, `notification_state`, `notifier_pending`, `notifier_retry_not_before`,
     `notification_inbox`, `deleted_conversations`, `web_sessions`, `processed_updates`,
-    `update_failures`, `attachment_batches`, `attachment_items`, `attachment_message_identity`,
+    `update_failures`, `update_resolutions`, `attachment_batches`, `attachment_items`,
+    `attachment_message_identity`,
     `auto_review_provider_snapshots`, `auto_reviews`, `auto_review_memberships`,
     `auto_review_pending_memberships`, `auto_review_stages`, `auto_review_evidence`,
-    `auto_review_leases`, `auto_review_reports`, `auto_review_owner_acceptance`
+    `auto_review_leases`, `auto_review_reports`, `auto_review_owner_acceptance`,
+    `callback_refs`
     (+ فهارس `idx_outbox_status`, `idx_creation_jobs_status`,
     `idx_conversation_views_active_message`, `idx_conversation_views_due`).
     اختبار تكافؤ (`NEW-DEF-08`) بيقارن العدد ده مع `bot/db.py` تلقائيًا.
+  - **`callback_refs` (OHB2-DEF-010 / O-5):** رموز `callback_data` قصيرة العمر — 12 حرفًا
+    (72 بت) بدل `conversation_id` الخام (سقف تيليجرام 64 بايت)، TTL 30 دقيقة، بحد أقصى
+    5,000 صف، وتنظيف محدود (200/دفعة) عند الإقلاع وعند الإدراج. كل رمز مربوط بالمالك
+    والمحادثة والنطاق، ومُستهلك **مرّة واحدة** (ذرّي). الضمان: **أثر واحد على الأكثر لكل
+    رمز** — مش تسليم مرّة واحدة من تيليجرام، ومش ذرّية بين SQLite وتيليجرام.
   - **جدول التحديث التلقائي:** `conversation_views` بيحفظ **رسالة العرض الواحدة**
     (`view_id`, `target_token`, `telegram_id`, `chat_id`, `message_id`)، وبصمة المحتوى،
     و`generation`، و`lease_token`/`lease_until`، وموعد الفحص التالي، وحالة `active`،
@@ -157,9 +164,12 @@ python -m pytest -q
     `auto_review_owner_acceptance` بعد إعادة التحقق من المالك والمحادثة والنسخة.
     **R6 لا يبدأ worker المراجعة تلقائيًا ولا يغيّر `REVIEW_ENABLED`.**
 - **حدود تفعيل المراجعة (R2–R7) — لا تخلط بينها:**
-  - **وجود الإعداد:** `REVIEW_ENABLED=1` يجعل `Settings` تتحقق من `REVIEW_REPOS`،
-    `REVIEWER_PROVIDER`، `REVIEWER_API_BASE`، و`REVIEWER_API_KEY`. غياب أي منها أو
-    قيمة غير صالحة ⇒ `ConfigError` عند التحميل، وليس بدء مراجعة.
+  - **الحالة الحالية (OHB2-F02/D1):** `REVIEW_ENABLED=1` **مرفوض** بـ`ConfigError`
+    عند التحميل، لأن `ReviewWorker` غير موصول بدورة حياة التطبيق ⇒ تشغيل المراجعة
+    غير مدعوم. الرفض مستقل عن وجود المفاتيح (بيحصل حتى مع إعداد كامل)، وبيمنع أي
+    إيحاء كاذب بأن الميزة «مفعّلة». خلي `REVIEW_ENABLED=0` (الافتراضي).
+  - **التحقق من الإعدادات:** قيم `REVIEW_REPOS`/`REVIEWER_*`/`REVIEW_*` لسه بتُتحقَّق
+    وتُطبَّع لما الميزة معطّلة، وقيمة غير صالحة ⇒ `ConfigError`؛ بس مفيش أي تنفيذ.
   - **أهلية الميزة:** وجود إعداد صالح يعني أن الميزة **مؤهلة للإعداد** فقط؛ لا يعني
     أن worker المراجعة مفعّل ولا أن دورة بدأت.
   - **تفعيل worker المراجعة:** `ReviewWorker` لا يبدأ من `main.py` في R2–R7. تشغيله
@@ -368,6 +378,10 @@ python -m pytest -q tests/test_watcher.py tests/test_u01_watcher.py
   العدد. الصفوف فوق الحدّ محمية دايمًا.
 - `update_failures` **مش** بيتقلّم بـ`prune_processed_updates` (الدالة بتحذف من
   `processed_updates` بس).
+- **OHB2-F01 (OD-8):** `update_failures` **بيُحتفظ بيه للأبد** — مفيش تقليم تلقائي. ده
+  دليل تدقيق التشخيص، ومش بيتغيّر ولا بيتمحى بأي قرار مشغّل. `update_resolutions`
+  (سجل قرارات المشغّل) **append-only**: مفيش `UPDATE`/`DELETE` من الكود، والفهرس الفريد
+  `idx_update_resolutions_once` على `(update_id, action)` بيخلّي القرار الأول غير قابل للتغيير.
 
 **طبيعة الضمان:**
 - `processed_updates` بيوفّر **كشف تكرار دائم للسجلات اللي لسه متخزّنة** (مفتاح أساسي
@@ -455,6 +469,9 @@ python -m pytest -q tests/test_watcher.py tests/test_u01_watcher.py
 | `/outbox_status <prompt:id \| creation:id>` | تفاصيل سجل واحد (الحالة، المحاولة، آخر خطأ، الطوابع الزمنية) |
 | `/outbox_discard <prompt:id \| creation:id> confirm` | تعليم سجل **غير نهائي** كـ `discarded` (نهائي). idempotent |
 | `/outbox_mark_sent <prompt:id \| creation:id> confirm` | تعليم سجل `unknown` كـ `sent`/`done` — **تأكيد منك** إن العملية نجحت (مش إثبات من OpenHands). ما بيعيدش إرسال |
+| `/updates_status` | **قراءة فقط**: الحدّ المحفوظ + أول تحديث فاشل (المعرّف/الفئة/السبب/الوقت) + عدد المعلّق + آخر 5 قرارات مشغّل |
+| `/updates_skip <update_id> confirm <reason>` | تخطّي صريح **لتحديث فاشل واحد**: `failed_permanent` أو `failed_transient` أو `partial_or_unknown`. يتطلب كلمة `confirm` وسببًا إلزاميًا (≤200 محرف، بلا محارف تحكّم). الدليل الأصلي يبقى محفوظًا. فئة `partial_or_unknown` بتحذير أقوى (ممكن يكون فيه أثر خارجي جزئي/غير معروف). التخطّي بيمنع **إعادة إرسال** التحديث للـ handler في الدورات التالية (فحص قبل التوزيع في `process_updates`) |
+| `/updates_skip_legacy <update_id> confirm-legacy <reason>` | حسم **صف قديم بلا نتيجة** (`processed_updates.outcome IS NULL`) — مصدره غير معروف (نجح/فشل/ضاع). يتطلب `confirm-legacy` (مختلفة عن `confirm` عمدًا) + سبب. بيسجّل قرارًا في `update_resolutions` و**بيسيب العمود NULL**؛ مفيش replay ولا ادّعاء نجاح |
 
 قواعد مهمة:
 
@@ -473,6 +490,86 @@ python -m pytest -q tests/test_watcher.py tests/test_u01_watcher.py
 4. لو **وصل**: `/outbox_mark_sent prompt:<id> confirm`.
    لو **مش عايزه**: `/outbox_discard prompt:<id> confirm`.
 5. لو محتاج تبعت من جديد: افتح الشات من الموقع وابعت البرومت من هناك (مش من البوت).
+
+### استرجاع تحديث تيليجرام فاشل (OHB2-F01)
+
+**السياق:** لو handler رفع استثناء **غير عابر**، التحديث بيتسجّل `failed_permanent` في
+`update_failures`، و**مايدخلش** `processed_updates` ⇒ `dedupe_update` بيعيد تنفيذه في كل
+دورة استطلاع، وحدّ الإقرار بيقف عنده (fail-closed، مقصود — ADR C4/C11). **مفيش تخطّي
+تلقائي**؛ المسار الوحيد هو أمر مشغّل صريح.
+
+**الإجراء:**
+1. `/updates_status` ⇒ خد `update_id` أول عائق + فئته + سببه.
+2. افهم السبب: لو عطل كود، الأصلح إصلاحه ونشر الإصدار — النظام هيعيد المحاولة تلقائيًا
+   و**مش** محتاج تخطّي.
+3. لو التخطّي هو الخيار الوحيد: `/updates_skip <update_id> confirm <reason>`.
+   - السبب **إلزامي** وبيتسجّل كدليل تدقيق دائم — **ماتكتبش أي كلمة سر أو توكن**.
+   - الفئة `failed_transient` مسموحة لكن الرسالة بتحذّر إنها غالبًا كانت هتتحلّ تلقائيًا.
+   - الفئة `partial_or_unknown` مسموحة بتحذير **أقوى**: ممكن يكون حصل أثر خارجي جزئي فعلًا
+     (رسالة اتبعتت / محادثة اتفتحت / برومت اتسجّل) أو نتيجته مش معروفة. التخطّي هنا
+     **بيمنع إعادة تنفيذ الـ handler مستقبلًا بس** — **مش** إثبات للنجاح، **ومش** إلغاء
+     للأثر، **ومش** تسوية مع OpenHands. راجع الشات على الموقع بنفسك قبل الاعتماد على النتيجة.
+4. تحقّق: `/updates_status` ⇒ الحدّ هيتقدّم في دورة الاستطلاع الجاية، والقرار هيظهر في
+   «آخر القرارات».
+
+**السلوك المتوقّع:**
+- القرار **ذرّي**: سجل في `update_resolutions` + `processed_updates.outcome='operator_skipped'`
+  في معاملة `BEGIN IMMEDIATE` واحدة (أو ولا واحد عند أي فشل).
+- `update_failures` **مايتغيّرش**: الفئة والسبب والوقت الأصلي محفوظين للأبد.
+- **عزل تام:** تخطّي تحديث واحد لا يؤكّد أي تحديث آخر؛ البادئة المؤهّلة هي اللي بتتقدّم بس.
+- **حتمي:** إعادة نفس الأمر ⇒ «محسوم بالفعل»، بدون صف تدقيق جديد.
+- **بعد الانهيار:** لو العملية ماتت بعد الـ commit وقبل تقديم الـ offset، إعادة التسليم
+  بتتصدّ بالـ dedupe (`processed_updates` فيه الصف) ⇒ **مفيش تنفيذ تاني للـ handler**.
+
+**ممنوع:** التخطّي الجماعي، تغيير الـ offset قسريًا، أو أي تخطّي تلقائي. الرفض الآمن
+(`already_resolved` / `already_acknowledged` / `unknown_update` / `not_skippable`) بيسيب
+الحالة زي ما هي.
+
+**سجل القرار:**
+- OD-5 الأصل حدّد `failed_permanent` + `failed_transient`. **OHB2-F01-L1** وسّع القائمة
+  لتشمل `partial_or_unknown` (بتحذير أقوى) — القائمة لسه **allow-list مغلقة**: أي فئة
+  تانية أو قيمة غير معروفة بترفض بـ `not_skippable`.
+- **L2 (OHB2-F01-L2):** صفوف `processed_updates` القديمة بـ`outcome=NULL` ليها دلوقتي
+  مسار **منفصل** `/updates_skip_legacy` (تحت). `/updates_skip` نفسه لسه بيرفضها
+  بـ`already_resolved` عمدًا.
+
+### استرجاع صفوف تحديث قديمة بلا نتيجة (OHB2-F01-L2)
+
+**المشكلة:** القواعد اللي عاشت قبل عمود `processed_updates.outcome` بتاخد `NULL` في كل
+صفوفها القديمة بعد الترقية. الصف NULL **مش مؤهّل**، فبيحجز حدّ الإقرار للأبد: الديدَب
+بيمنع إعادة تنفيذ الـ handler، والحدّ ما بيتقدّمش، ومفيش أمر كان بيقدر يحسمه.
+
+**الأمر:** `/updates_skip_legacy <update_id> confirm-legacy <reason>`
+(للمالك بس، محادثة خاصة بس، كلمة `confirm-legacy` الحرفية، سبب إلزامي ≤200 بلا محارف تحكّم).
+
+**إيه اللي بيحصل بالظبط:**
+1. معاملة `BEGIN IMMEDIATE` واحدة: قراءة الحدّ + إعادة فحص إن الصف موجود و`outcome IS NULL`.
+2. صف تدقيق واحد في `update_resolutions` بـ`prior_outcome='legacy_null'` (append-only).
+3. صف `update_failures` المشتقّ (لو موجود بـ`partial_or_unknown`) بيتصنّف `legacy_null`
+   — **السبب والتوقيت مايتغيّرش**، ومفيش صف جديد بيتولّد.
+4. **`processed_updates.outcome` بيفضل `NULL`** — مفيش أي كتابة على الصف.
+5. الحدّ بيتقدّم في **دورة الاستطلاع الجاية** (مش فورًا)، لأن الحدّ بيتحسب في
+   `commit_batch_outcomes` من حالة القاعدة.
+
+**ممنوع/مستحيل:** إعادة تنفيذ أي handler · ادّعاء نجاح · محو NULL · تخطّي جماعي أو تلقائي.
+
+**⚠️ المعنى التشغيلي:** الصف القديم مصدره **غير معروف** — ممكن يكون نجح، أو فشل، أو
+ضاع (نافذة الفقد قبل P1). الحسم **بيلغي أي معالجة مستقبلية له بس**؛ **مش** إثبات نجاح،
+**مش** بيلغي أثرًا خارجيًا، **مش** بيسوّي مع OpenHands. راجع الشات/الصندوق بنفسك قبل الاعتماد.
+
+**أسبقية التصنيف (OHB2-F01-L2/M1):** لو الصف القديم عنده **فئة فشل حقيقية** محفوظة في `update_failures` (`failed_permanent`/`failed_transient`)، الفئة دي **بتغلب** `legacy_null` وما بتتغيّرش أبدًا. `legacy_null` بتُستخدم **بس** لما مفيش فئة فشل حقيقية (أو الفئة المشتقّة `partial_or_unknown` بس).
+
+**الرصد:** `/updates_status` بيعرض كل معرّف **مرة واحدة**: قسم الفشل الحقيقي (بعد
+استثناء الصفوف المحسومة والصفوف القديمة) وقسم «صفوف قديمة بلا نتيجة (legacy NULL)»
+بعدد وبأول 10 صفوف (المعرّف + وقت التسجيل + الفئة المشتقّة) — قراءة فقط. وعند بدء التشغيل بيتكتب
+`log.warning` بعدد الصفوف المعلّقة (رقم بس، مفيش أي محتوى رسائل أو معرّفات مستخدمين).
+
+**التقليم:** بعد ما الحدّ يعدّي الصف، `prune_processed_updates` ممكن يشيله زي أي صف
+`<= boundary`. **الدليل الدائم هو صف `update_resolutions`** (مش بيتقلّم)، فالقرار بيفضل
+قابل للتتبّع. وبعد التقليم، `update_outcome` لسه بيرجّع `operator_skipped` لأن القرار
+بيتقرا من `update_resolutions` نفسه (مش من وجود الصف) — والحارس بيمنع إعادة إنشاء صف
+متقلّم. الصف القديم **غير المحسوم** اللي بيتقلّم بيرجع `None` (غير مؤهّل) — مفيش
+اختلاق نجاح.
 
 ### رصد وحل أعمال الإكمال المحلي (F02 STABILIZATION)
 
@@ -595,8 +692,8 @@ Conversation ID (صيغة صارمة)
 
 ### ما لا يفعله هذا القسم
 
-- `REVIEW_ENABLED=1` يتحقق من الإعداد ويجعل الميزة مؤهلة للإعداد فقط؛ **لا**
-  يبدأ `ReviewWorker` ولا collector ولا provider ولا أي إرسال خارجي.
+- `REVIEW_ENABLED=1` **مرفوض** بـ`ConfigError` (OHB2-F02/D1) — مفيش تفعيل ولا
+  بدء `ReviewWorker` ولا collector ولا provider ولا أي إرسال خارجي.
 - `REVIEW_REPOS` و`REVIEW_MAX_INPUT_CHARS` و`REVIEW_CI_TIMEOUT_MIN` إعدادات
   مُتحقَّق منها، لكن **لا يوجد factory للـ worker في R2–R7 يستهلكها**؛ لا تفترض أن
   ضبطها يفعّل حدودًا حيّة.

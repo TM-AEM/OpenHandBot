@@ -1,11 +1,12 @@
 # OHB2 — WP-06 Part 2 — `callback_refs` Design Specification
 
-**Status:** `DESIGN_CORRECTED — NOT AUTHORIZED FOR IMPLEMENTATION`
+**Status:** `DESIGN_REV-3 — READY FOR IMPLEMENTATION PLANNING (NOT AUTHORIZED TO IMPLEMENT)`
 **Task ID:** `OHB2-WP06-PART2-CALLBACK-REFS-DESIGN-SPECIFICATION`
-**Revision:** 2 (2026-11-19) — corrected per `OHB2-WP06-PART2-DESIGN-INTEGRITY-AUDIT` D-1…D-6
-**Date:** 2026-11-19
+**Revision:** 3 (2026-12-01) — reconciled with the current tree and owner decisions Q1–Q5
+(`OHB2-PHASE1-DEF010-DESIGN-RECONCILIATION-AND-OWNER-DECISION-PACK`)
+**Date:** 2026-12-01
 **Defect:** `DEF-010` — 64-Byte `callback_data` Overflow for Valid 56–64 Char Conversation IDs
-**Baseline commit:** `52e7789cc8cc97a7f7c09c9592226ab117db99a2`
+**Baseline commit:** `1296e15399d077aa355b0a23ad87a263c847996a` (Revision 2 baseline was `52e7789c`)
 
 > This document specifies a design only. It does **not** authorize implementation, schema
 > migration, callback-format changes, new workers, or closing WP-06 Part 2. Every numeric
@@ -17,6 +18,17 @@
 > security claim** (D-2). Revision 2 corrects all six; each correction is marked
 > `**[REV-2 D-x]**` inline so the owner can see exactly what moved. **No production code, test,
 > schema, or payload was changed by this revision.**
+>
+> **Revision 3 note — decision integration (2026-12-01).** Owner decisions **Q1–Q5** are now
+> **approved** and integrated here, not proposed: **Q1** `fbo:` stays a separate `BrowserCache`
+> mechanism and is **out of scope**; **Q2** raw `open:` payloads in the file/delete keyboards are
+> **in scope**; **Q3** the inventory is corrected to **5 issuing builders / 2 forwarding builders /
+> 12 consuming handlers** (`reply:` and `export:` are gone — do not re-add); **Q4** capacity policy
+> **A4-a only** — an unexpired reference is **never** evicted; at capacity issuance **fails closed
+> and observably**; **A4-b (token reuse) is explicitly not designed here**; **Q5**
+> `long_id_fallback_menu` is removed **only after** all raw-ID paths are migrated, and a fail-closed
+> size guard stays until then. Revision 3 changes **no code, schema, or payload**; it records the
+> already-landed O-1…O-6 work and the remaining wiring design.
 >
 > **Line-number policy [REV-2 D-3].** All line numbers in this document are **point-in-time
 > references** against the working tree at the date above. `bot/db.py` and `bot/handlers.py` carry
@@ -100,6 +112,18 @@ A short opaque token resolver that replaces the raw `conversation_id` inside cal
 with: TTL/expiration, bounded cleanup, fail-closed stale handling, ownership/conversation/action
 binding, and single-use atomic consumption.
 
+**[REV-3 Q2/Q3] Exact in-scope surface (verified 2026-12-01):**
+
+* **5 issuing builders** (`bot/keyboards.py`): `watches_menu` (`open:`, `unwatch:`),
+  `conversations_menu` (`open:`), `conversation_actions` (`status`, `files`, `cost`, `delete`,
+  `watch`/`unwatch`, `copy`, `full`, `txt`), `delete_confirm_menu` (`deleteok:`, `open:`),
+  `files_menu` (`file:`, `files:`, `open:`). The raw `open:` payloads inside
+  `delete_confirm_menu`/`files_menu` **are in scope** (Q2).
+* **2 forwarding builders:** `files_only_menu` (forwards a caller-supplied `files_cb`) and
+  `long_id_fallback_menu` (no conversation ID; retained per Q5).
+* **12 consuming handlers** (`bot/handlers.py`): see §2.2.
+* **Action scopes** = the prefix families above; one token per (owner, conversation, scope).
+
 ### 1.4 Out of scope
 
 - Implementation, migration execution, callback-format changes (all prohibited by this task).
@@ -107,6 +131,17 @@ binding, and single-use atomic consumption.
 - Any new worker, queue, service, or scheduler.
 - Any change to WP-07 or other work packages.
 - `DEF-009` (WP-06 Part 1) — already verified complete.
+
+**[REV-3] Additional out-of-scope items (explicit):**
+
+* **`fbo:` and `BrowserCache` (Q1)** — `bot/file_browser.py::BrowserCache.token_for` /
+  `conversation_for` stay as they are. They already carry an opaque token (never a raw ID), so
+  `DEF-010` does not require touching them. Do **not** merge them into `callback_refs`.
+* **Token reuse / A4-b (Q4)** — not designed in this revision.
+* **`reply:` and `export:` (Q3)** — removed from the product. `reply_keyboard` does not exist;
+  `tests/test_export_removal.py` must keep asserting the permanent removal.
+* **Changing `MAX_ROWS`, TTL, or schema** — values are verified in §4.1 and stay unchanged.
+* **R7 D-04, FIND-02, OD-05, WP-03/D-05** and other unrelated blockers.
 
 ---
 
@@ -138,8 +173,9 @@ update_failures, user_state, watched, web_sessions
 Registration is in `bot/app.py::_register_handlers` (point-in-time lines 121-155) via
 `CallbackQueryHandler(..., pattern=r"^prefix...")`.
 
-**[REV-2 D-5] There are exactly 14 handlers that carry a `conversation_id`.** Revision 1 stated 15
-and mis-classified two page-only handlers. Re-enumerated from source:
+**[REV-2 D-5 → REV-3 Q3] There are exactly 12 handlers that carry a `conversation_id`.** Revision 2
+said 14; two of those no longer exist (removed-rows note below). Re-enumerated from
+`bot/handlers.py` on 2026-12-01 (symbol names authoritative):
 
 | # | Handler symbol | Callback family (registration pattern) | Authorization path | Transaction exposure | Token resolution |
 |---|---|---|---|---|---|
@@ -153,13 +189,17 @@ and mis-classified two page-only handlers. Re-enumerated from source:
 | 8 | `delete_conversation_confirm` | `^deleteok:` | `_authorized_conversation_status` | none (delegates to deletion service) | resolve → cid |
 | 9 | `show_status` | `^status:` | `_authorized_conversation_status` | none | resolve → cid |
 | 10 | `show_cost` | `^cost:` | `_authorized_conversation_status` | none | resolve → cid |
-| 11 | `export_conversation` | `^export:` | `_authorized_conversation_status` | none | resolve → cid |
-| 12 | `list_files` | `^files:` | `_authorized_conversation_status` | none | resolve → cid **+ preserve `gen`/`page`** |
-| 13 | `show_file` | `^file:` | `_authorized_conversation_status` | none | resolve → cid **+ preserve `gen`/`index`** |
-| 14 | `reply_prompt` | `^reply:` | `_authorized_conversation_status` | **`set_awaiting_and_record_outcome` → `BEGIN IMMEDIATE`** | resolve → cid |
+| 11 | `list_files` | `^files:` | `_authorized_conversation_status` | none | resolve → cid **+ preserve `gen`/`page`** |
+| 12 | `show_file` | `^file:` | `_authorized_conversation_status` | none | resolve → cid **+ preserve `gen`/`index`** |
 
-**[REV-2 D-1] Exactly 4 of these 14 handlers reach a `BEGIN IMMEDIATE` transaction** (rows 1, 5, 6,
-14). This set is the complete transaction-composition risk surface and is the basis of §8.
+**[REV-3 Q3] Removed rows — evidence:** `export_conversation` (`^export:`) and `reply_prompt`
+(`^reply:`) do **not** exist in the current tree. `export:` is permanently removed and guarded by
+`tests/test_export_removal.py`; `reply:` was deleted in commit `1296e15` («remove the "رد" reply
+button»). `reply_keyboard` is absent from `bot/keyboards.py`. They are **not** re-added here.
+
+**[REV-2 D-1 → REV-3] Exactly 3 of these 12 handlers reach a `BEGIN IMMEDIATE` transaction** (rows 1,
+5, 6). The former fourth (`reply_prompt`) no longer exists. This set is the complete
+transaction-composition risk surface and is the basis of §8.
 
 **Handlers that parse `q.data` but carry NO conversation ID (4 — not affected):**
 
@@ -172,7 +212,7 @@ and mis-classified two page-only handlers. Re-enumerated from source:
 
 > **[REV-2 D-5] Correction:** Revision 1 listed `list_conversations` and `list_watches` **inside** the
 > cid-bearing table while simultaneously calling them page-only, and omitted `repos_page`/`pick_repo`
-> from the non-cid list. Total is **14**, not 15.
+> from the non-cid list. Total is **12** after REV-3 (was 14 in Revision 2).
 
 ### 2.3 Existing helpers the design must reuse (not reinvent)
 
@@ -216,7 +256,13 @@ and mis-classified two page-only handlers. Re-enumerated from source:
 
 ## 3. Proposed data model
 
-### 3.1 Table (proposal — `17 → 18` tables)
+### 3.1 Table — `28 → 29` tables (`ALREADY_IMPLEMENTED` locally as of 2026-12-01)
+
+> **[REV-3 Q4] Status correction.** Revision 2 proposed `17 → 18` tables against the `52e7789`
+> baseline. The tree has since grown to **28 tables**, and `callback_refs` was added as table
+> **29** (`bot/db.py::_init_schema`, `CREATE TABLE IF NOT EXISTS callback_refs` + two indexes),
+> with the runbook parity updated (`docs/OPERATIONS_RUNBOOK.md` §4 → **29**). The DDL below is the
+> **implemented** shape, not a proposal; `MAX_ROWS`/TTL are unchanged (§4.1).
 
 ```sql
 CREATE TABLE IF NOT EXISTS callback_refs (
@@ -422,27 +468,50 @@ restarts. **It is not optional** — see §5.2.
 > If the owner nevertheless wants the sweeper, that requires a **separate architecture approval** to
 > modify `attachments.py`.
 
-### 5.2 Hard bounds
+### 5.2 Hard bounds and full-capacity policy `[REV-3 Q4 — A4-a]`
+
+**Verified current values (2026-12-01) — unchanged by this revision:**
+
+| Constant | Value | Source |
+|---|---|---|
+| `TOKEN_BYTES` / `TOKEN_LENGTH` | 9 / 12 | `bot/callback_refs.py:24-25` |
+| `TTL_SECONDS` | 1,800 s (30 min) | `bot/callback_refs.py:28` |
+| `MAX_ROWS` | 5,000 | `bot/callback_refs.py:29` |
+| `PRUNE_BATCH` | 200 | `bot/callback_refs.py:30` |
+| `ISSUE_RETRIES` | 3 | `bot/callback_refs.py:33` |
+
+**Cleanup — expired rows only:**
 
 ```python
 def prune_callback_refs(self, now: float, *, batch: int = CALLBACK_REF_PRUNE_BATCH) -> int:
-    # 1) expired rows, oldest-first, at most `batch`
-    # 2) if live rows still exceed MAX_ROWS, delete oldest-by-expires_at, at most `batch`
+    # delete rows with expires_at <= now, oldest-first, at most `batch`
 ```
 
-- **Strict maximum per invocation:** `batch` (200) rows deleted, never more.
-- **Never an unbounded scan:** both deletes carry `LIMIT ?` and are driven by
-  `idx_callback_refs_expires`.
-- **Insert-path cap — MANDATORY [REV-2 D-6]:** on every token issue, if `live_count >= MAX_ROWS`,
-  prune before inserting. This is the **only** guarantee that bounds growth in a long-lived process
-  that never restarts, because the sweeper route is rejected (§5.1). It is a **correctness
-  requirement**, not optional defence-in-depth.
-- **Amortization:** the insert-path cap runs at most once per issue, with the same `LIMIT`, so a
-  burst of 100 button renders cannot trigger 100 unbounded deletes.
-- **Transaction note [REV-2 D-1]:** the insert-path cap runs **inside the caller's transaction** if
-  one is already open (it issues no `BEGIN`). If the caller has no transaction, the issue path wraps
-  its own `BEGIN IMMEDIATE` … `commit` — and that wrapper must complete **before** any
-  `*_and_record_outcome` call.
+- **Strict maximum per invocation:** `batch` (200) rows, never more; both statements carry
+  `LIMIT ?` and are driven by `idx_callback_refs_expires`.
+- **Insert-path cap — MANDATORY [REV-2 D-6]:** on every issue, if `live_count >= MAX_ROWS`, run the
+  bounded expired-only cleanup **before** inserting.
+- **Amortization:** at most one bounded cleanup per issue.
+
+**Full-capacity policy `[REV-3 Q4]` — A4-a only (approved):**
+
+1. **Never delete, evict, or invalidate an unexpired (live) reference** to make room. Live means
+   `expires_at > now`, regardless of `consumed_at`.
+2. If, after the bounded expired-only cleanup, `live_count >= MAX_ROWS`, **issuance fails closed**:
+   `issue_callback_ref()` raises `CallbackRefCapacityExhausted` (subclass of the issue error), logs
+   **one** `WARNING` with counts only (`live`, `max`, `scope`), and the caller **omits that button**
+   (or renders the fail-closed guard, §6.6). It must never emit a button whose payload could not be
+   issued and must never fall back to a raw conversation ID.
+3. **No silent degradation:** the warning is the observable signal; the user sees the normal screen
+   without the affected action — no error text, no crash, no polling stall.
+4. **Transaction/rollback:** capacity check, cleanup and `INSERT` run inside the issue path's own
+   transaction. A capacity failure performs **no** write, so caller state is unchanged; a later
+   `*_and_record_outcome` never runs with a half-issued token.
+5. **Token reuse (A4-b) is explicitly not designed here.** Do not add it without a new decision.
+6. **Known discrepancy to fix in the implementation task:** the current local code still contains
+   the Revision-2 "delete oldest-by-expires_at when `live > MAX_ROWS`" branch
+   (`bot/db.py::_prune_callback_refs_nocommit`, second `DELETE`). That branch **violates Q4/A4-a**;
+   it must be removed (expired-only). Until fixed, code and design disagree — **this design governs**.
 
 ### 5.3 SQLite BUSY/LOCKED and database errors
 
@@ -452,6 +521,7 @@ def prune_callback_refs(self, now: float, *, batch: int = CALLBACK_REF_PRUNE_BAT
 | `prune` hits a permanent `sqlite3.Error` | Log at WARNING with exception **type only**, return `0`. Never fatal. |
 | `INSERT` hits BUSY/LOCKED during issue | Retry the whole issue at most **3 times** with a short bounded backoff, then propagate so the caller renders without that button (fail-closed, no crash loop). |
 | `INSERT` collides on `PRIMARY KEY` | Generate a new token, retry at most **3 times**, then propagate. |
+| **Capacity full (`live_count >= MAX_ROWS`) after expired-only cleanup** | **[REV-3 Q4]** Raise `CallbackRefCapacityExhausted`, log one WARNING (counts only), **no write**, caller omits the button. Live references are never evicted. |
 | **Nested `BEGIN IMMEDIATE`** | **[REV-2 D-1]** Prohibited by design (§8.3). Would raise `OperationalError`, classify as **non-transient** → `FAILED_PERMANENT` → `DEF-002` stall. The helper never opens a transaction. |
 
 Consistent with the existing project policy: `busy_timeout=5000` is already set
@@ -515,6 +585,24 @@ scoped to `callback_refs` only and is rolled back with the caller's transaction 
   Telegram delivery.
 
 ---
+
+### 6.6 [REV-3 Q5] Size guard now, fallback retirement later
+
+While any raw-ID path remains, `conversation_callbacks_fit()` (`bot/keyboards.py:54-62`) stays as a
+**fail-closed size guard**: a builder that cannot fit the payload returns a menu without that
+action, and `_btn()` keeps raising rather than truncating. **No raw-ID fallback is permitted** — the
+guard must never emit `prefix:{conversation_id}` for an over-long ID.
+
+`long_id_fallback_menu()` (`bot/keyboards.py:89-98`) may be removed **only when all of**:
+
+1. the 5 issuing builders emit tokens for every cid-bearing payload — including `open:` in
+   `delete_confirm_menu`/`files_menu` (Q2);
+2. the 12 consuming handlers resolve + consume tokens, with no raw-ID branch;
+3. tests prove that a 64-char conversation ID renders every affected screen with every
+   `callback_data` ≤ 64 bytes;
+4. a static test proves no production path builds `prefix:{cid}` for the affected families.
+
+Until then it stays as the fail-closed guard.
 
 ## 7. Ownership binding and authorization
 
@@ -589,14 +677,19 @@ It was **superseded** by the read-only accessor `awaiting_state`
 with the durable record write". Its live callers are
 `bot/handlers.py` (`handle_text` paths). **Revision 1 cited the superseded pattern as its model.**
 
-**Evidence — 4 target handlers already own a transaction.** Measured from source:
+**[REV-3 status]** As of 2026-12-01 `callback_refs` **exists** (table 29, `bot/db.py:1808-1836`)
+and O-1…O-6 are implemented locally; the paragraph above is the Revision-2 baseline record. There is
+still **no production caller** of `issue_callback_ref`, so the defect remains live at runtime.
+
+**Evidence — 3 target handlers already own a transaction** (Revision 2 listed 4; `reply_prompt` no
+longer exists — §2.2). Measured from source:
 
 | Handler | Transaction owner |
 |---|---|
 | `open_conversation` | `db.set_awaiting_and_record_outcome` → `conn.execute("BEGIN IMMEDIATE")` |
 | `watch_conversation` | `db.add_watched_and_record_outcome` → `conn.execute("BEGIN IMMEDIATE")` |
 | `unwatch_conversation` | `_remove_watched_with_retry` → `db.remove_watched` / `watcher.unwatch` → `BEGIN IMMEDIATE` |
-| `reply_prompt` | `db.set_awaiting_and_record_outcome` → `conn.execute("BEGIN IMMEDIATE")` |
+| ~~`reply_prompt`~~ | **[REV-3]** removed from the product — row kept only as history |
 
 **Evidence — nesting fails, and fails permanently.** Executed against real `sqlite3`:
 
@@ -654,8 +747,9 @@ UPDATE callback_refs SET consumed_at = ?
 | **Composed** | Handler already has (or will open) a transaction — e.g. `watch_conversation` | The handler's existing `*_and_record_outcome` method |
 | **Self-wrapped** | Handler has no transaction (e.g. `show_status`, `show_cost`) | The handler, via one explicit `BEGIN IMMEDIATE` … `commit` around **only** the resolve+consume step, which must **complete before** any other transactional call |
 
-**Hard prohibition [REV-2 D-1]:** within `open_conversation`, `watch_conversation`,
-`unwatch_conversation`, and `reply_prompt`, the resolver **must not** open its own transaction. In
+**Hard prohibition [REV-2 D-1 → REV-3]:** within `open_conversation`, `watch_conversation`, and
+`unwatch_conversation` (the 3 transaction owners), the resolver **must not** open its own
+transaction. In
 these handlers the consumption must be composed into the existing `*_and_record_outcome` /
 `remove_watched` transaction, or performed in a self-wrapped step that fully commits **before** that
 call begins.
@@ -668,13 +762,13 @@ call begins.
 | **Exception propagation** | `sqlite3.Error` propagates unchanged to the caller. `is_transient_sqlite_error()` decides retryability. The helper never swallows. |
 | **Atomicity guarantee** | Consumption + the handler's durable record (watch row, awaiting state, update outcome) commit **together or not at all** — because they share one transaction. This is *stronger* than Revision 1, which could commit a consumption and then fail the record write. |
 | **Consumed-then-failed** | If the enclosing transaction rolls back, the `consumed_at` write is rolled back too. The token becomes **reusable**, which is correct: no durable effect occurred. See O-4 in the analysis for the owner-visible trade-off. |
-| **Read-only handlers** | `show_status`, `show_cost`, `export_conversation`, `copy_reply`, `full_reply`, `send_reply_txt`, `list_files`, `show_file`, `delete_conversation_prompt`, `delete_conversation_confirm` have no existing transaction → self-wrapped mode is safe there. |
+| **Read-only handlers** | **[REV-3]** `show_status`, `show_cost`, `copy_reply`, `full_reply`, `send_reply_txt`, `list_files`, `show_file`, `delete_conversation_prompt`, `delete_conversation_confirm` (9) have no existing transaction → self-wrapped mode is safe there. `export_conversation` no longer exists. |
 
 ### 8.5 Callers that cannot participate — required alternatives
 
 | Caller | Problem | Required alternative |
 |---|---|---|
-| `open_conversation`, `reply_prompt` | `set_awaiting_and_record_outcome` opens `BEGIN IMMEDIATE` | Compose consumption into that method via a `nocommit` variant, **or** self-wrap and commit before calling it |
+| `open_conversation` (**[REV-3]** `reply_prompt` removed) | `set_awaiting_and_record_outcome` opens `BEGIN IMMEDIATE` | Compose consumption into that method via a `nocommit` variant, **or** self-wrap and commit before calling it |
 | `watch_conversation` | `add_watched_and_record_outcome` opens `BEGIN IMMEDIATE` | Same |
 | `unwatch_conversation` | `remove_watched`/`watcher.unwatch` open `BEGIN IMMEDIATE` | Same; note `watcher.unwatch` is an **external** object — verify it exposes a composable path, else self-wrap and commit first |
 | Any future handler | Unknown | Rule: resolve+consume **before** any `*_and_record_outcome` call, or compose into it |
@@ -772,12 +866,15 @@ Current formats are `prefix:raw_conversation_id` and `prefix:cid:gen:page`. The 
 the **second segment only** for the **14** cid-bearing prefixes, from a raw ID to a 12-char token.
 Prefixes, separators, segment counts, and numeric segments are unchanged.
 
-### 10.2 Callers and consumers
+### 10.2 Callers and consumers `[REV-3 Q3 — verified inventory]`
 
-| Layer | Impact |
-|---|---|
-| Producers — `bot/keyboards.py` (8 builders) | Second segment becomes a token; `_btn()` guard unchanged. |
-| Consumers — **14** handlers (`bot/handlers.py`) | Resolve the token before use. **[REV-2 D-5]** |
+| Layer | Exact surface | Impact |
+|---|---|---|
+| **Issuing producers (5)** | `watches_menu` (`open:`, `unwatch:`), `conversations_menu` (`open:`), `conversation_actions` (`status`, `files`, `cost`, `delete`, `watch`/`unwatch`, `copy`, `full`, `txt`), `delete_confirm_menu` (`deleteok:`, `open:`), `files_menu` (`file:`, `files:`, `open:`) — `bot/keyboards.py` | Second segment becomes a token; `_btn()` guard unchanged. The raw `open:` payloads in `delete_confirm_menu`/`files_menu` are **in scope (Q2)**. |
+| **Forwarding builders (2)** | `files_only_menu(files_cb)` forwards a caller-supplied payload; `long_id_fallback_menu()` carries no conversation ID | `files_only_menu` must receive an already-tokenised `files_cb`; the fallback stays until Q5's removal criteria are met. |
+| **Consuming handlers (12)** | `open_conversation`, `copy_reply`, `full_reply`, `send_reply_txt`, `watch_conversation`, `unwatch_conversation`, `delete_conversation_prompt`, `delete_conversation_confirm`, `show_status`, `show_cost`, `list_files`, `show_file` — `bot/handlers.py` | Resolve + consume the token before use (§6.2). |
+| **Out of scope (Q1)** | `fbo:` → `browse_open`; `BrowserCache.token_for`/`conversation_for` (`bot/file_browser.py`) | Unchanged. Already tokenised; never carries a raw ID. |
+| **Not cid-bearing** | `list_conversations` (`list:`), `list_watches` (`watched:`), `repos_page` (`repos:`), `pick_repo` (`pickrepo:`), `browser_*` (`fbb/fbd/fbf/fbp/fbr/fbu/fbx:`) | Unchanged. |
 | Registration — `bot/app.py::_register_handlers` | **No change**; `pattern=r"^prefix"` matching is unaffected. |
 | Mini App | **No change** (REST paths, not `callback_data`). |
 | `processed_updates` dedupe | Unaffected — keyed by `update_id`, not payload. |
@@ -831,6 +928,7 @@ the response is the pre-existing generic text.
 | 10 | Concurrent same token | `rowcount == 0` | stale-menu | `EXPLICITLY_IGNORED` | Exactly one |
 | 11 | Upstream 5xx during action | existing `ApiError` path | existing message | `mark_ambiguous_external` | Possibly (unchanged from today) |
 | 12 | Telegram answer fails | `_safe_answer` catches | nothing extra | unchanged | unaffected |
+| 13 | **Capacity exhausted at issue time** `[REV-3 Q4]` | `live_count >= MAX_ROWS` after expired-only cleanup | normal screen **without** the affected button | no write; one WARNING | **No** (button not emitted) |
 
 **Row 11 note:** once steps 1–6 pass and the action begins, upstream failure semantics are exactly
 today's — this design neither improves nor degrades them, and does not claim atomicity there.
@@ -890,7 +988,7 @@ today's — this design neither improves nor degrades them, and does not claim a
 | Cross-scope rejection | `status:` token on `deleteok:` → denial. |
 | Single-use / concurrency | Two concurrent consumes → exactly one `ok`, one `raced`. |
 | Deleted conversation | Tombstone present → not-found, no remote call. |
-| **[REV-2 D-1] No nested transaction** | Drive each of the 4 transaction-owning handlers (`open_conversation`, `watch_conversation`, `unwatch_conversation`, `reply_prompt`) end-to-end with a real `Database`; assert **no `OperationalError`** surfaces and no `FAILED_PERMANENT` outcome is recorded. |
+| **[REV-2 D-1 → REV-3]** No nested transaction | Drive each of the **3** transaction-owning handlers (`open_conversation`, `watch_conversation`, `unwatch_conversation`) end-to-end with a real `Database`; assert **no `OperationalError`** surfaces and no `FAILED_PERMANENT` outcome is recorded. |
 | **[REV-2 D-1] Consumption composes** | Assert the `consumed_at` write is rolled back when the enclosing transaction rolls back (token reusable), and committed when it commits. |
 | **[REV-2 D-2] No unresolved token reaches upstream** | Spy client on `authorize_conversation_detailed`; drive every cid-bearing handler with a stale/unknown token; assert `client.calls == []` (no remote lookup). |
 | **Discriminating** (per project convention) | Each test must fail when the specific protection is removed — mutation-verified. |
@@ -899,7 +997,8 @@ today's — this design neither improves nor degrades them, and does not claim a
 
 1. Every payload for every valid `cid` length (1..64) **and every numeric-field width** is `<= 64`
    bytes — asserted against all 16 shapes, not one representative.
-2. **All 14** cid-bearing handlers resolve through one choke point; no path treats a token as a cid.
+2. **All 12** cid-bearing handlers (REV-3 Q3) resolve through one choke point; no path treats a
+token as a cid, and no raw-ID fallback exists.
 3. **[REV-2 D-2]** No unresolved token reaches `client.get_conversations` (asserted with a spy).
 4. **[REV-2 D-1]** No handler raises `OperationalError` from a nested `BEGIN IMMEDIATE`; no token
    path produces `FAILED_PERMANENT`.
@@ -923,14 +1022,18 @@ today's — this design neither improves nor degrades them, and does not claim a
 | A4 | **In-memory token dict** | Rejected: fails the explicit restart-persistence requirement of `DEF-010`; also breaks the single-owner SQLite model. |
 | A5 | **Compress/encode the ID** (base64 of 64 bytes) | Rejected: base64 *expands*; a 64-char ID becomes 86 chars. |
 | A6 | **Persistent table + random token** (this proposal) | **Chosen.** Survives restart, fits every payload with margin, enables ownership/scope binding and single-use. |
-| A7 | **Reusable tokens (no `consumed_at`)** | Rejected for mutating actions (replay risk). Considered for read-only scopes — see O-4. |
+| A7 | **Reusable tokens (no `consumed_at`)** | Rejected for mutating actions (replay risk). **[REV-3 Q4]** Reuse-based capacity relief (A4-b) is explicitly **not** designed in this revision. |
 | A8 | **New background pruning worker** | **Rejected** — violates the approved architecture. Existing hooks suffice. |
 
 ---
 
-## 15. [REV-2] Explicit unresolved owner decisions
+## 15. [REV-2 → REV-3] Owner decisions — all resolved
 
-Implementation is **blocked** until these are decided. None is answered by the current baseline.
+> **[REV-3] Status: O-1…O-7 are all resolved.** The table below is kept as history. Current state:
+> O-1…O-4 and O-6 are **implemented locally** (`bot/callback_refs.py`, `bot/db.py`, runbook);
+> O-5 is **implemented** (29 tables, §3.1); O-7 is **satisfied** (`30dfa0d` is an ancestor of
+> `HEAD`). The 2026-12-01 decisions Q1–Q5 (§16.1) are the **current** authority and supersede the
+> "recommendation" column below wherever they differ.
 
 | ID | Decision | Options | Recommendation | Impact if unanswered |
 |---|---|---|---|---|
@@ -940,7 +1043,7 @@ Implementation is **blocked** until these are decided. None is answered by the c
 | **O-4** | Consumption contract | Single-use all + **transaction-composing** vs spec-original self-contained `BEGIN` | **Single-use all, transaction-composing** — **[REV-2 D-1] self-contained `BEGIN` is unsafe** | Blocks consumption helper + all consuming handlers |
 | **O-5** | Schema addition approval | Approve `17 → 18` tables | Required by baseline | **Hard gate** — baseline mandates explicit design-spec review before adding the table |
 | **O-6** | WP-08 runbook coupling | Update `docs/OPERATIONS_RUNBOOK.md` §4 **in the same change set** as the DDL | **Yes — atomic** | **[REV-2]** `tests/test_doc_code_parity.py::test_runbook_table_count_matches_schema` asserts the literal count; adding the table **fails the test** unless the runbook is updated together |
-| **O-7** | Whether Part 2 ships with or after WP-07 | Independent vs sequenced | **Sequenced after WP-07** — **[REV-2]** 4 of 14 handlers are already modified by uncommitted WP-07 work | **Hard sequencing gate** |
+| **O-7** | Whether Part 2 ships with or after WP-07 | Independent vs sequenced | **Sequenced after WP-07** — **[REV-3] satisfied** (`30dfa0d` ancestor of `HEAD`) | Resolved |
 
 **[REV-2 O-6 detail]** The parity test asserts `f"**{len(tables)}** جدول"` appears in the runbook.
 The runbook currently states `**17** جدول` (`docs/OPERATIONS_RUNBOOK.md`, §4). Adding
@@ -949,13 +1052,101 @@ the same change set. **The count must be derived from `bot/db.py::_init_schema`,
 
 **[REV-2 O-7 detail]** Revision 1 called this "Independent (no shared files beyond `handlers.py`)".
 That is **not supportable**: WP-07's uncommitted work modifies 17 functions in `bot/handlers.py`,
-including 4 of the 14 cid-bearing handlers, and adds `BEGIN IMMEDIATE`-owning methods in
+including 4 of the 14 cid-bearing handlers of that time (**[REV-3] now 3 of 12**), and adds `BEGIN IMMEDIATE`-owning methods in
 `bot/db.py` that this design must compose with.
 
 > **Owner approval is required before any implementation.** This document stops here by design.
 > **A recommendation in this document is not an owner approval.**
 
 ---
+
+## 16. [REV-3] Decision record, traceability and implementation plan
+
+### 16.1 Owner decisions (approved 2026-12-01)
+
+| ID | Decision | Where reflected |
+|---|---|---|
+| **Q1** | Keep `fbo:` separate (`BrowserCache`); outside this migration | §1.4, §10.2 |
+| **Q2** | Migrate raw `open:` in file/delete keyboards to references | §1.3, §6.6, §16.3 |
+| **Q3** | Inventory = **5 issuing builders / 2 forwarding / 12 handlers**; no `reply:`/`export:`; no invented handlers | §1.3, §2.2, §10.2 |
+| **Q4** | Capacity policy **A4-a only**: never evict live refs; fail issuance closed and observably; no A4-b reuse; values unchanged | §5.2, §5.3, §11 row 13 |
+| **Q5** | Remove `long_id_fallback_menu` only after full migration + proof; keep a fail-closed guard until then | §6.6 |
+
+### 16.2 Issuing builders — traceability (verified 2026-12-01)
+
+| Builder | `bot/keyboards.py` | Payloads → scope |
+|---|---|---|
+| `watches_menu` | 170-194 | `open:{ref}` → `open`; `unwatch:{ref}` → `unwatch` (2 per item) |
+| `conversations_menu` | 195-213 | `open:{ref}` → `open` (1 per item) |
+| `conversation_actions` | 214-265 | `status`, `files`(or `files_cb`), `cost`, `delete`, `watch`/`unwatch`, `copy`, `full`, `txt` (7–8 per render) |
+| `delete_confirm_menu` | 276-287 | `deleteok:{ref}` → `deleteok`; `open:{ref}` → `open` |
+| `files_menu` | 288-308 | `file:{ref}:{gen}:{idx}`, `files:{ref}:{gen}:{page}`, `open:{ref}` |
+
+Forwarding: `files_only_menu` (`:266-275`) passes `files_cb`; `long_id_fallback_menu` (`:89-98`) has
+no conversation ID. Out of scope: `main_menu`, `notifications_menu`, `browser_menu`,
+`repositories_menu`, `repos_empty_menu`.
+
+### 16.3 Consuming handlers — §6.2 order (mandatory)
+
+`_allowed` → **structural parse** → **resolve + consume** → owner → scope →
+`_authorized_conversation_status` → action.
+
+| # | Handler | `bot/handlers.py` | Prefix | Scope | Transaction owner |
+|---|---|---|---|---|---|
+| 1 | `open_conversation` | 1528 | `open:` | `open` | `set_awaiting_and_record_outcome` (**BEGIN**) |
+| 2 | `copy_reply` | 1540 | `copy:` | `copy` | — |
+| 3 | `full_reply` | 1597 | `full:` | `full` | — |
+| 4 | `send_reply_txt` | 1746 | `txt:` | `txt` | — |
+| 5 | `watch_conversation` | 1855 | `watch:` | `watch` | `add_watched_and_record_outcome` (**BEGIN**) |
+| 6 | `unwatch_conversation` | 1901 | `unwatch:` | `unwatch` | `remove_watched` (**BEGIN**) |
+| 7 | `delete_conversation_prompt` | 1945 | `delete:` | `delete` | — |
+| 8 | `delete_conversation_confirm` | 1982 | `deleteok:` | `deleteok` | remote delete then local settle |
+| 9 | `show_status` | 2043 | `status:` | `status` | — |
+| 10 | `show_cost` | 2097 | `cost:` | `cost` | — |
+| 11 | `list_files` | 2135 | `files:` | `files` | — (preserve `gen`/`page`) |
+| 12 | `show_file` | 2192 | `file:` | `file` | — (preserve `gen`/`index`) |
+
+**Raw `open:` migration paths (Q2, see §16.3):** issued at `bot/keyboards.py:283` (`delete_confirm_menu`
+cancel), `:305` (`files_menu` back), `:180` (`watches_menu`), `:202` (`conversations_menu`);
+consumed at `bot/handlers.py:1528`. All four issuing sites switch to `open:{ref}`.
+
+**Hard rule:** a token segment is **never** interpreted as a `conversation_id`; there is **no**
+raw-ID fallback (§3.4). An unresolvable segment ⇒ stale path (§10.3), `EXPLICITLY_IGNORED`.
+
+### 16.4 Work packages (ordered, dependency-aware)
+
+| WP | Scope | Invariants | Acceptance | Prerequisite |
+|---|---|---|---|---|
+| **WP-0** | Capacity fix: remove live-eviction branch, add `CallbackRefCapacityExhausted` + expired-only prune | No unexpired row deleted | Unit tests: live rows survive at cap; issuance fails with no write | Q4 approved (done) |
+| **WP-1** | Test helper `issue_ref(db, scope, cid, tg)` + migrate payloads family by family | Tests exercise real DB paths, no mocks | Helper used; suite green per family | WP-0 |
+| **WP-2** | `status`, `cost`, `copy`, `full`, `txt` (no transaction) | §6.2 order | Payload tests + stale/expired/consumed | WP-1 |
+| **WP-3** | `watch`, `unwatch`, `open` (BEGIN owners) | Consume **before** `*_and_record_outcome`; issue path completes first | No nested `BEGIN`; rollback semantics (§8.4) | WP-2 |
+| **WP-4** | `delete`, `deleteok` | Same | Same | WP-3 |
+| **WP-5** | `files`, `file` + raw `open:` in `files_menu`/`delete_confirm_menu` | `gen`/`page`/`index` preserved | 64-char cid renders all screens ≤ 64 B | WP-4 |
+| **WP-6** | S-2/S-3/S-4/S-10/S-11 hardening | No API call with unresolved token | Focused tests green | WP-5 |
+| **WP-7** | Retire `long_id_fallback_menu` **only if** §6.6 criteria all pass | No raw-ID path remains | Static + dynamic proof | WP-6 |
+
+### 16.5 Required tests (later implementation task)
+
+1. **Size boundaries:** every payload of the 5 builders ≤ 64 bytes for a 64-char conversation ID.
+2. **Reference states:** valid / missing / expired / consumed / duplicate / replay / stale.
+3. **Owner and scope isolation:** cross-user and cross-scope tokens rejected before authorization.
+4. **Mandatory ordering:** resolve+consume precedes `_authorized_conversation_status` (instrumented
+   test), and no upstream call happens on any failure.
+5. **Capacity:** at `MAX_ROWS` with live rows, issuance fails, live rows survive, no write occurs.
+6. **Safe issuance failure/rollback:** caller omits the button; no partial state.
+7. **Raw `open:` migration:** all four issuing sites emit `open:{ref}`.
+8. **No raw-ID fallback:** grep/AST test over `bot/` for `f"open:{conversation_id}"` etc.
+9. **Inventory regression:** 5/12 counts asserted; `fbo:` untouched (`tests/test_export_removal.py`
+   keeps guarding `export:`).
+
+### 16.6 Residual risks
+
+* **Density:** `conversation_actions` issues 7–8 refs per render; at 5,000/30 min a rapid single user
+  can reach the cap (~21 min of 2 s/refresh). Behaviour is then fail-closed (button omitted) — an
+  availability trade-off accepted by Q4; A4-b is not designed.
+* **Two token systems** (`fbo:` in-memory vs `callback_refs` durable) remain by Q1.
+* **No exactly-once:** at-most-once per token; no SQLite↔Telegram atomicity.
 
 ## Appendix A — Evidence commands used
 
@@ -968,3 +1159,20 @@ _btn() overflow sweep                    → deleteok: 55, unwatch: 56, files: 5
 is_valid_conversation_id('a1b2c3d4e5f6') → True   (token/cid ambiguity, §3.4)
 pytest -q                                → 3385 passed (baseline, unchanged)
 ```
+
+### Appendix A.1 — REV-3 verification commands (2026-12-01, read-only)
+
+```
+git rev-parse HEAD                       → 1296e15399d077aa355b0a23ad87a263c847996a
+git status --porcelain                   → 0 staged, 30 modified, 35 untracked, 0 deleted
+distinct `CREATE TABLE IF NOT EXISTS <name>` in bot/db.py → 29 tables (raw grep -c = 37 occurrences; use distinct names, as the parity test does)
+grep -rn "issue_callback_ref" bot/       → definition only (no production caller yet)
+grep -n "^def reply_keyboard" bot/keyboards.py → 0 matches
+grep -rn '"export:' bot/                 → 0 matches (guarded by tests/test_export_removal.py)
+git log -S'"reply:' -- bot/keyboards.py  → 1296e15 removes the reply button
+grep -rn 'fbo:' bot/                     → bot/handlers.py:305-307, bot/handlers.py:2317
+grep -rn '"\(open\|status\|files\|file\|delete\|deleteok\|watch\|unwatch\|copy\|full\|txt\|cost\):' tests/*.py | wc -l → 404 payload sites
+```
+
+> Values verified in this revision: `MAX_ROWS=5000`, `TTL_SECONDS=1800`, `PRUNE_BATCH=200`,
+> `ISSUE_RETRIES=3`, token length 12. **None was changed.**

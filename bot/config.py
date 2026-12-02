@@ -477,22 +477,14 @@ def load_config(env: dict | None = None) -> Config:
     review_autofix_rounds = _parse_review_autofix_rounds(env)
 
     if review_enabled:
-        missing_review = [
-            name
-            for name, value in (
-                ("REVIEW_REPOS", review_repos),
-                ("REVIEWER_PROVIDER", reviewer_provider),
-                ("REVIEWER_API_BASE", reviewer_api_base),
-                ("REVIEWER_API_KEY", reviewer_api_key),
-                ("REVIEWER_MODEL", reviewer_model),
-                ("REVIEW_GITHUB_TOKEN", review_github_token),
-            )
-            if not value
-        ]
-        if missing_review:
-            raise ConfigError(
-                "متغيرات مراجعة ناقصة عند REVIEW_ENABLED=1: " + ", ".join(missing_review)
-            )
+        # OHB2-F02/D1: تنفيذ المراجعة **مش مدعوم** حاليًا — `ReviewWorker` مش موصول بدورة
+        # حياة التطبيق (`bot/app.py` مابيبنيش/مابيشغّلش worker). لو سمحنا بـ=1 كان البوت
+        # هيقلع ويبدو «مفعّل» من غير أي تنفيذ فعلي ⇒ رفض صريح (fail-closed) بدل إيحاء كاذب.
+        raise ConfigError(
+            "REVIEW_ENABLED=1 غير مدعوم: تنفيذ المراجعة غير مُفعَّل لأن ReviewWorker "
+            "غير موصول بدورة حياة التطبيق. خلي REVIEW_ENABLED=0 (الافتراضي) — "
+            "راجع docs/OPERATIONS_RUNBOOK.md."
+        )
 
     return Config(
         telegram_bot_token=token,

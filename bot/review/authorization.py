@@ -99,8 +99,13 @@ def revalidate_review_authorization(
         if target_chat_id != cycle.chat_id or target_chat_id != owner_id:
             raise ReviewAuthorizationError(DELIVERY_TARGET_MISMATCH)
 
+    # OHB2-F03: قراءة **بلا نوم متزامن** — الدالة دي بتُستدعى من مسار التسليم الجوّه
+    # `OutboxWorker` (asyncio task على خيط الحلقة). `is_deleted_with_retry` بينام حتى
+    # 1.75ث، فبيجمّد الحلقة. هنا الميزانية بتتوفّر للمستدعي: أي فشل (حتى العابر BUSY)
+    # بيتحوّل لـ`AUTHORIZATION_DATABASE_UNAVAILABLE(retryable=True)` والـ outbox بيعيد
+    # المحاولة بتراجع زمني — نفس النتيجة النهائية بلا حجز للحلقة.
     try:
-        deleted = db.is_deleted_with_retry(cycle.conversation_id)
+        deleted = db.is_deleted(cycle.conversation_id)
     except Exception as exc:  # noqa: BLE001 - a read failure is never authorization success
         raise ReviewAuthorizationError(
             AUTHORIZATION_DATABASE_UNAVAILABLE, retryable=True

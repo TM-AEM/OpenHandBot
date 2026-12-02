@@ -6677,3 +6677,317 @@ worker/Canary; SCHEMA approval, AUTH, LIFECYCLE/TTL, and INTEGRATION remain pend
 - `pyflakes`: 0; Bandit High: 0; pip-audit: no known vulnerabilities;
   `git diff --check`: clean.
 - No live Telegram/OpenHands calls, no push/PR/deploy.
+
+---
+
+## OHB2-F01-OPERATOR-RECOVERY-IMPLEMENTATION (2026-11-29) — DONE (محلي، غير منشور)
+
+**الهدف:** تخطّي مشغّل صريح لتحديث تيليجرام فاشل واحد، مع حفظ دليل الفشل وحدّ الإقرار البادئي/المونوتوني.
+
+**معايير القبول (متحقّقة):**
+1. `operator_skipped` مؤهّل للإقرار؛ باقي فئات الفشل غير مؤهّلة (fail-closed). ✅
+2. جدول `update_resolutions` إضافي فقط (`(update_id, action)` فريد)؛ مفيش ALTER على `update_failures`. ✅
+3. `record_operator_skip` معاملة `BEGIN IMMEDIATE` واحدة: تحقّق + سجل + `processed_updates` أو rollback للاتنين. ✅
+4. `/updates_skip <update_id> confirm <reason>` (مالك + محادثة خاصة + سبب ≤200 + confirm). ✅
+5. `/updates_status` قراءة فقط (لا تلمس `update_failures`/`update_resolutions`/الحدّ). ✅
+6. N1: `reason=NULL` مايمحوش سببًا محفوظًا (`COALESCE`). ✅
+7. الحدّ يتقدّم عبر البادئة المؤهّلة بس؛ فشل سابق/لاحق لسه حاجز. ✅
+8. الحسم حتمي (صف تدقيق واحد) وrestart-safe، وpost-commit crash ⇒ مفيش إعادة تنفيذ. ✅
+
+**ملفات:**
+- `bot/update_outcomes.py` — `OPERATOR_SKIPPED` + عضوية `_ACK_ELIGIBLE`.
+- `bot/db.py` — `update_resolutions` + `idx_update_resolutions_once`؛ `record_operator_skip`؛
+  `list_outstanding_update_failures`/`count_...`/`list_recent_update_resolutions`؛
+  `COALESCE` في `mark_update_outcome` و`commit_batch_outcomes`؛ تصحيح docstring.
+- `bot/handlers.py` — `updates_status`, `updates_skip`, محلّل/تحقّق السبب، HELP_TEXT.
+- `bot/app.py` — تسجيل الأمرين + `BOT_COMMANDS`.
+- `tests/test_f01_operator_recovery.py` — 53 اختبارًا.
+- `tests/test_def011_fs_offload.py`, `tests/test_def011_a_option_b_limits.py` — عدّ الجداول 27→28.
+- `docs/OPERATIONS_RUNBOOK.md` — §4 (28 جدول + سياسة الاحتفاظ)، §8 (الأمران + إجراء الاسترجاع).
+- `docs/proposals/OHB2-TELEGRAM-ACK-ARCHITECTURE-ADR.md` — مؤشّر في §28.4 + §v7.
+
+**التحقّق:** `pytest -q` → 4527 passed / 0 failed / 77 warnings؛ `pyflakes` نظيف؛ `bandit -lll` → 0 High.
+
+**قيود معروفة:** `partial_or_unknown` غير قابل للتخطّي اليدوي (OD-5). صف `processed_updates`
+قديم بـ`outcome=NULL` هيُرفض تخطّيه (مقصود: `processed_updates` فيه الصف).
+
+**Git:** فرع `main`، HEAD `1296e153…`. **مفيش commit/push/PR.** التغييرات في working tree فقط.
+
+---
+
+## OHB2-F01-L1-PARTIAL-UNKNOWN-OPERATOR-RECOVERY (2026-11-29) — DONE (محلي، غير منشور)
+
+**القرار:** توسيع `/updates_skip` ليشمل `partial_or_unknown` بتحذير أقوى، مع بقاء كل ضوابط المالك.
+
+**معايير القبول (متحقّقة):**
+1. `partial_or_unknown` الوحيد المضاف؛ القائمة allow-list مغلقة (قيمة غريبة ⇒ `not_skippable`). ✅
+2. العقد/التفويض/private/confirm/سبب ≤200/BEGIN IMMEDIATE/append-only/idempotency — بلا تغيير. ✅
+3. تحذير عربي أقوى: أثر خارجي جزئي/مجهول محتمل، التخطّي بيمنع إعادة التنفيذ بس، مش بيثبت/بيلغي/بيسوّي. ✅
+4. التكرار حتمي والقرار الأول غير قابل للتغيير. ✅
+5. polling/offset/ACK-prefix/التراجع التلقائي/منع التخطّي التلقائي — بلا تغيير. ✅
+6. Help + Runbook §8 + ADR §v8 (النصّ التاريخي محفوظ) محدّثين. ✅
+
+**الملفات المعدّلة في هذه المهمة:**
+- `bot/db.py` — `_SKIPPABLE_OUTCOMES` + `partial_or_unknown`.
+- `bot/handlers.py` — فرع تحذير `PARTIAL_OR_UNKNOWN` + `_UPDATES_SKIP_USAGE` + `HELP_TEXT`.
+- `tests/test_f01_operator_recovery.py` — 53→64 اختبارًا (استُبدل `test_skip_rejects_partial_or_unknown`).
+- `docs/OPERATIONS_RUNBOOK.md` §8، `docs/proposals/…ADR.md` §v7.6 مؤشّر + §v8.
+
+**التحقّق:** `pytest tests/test_f01_operator_recovery.py` → 64 passed. (الباقي في التقرير.)
+
+**قيود:** L2 (صفوف `processed_updates.outcome=NULL`) **خارج النطاق** ولم يُعالَج.
+«الانهيار/التزامن» مُحاكيان داخل العملية، مش kill حقيقي ولا تعدد عمليات.
+التحذير بيظهر **مع** النتيجة (مش حوار تأكيد مزدوج)؛ كلمة `confirm` إلزامية زي ما هي.
+
+**Git:** فرع `main`، HEAD `1296e153…` — **مفيش commit/push/PR/ref change.**
+
+---
+
+## OHB2-F01-L2-LEGACY-NULL-OUTCOME-OPERATOR-RECOVERY-IMPLEMENTATION (2026-11-29) — DONE (محلي، غير منشور)
+
+**القرار:** تنفيذ D1–D6: مسار حسم منفصل لصفوف `processed_updates.outcome IS NULL` **بلا مسّ العمود**.
+
+**معايير القبول (متحقّقة):**
+1. `/updates_skip_legacy <id> confirm-legacy <reason>` — مالك + محادثة خاصة + سبب ≤200 + تأكيد حرفي. ✅
+2. `processed_updates.outcome` بيفضل **NULL** (مفيش كتابة على الصف) — مُثبَت. ✅
+3. قرار append-only في `update_resolutions` بـ`prior_outcome='legacy_null'`. ✅
+4. D5: تصنيف `partial_or_unknown` → `legacy_null` مع حفظ السبب/التوقيت، idempotent، بلا توليد صف. ✅
+5. D4: قسم legacy في `/updates_status` (عدد + أول 10) + توافق للصفوف غير القديمة. ✅
+6. D6: `log.warning` عند الفتح بعدد الصفوف (رقم فقط). ✅
+7. صف واحد/نداء، رفض غير القديم/المجهول/المحسوم، حتمية التكرار. ✅
+8. عزل البادئة: فشل سابق لسه بيحجز. ✅
+9. L1 و`_ACK_ELIGIBLE` ودلالات offset/الديدَب **بلا تغيير**. ✅
+10. **مفيش replay** ولا نداء خارجي. ✅
+
+**الملفات:**
+- `bot/update_outcomes.py` — `LEGACY_NULL` (غير مؤهّل) + `_INELIGIBLE`.
+- `bot/db.py` — `_legacy_resolution_in_txn`، `_legacy_outcome_in_txn`،
+  `record_legacy_null_resolution`، `list_legacy_null_rows`، `count_legacy_null_rows`،
+  `_classify_legacy_null_failures_nocommit`، `log_legacy_null_summary`؛
+  `_outcome_in_txn`/`update_outcome` صاروا مدركين للقرار؛ `commit_batch_outcomes` بيتخطّى
+  كتابة الصف القديم المحسوم.
+- `bot/handlers.py` — `updates_skip_legacy`، `_parse_updates_skip_legacy_args`،
+  `_UPDATES_SKIP_LEGACY_USAGE`، قسم legacy في `_updates_status_text`، HELP_TEXT.
+- `bot/app.py` — تسجيل الأمر + `BOT_COMMANDS` + `db.log_legacy_null_summary()`.
+- `tests/test_f01_l2_legacy_null_recovery.py` — 40+ اختبارًا (جديد).
+- `docs/OPERATIONS_RUNBOOK.md` §8، `docs/proposals/…ADR.md` §v9، `docs/reviews/…-REPORT.md`.
+
+**التحقّق:** 32/32 فحصًا على طبقة القاعدة عبر سكربت stdlib (pytest مش متاح في البيئة،
+والتثبيت ممنوع). **مجموعة pytest الكاملة UNVERIFIED.**
+
+**قيود:** الحدّ بيتقدّم في دورة الاستطلاع الجاية. التقليم ممكن يشيل الصف لاحقًا (الدليل
+الدائم في `update_resolutions`). الانهيار/التزامن محاكاة داخل العملية.
+
+**Git:** فرع `main`، HEAD `1296e153…` — **مفيش commit/push/PR/ref change.**
+
+### OHB2-F01-L2-M1-CLASSIFICATION-PRESERVATION-REMEDIATION (2026-11-29) — DONE (محلي)
+
+**العيب:** صف NULL + `update_failures='failed_permanent'` ⇒ `collect_outcomes` يرجّع
+`legacy_null` ⇒ `commit_batch_outcomes` يمحو الفئة الحقيقية.
+**الإصلاح:** `bot/db.py::_legacy_outcome_in_txn` بأسبقية: قرار مشغّل → فئة فشل حقيقية
+مخزّنة → `legacy_null`. الفئات المشتقّة (`partial_or_unknown`, `legacy_null`) مايغلبوش.
+**الأثر:** صفر على ACK/offset/`_ACK_ELIGIBLE`.
+**اختبارات:** +5 دوال (6 حالات) في `tests/test_f01_l2_legacy_null_recovery.py` (43 دالة الآن)،
+منها اختبار تكامل عبر `TelegramPoller.collect_outcomes` و`process_updates`.
+**التحقّق:** 36/36 فحص stdlib + إثبات fail-before/pass-after. **pytest UNVERIFIED.**
+
+### OHB2-F01-L2-CONSOLIDATED-CLOSURE-REMEDIATION (2026-11-29) — DONE (محلي، pytest غير متاح)
+
+**A) عرض مكرّر في `/updates_status`:** `outstanding_only=True` بيستثني المحسوم (عليه قرار)
+والصفوف القديمة (ليها قسمها) ⇒ كل معرّف مرة واحدة، وعدّاد فريد
+`عدد المعلّق: N (فشل: X · قديم: Y)`، و«أول فشل» بيتعرض دايمًا.
+**B) الحالة المحسومة بعد التقليم:** `_legacy_resolution_in_txn` بقى مستقل عن وجود الصف ⇒
+`operator_skipped` محفوظ بعد التقليم/إعادة التشغيل، وحارس `commit_batch_outcomes` بيمنع
+إعادة إنشاء الصف. الصف غير المحسوم المتقلّم بيرجع `None`.
+**M1:** محفوظ (أسبقية الفئة الحقيقية).
+**اختبارات:** 53 دالة في `tests/test_f01_l2_legacy_null_recovery.py` (+10 للأغلاط A/B).
+**التحقّق:** compileall OK · 36/36 حزمة الانحدار · 29/29 مجس الإغلاق (بيشغّل جسم
+`_updates_status_text` الحقيقي). **pytest UNVERIFIED** (غير مثبّت؛ `uv` موجود لكن استخدامه
+هيحمّل اعتماديات ⇒ ممنوع).
+**المراجعة المستقلة:** `INDEPENDENT_REVIEW_BLOCKED` (مفيش هوية مراجع منفصلة).
+
+### OHB2-F01-L2-ACCEPTANCE-GATES-AND-FINAL-REVIEW (2026-11-30) — PARTIAL
+
+**Phase 1 (pytest):** لا يوجد أي بيئة Python جاهزة: لا venv (`find -name pyvenv.cfg` = صفر)،
+لا pytest في أي `site-packages`، لا conda/pyenv، `uv cache` = 36K بلا wheels،
+`import telegram`/`import pytest` = ModuleNotFoundError. `.pytest_cache` و`.coverage`
+من تشغيل قديم (2026-11-30 05:07، 4518 nodeid، `lastfailed={}`) **قبل** إنشاء ملف اختبارات
+L2 ⇒ **صفر nodeid لـL2**. pytest **UNVERIFIED**.
+**Phase 2:** أُضيف اختباران لعرض L1-skipped في `/updates_status` (كان ناقصًا فعلًا) ⇒ 55 دالة.
+مُوفّق عدّ الملفات: التقرير السابق قال «7» وكان يقصد المعدّلة فقط، والقائمة كانت 8
+(7 معدّلة + 1 جديد). **Phase 3:** `INDEPENDENT_REVIEW_BLOCKED` (لا هوية مراجع منفصلة).
+**التحقّق:** compileall OK · 36/36 + 29/29 + 6/6 مجسات (الأخيرة بتشغّل جسم
+`_updates_status_text` الحقيقي).
+
+### OHB2-F02-F03-F05-F06-CONSOLIDATED-IMPLEMENTATION (2026-11-30) — DONE (local)
+
+- **F-03:** `Database.deleted_conversation_ids()` — قراءة واحدة + ميزانية إعادة واحدة؛
+  `handlers._without_deleted` و`web/services._without_deleted` بيستخدموها (مفيش نوم لكل شات،
+  مفيش thread offload).
+- **F-05:** `keyboards.callback_fits/conversation_callbacks_fit/skipped_long_id_items/
+  long_id_fallback_text/long_id_fallback_menu` + حراسة في 5 بواني + ملاحظة مرئية في 8 مسارات.
+  مفيش اقتطاع/هاش للمعرّف.
+- **F-06:** توسيم DEPRECATED/TEST-ONLY لـ`_authorized_conversation`، `_deliver_outbox`،
+  `outbox.deliver_outbox` (بلا حذف).
+- **F-02:** `REVIEW_ENABLED=1` ⇒ `ConfigError` (fail-closed)، الافتراضي/0 كما هو.
+- **اختبارات:** ملف جديد `tests/test_f02_f03_f05_f06_remediation.py` + تحديث
+  `test_review_config.py`, `test_auto_reviews_db.py`, `test_handlers.py`,
+  `test_conversation_deletion.py`.
+- **pytest:** غير متاح محليًا (UNVERIFIED). مجس stdlib: **31/31**.
+- **F-04:** لسه BLOCKED (دليل CI مطلوب).
+
+#### متابعة: OHB2-F02-F03-F05-F06-REMAINING-GAPS-CLOSURE (2026-11-30)
+
+- **F-03 آخر مسار نوم على الحلقة:** `bot/review/authorization.py:103` كان `is_deleted_with_retry`
+  (نوم متزامن حتى 1.75ث) جوّه `OutboxWorker` (asyncio task). بقى `is_deleted` + الفشل
+  يتحوّل `AUTHORIZATION_DATABASE_UNAVAILABLE(retryable=True)` وإعادة المحاولة على مستوى
+  الـ outbox. مسح كامل: `time.sleep` فاضل **بس** في `bot/db.py` (القراءة الدفعية + الـretry helper).
+- **F-05 تعطيل Mini App:** `long_id_fallback_text(..., mini_app_available=)` + نسخة نصية
+  بلا `/app` (تذكر `/chat` + المعرّف الكامل). 10 مواضع في handlers بتمرّر
+  `bool(_mini_app_url(context))`.
+- **اختبارات:** +7 في `tests/test_f02_f03_f05_f06_remediation.py` (إجمالي 32)،
+  وتحديث `tests/test_review_authorization_revalidation.py` (2 مواضع patch).
+- **pytest:** لسه غير متاح (لا pytest/telegram/httpx). مجسّان stdlib: 31/31 و12/12.
+
+### OHB2-F04-OWNER-CLOSURE-AND-CI-RESIDUAL-INVESTIGATION (2026-11-30) — F-04 CLOSED (OWNER-ACCEPTED)
+
+- **F-04 (سلسلة C: مصفوفة CI 3.11/3.13 + coverage ratchet): `CLOSED — OWNER-ACCEPTED` (2026-11-30).**
+  تفويض المالك: إغلاق F-04 فقط استنادًا إلى التشغيل الأخضر. الدليل (فحص قراءة فقط، بلا rerun):
+  - تشغيل `CI` رقم `46358191391` — `push` · `main` · `1296e15399d077aa355b0a23ad87a263c847996a` — **success**.
+  - `Tests & lint (3.11)`: **4474 passed** · ratchet **PASS** (`baseline=14226/15980 → current=14208/15958`).
+  - `Tests & lint (3.13)`: **4474 passed** · ratchet **PASS** (`baseline=14237/15980 → current=14219/15958`).
+  - `Frontend tests (Node)`: success · artifact `coverage-json-py3.11-attempt1` (101,652 بايت، غير منتهٍ).
+  - القيد السابق «BLOCKED (دليل CI مطلوب)» أعلاه يبقى كنص تاريخي؛ هذا السطر هو الحالة السارية.
+- **QW-P18 (تصحيح سجل):** الكوميت المنشور `738f167` تشغيله `46346818540` = **failure** (2 failed, 4481 passed؛ ratchet **skipped**؛ 0 artifacts) ⇒ **لا يُوسم CI-VERIFIED**. أُصلح في `c0f4579` (run `46351932697` = success)؛ التشغيل الأخضر `46358191391` يخص `1296e15` فقط ولا يُبرّئ `738f167` بأثر رجعي.
+- **`TimeoutError` في `test_f02_M1_anyio_fail_after_during_write`:** سباق تصميم اختبار — انتظار بدء خيط العامل كان **داخل** `anyio.fail_after(0.05)`؛ تحت حِمل الـrunner تنتهي النافذة قبل بدء الخيط ⇒ `TimeoutError`. أُصلح في `1296e15` بنقل الانتظار خارج النافذة (مهلة بدء `_F02_TIMEOUT`) وبدء نافذة الإلغاء بعد `entered`.
+- **فرق 9 اختبارات (4483 → 4474):** +14 ملف جديد `tests/test_automatic_prompt_routing.py`؛ −5 `test_b06_file_routing.py`؛ −5 `test_f1_tombstone_enforcement.py` (حذف صف `reply` من `BOT_READ_HANDLERS`)؛ −7 `test_wp03_handler_outcome_and_send_guards.py` (حذف `reply_prompt` من `_DISPLAY_SITES`)؛ −3 `test_sw04_sw05_authz_upstream_and_delivery.py`؛ −1 لكل من `test_chat_command_last_accessed`، `test_manual_polling_handler_outcome_coverage`، `test_wp07_f1_notification_failure`؛ إعادة تسمية صافية في `test_batch_c_integration` و`test_wp07_atomic_state_outcome`.
+- **لا pytest محليًا، لا تثبيت، لا CI rerun، لا commit/push.** التقرير: `docs/reviews/OHB2-F04-OWNER-CLOSURE-AND-CI-RESIDUAL-INVESTIGATION-20261130.md`.
+
+### OHB2-QWP18-OWNER-CLASSIFICATION-AND-PHASE1-TRACKER-RECONCILIATION (2026-11-30) — QW-P18 = PUBLISHED — NOT CI-VERIFIED AT ORIGINAL COMMIT
+
+- **قرار المالك (2026-11-30):** التصنيف النهائي لـQW-P18 = **`PUBLISHED — NOT CI-VERIFIED AT ORIGINAL COMMIT; SUPERSEDED/FIXED BY c0f4579`**. لا تغيير على GitHub (refs/publication كما هي).
+- **الكوميت المنشور:** `738f167c2f1eac047816e6aaa68f172b7167f61f` — `ci: add Python 3.11 coverage diagnostics`.
+- **تشغيله الأصلي:** `46346818540` = **`failure`** — `2 failed, 4481 passed` على 3.13؛ 3.11 ملغى (fail-fast)؛ ratchet **skipped** في الطرفين؛ **0 artifacts**. السبب: `continue-on-error: true` عند `ci.yml:139` خالف اختبار الحارس `test_workflow_does_not_suppress_ratchet_failures`.
+- **كوميت التصحيح/الاستبدال:** `c0f4579` — run `46351932697` = **`success`**.
+- **تشغيل HEAD اللاحق:** `46358191391` @ `1296e15` = **`success`** — **يخص `1296e15` فقط ولا يُسند رجعيًا إلى `738f167`**.
+- **السجل التاريخي:** `docs/reviews/OHB2-QW-P18-PUBLISH-P17-CI-DIAGNOSTICS-REPORT-20261130.md` (يحمل `CI_PENDING`) يُترك كما هو؛ هذا السطر هو التصنيف الساري.
+- **تصنيف فرق الاختبارات التسعة:** `4483 → 4474` **مُفسَّر بالكامل** بفارق AST/parametrize الموثّق في تقرير `6c9dc82340a15df492543fd34fdbdead279cd2ee1ffa95eba795a3013682235b` (`OHB2-F04-OWNER-CLOSURE-…`): +14 ملف جديد، −5/−5/−7/−3/−1/−1/−1، وإعادة تسمية صافية ×2. التقدير الساكن `4480` مقابل المرصود `4483` و`4471` مقابل `4474` ⇒ **إزاحة ثابتة +3 عند الكوميتين لا تؤثر على الفرق −9**. **حالة: مُفسَّر — ليس عائقًا مفتوحًا.**
+- **لا pytest محليًا (لا يوجد venv ولا pytest)، لا تثبيت، لا CI rerun، لا commit/push.**
+
+### OHB2-QW-P0C-QUALITY-GATE-CHECKER (2026-11-30) — DONE (implementation, E1)
+
+- **`tools/check_quality_gates.py`** — فاحص بوابات عقد QW-P0B: stdlib فقط، بلا كتابة/كاش/شبكة/أوامر خارجية، ويعمل من أي cwd (أو بـ`--root`).
+- **البوابات:** G1 الست مراحل · G2 القوالب الأربعة + مرجعية العقد لها · G3 رابط العقد + «المراجعة الذاتية ليست مستقلة» + هوية منفصلة/قراءة فقط · G4 كل `python -m` وكل علم pytest في §1 معلن في `requirements*.txt` (أدوات النظام `node/gh/sh/pip` تُذكر ولا تُبوَّب) · G5 روابط `docs/quality/**` · G6 مفردات الحالة + تمييز `E6/E7/E8` + منع مفردات منافسة.
+- **النتيجة على الشجرة الحالية:** **6/6 PASS**، exit 0، مخرجات ثابتة بين تشغيلين، 15 رابطًا محلولًا، 9 أدوات بايثون/12 توزيعة معلنة.
+- **التحقق السلبي:** 10 حقن في نسخ مؤقتة (G1، G2×3، G3، G4×2، G5، G6×2) ⇒ exit 1 مع تشخيص `gate file:line` في كل حالة، والشجرة المفحوصة غير متغيرة (sha256 قبل/بعد).
+- **التوصيل:** سطر استدعاء في `AGENTS.md` (كتلة Quality workflow) + `§11.1` في العقد (الغرض/البوابات/الاستدعاء/السلوك/الحدود).
+- **لا pytest، لا تثبيت، لا CI، لا commit/push.** التقرير: `docs/reviews/OHB2-QW-P0C-QUALITY-GATE-CHECKER-20261130.md`.
+
+### OHB2-PHASE1-ISOLATED-PYTEST-ENV-AND-128-TEST-VERIFICATION (2026-11-30) — DONE (verification executed; suite NOT green)
+
+- **البيئة:** `.venv` داخل المستودع (Python 3.13.15، 98MB، مستثنى عبر `.gitignore:11 .venv/`، لا يظهر في `git status`) — مثبَّتة **فقط** من `requirements-dev.txt` (+`requirements.txt`) بنفس النسخ المثبَّتة. لا تعديل على أي ملف متطلبات/إعداد. `pytest-timeout` **غير معلن** ⇒ لم يُثبَّت (QW-P1 يحتاج تغييرًا مستقلًا).
+- **الجرد:** 128 دالة اختبار ⇒ **166 node ID** (8 دوال مُعامَلة): `test_f01_l2` 55→65، `test_f01_operator_recovery` 41→64، `test_f02_f03_f05_f06` 32→37. لا تكرار.
+- **المجموعات (تشغيل منفصل):** `f01_l2` = **64 passed, 1 failed** (exit 1) · `f01_operator_recovery` = **64 passed** (exit 0) · `f02_f03_f05_f06` = **37 passed, 3 errors** (exit 1). المجموع 165 passed / 1 failed / 3 errors، **0 skipped**.
+- **الحزمة الكاملة:** `9 failed, 4634 passed, 77 warnings, 3 errors in 351.66s` (exit 1).
+- **عيبان في الاختبارات نفسها:** (أ) `test_handler_non_legacy_points_to_skip` يزرع نتيجة `FAILED_PERMANENT` وهي **غير مؤهّلة** ⇒ تُكتب في `update_failures` فقط، والـhandler يقرأ `processed_updates` ⇒ `SKIP_UNKNOWN_UPDATE` (الكود مطابق للتوثيق `bot/db.py:5155-5161`). (ب) `_FlakyConn` بلا `close()` ⇒ انهيار teardown في `tests/conftest.py:56` (الأجساد نجحت).
+- **8 إخفاقات في الحزمة الكاملة خارج الملفات الثلاثة = ارتداد من عمل الشجرة غير المُودَع:** F-03 (`deleted_conversation_ids` موجود في الشجرة فقط، وغير موجود في HEAD) يكسر 6 اختبارات عبر `bot/handlers.py:1232` و`bot/web/services.py:642` وتحقن `is_deleted`؛ وF-05 (تراجع المعرّفات الطويلة) يكسر اختبارَي `test_bot_file_browser` (`fbo:` مفقود). ملفات الاختبار نفسها **غير معدّلة**.
+- **إسقاط ادّعاء سابق:** «F-02/F-03/F-05/F-06 DONE (local)» كان بـpytest غير متحقَّق؛ التحقق الآن يُظهر 8 إخفاقات قائمة.
+- **pyflakes:** `0` ملاحظات على `bot/ automation/ tools/ main.py tests/` (exit 0).
+- **لم يُشغَّل:** تغطية/ratchet، bandit/pip-audit، Python 3.11، الواجهة/Node. **لا commit/push/CI.** التقرير: `docs/reviews/OHB2-PHASE1-ISOLATED-PYTEST-ENV-AND-128-TEST-VERIFICATION-20261130.md`.
+
+### OHB2-PHASE1-RED-SUITE-ROOT-CAUSE-REMEDIATION (2026-11-30) — DONE (local; E3 فقط)
+
+- **النتيجة:** الحزمة الكاملة **4643 passed, 77 warnings, 0 failed, 0 errors, exit 0** (342.16s) — كانت `9 failed, 4634 passed, 3 errors`. كل الـ12 node ID الفاشلة/المتعثّرة أُعيد تشغيلها ⇒ **12 passed**. المجموعات الثلاث: **166/166 passed** (65+64+37).
+- **F1 (عيب اختبار):** `test_handler_non_legacy_points_to_skip` كان بيزرع `FAILED_PERMANENT` (غير مؤهّلة ⇒ `update_failures` فقط) بينما الـhandler يقرأ `processed_updates` ⇒ صُحِّح البذر إلى `DURABLE_COMPLETED`؛ الادّعاء والكود كما هما.
+- **F2 (عيب اختبار):** `_FlakyConn` بقى ينفّذ `close()` بتفويض للاتصال الحقيقي ⇒ لا مزيد من انهيار teardown في `conftest.py:56`.
+- **F3 (6 إخفاقات — ارتداد أدوات اختبار ضد تغيير مصدري مقصود):** `deleted_conversation_ids` موجود في الشجرة فقط (غير موجود في HEAD) وموثّق كعمل F-03. حُدِّثت الأدوات المزيّفة/نقاط حقن الفشل إلى الواجهة الجديدة (`sw03` ثلاث فئات، `manual_polling`، `wp07_nav01`) — **بلا تغيير على asserts ولا على سلوك الإنتاج**.
+- **F4 (إخفاقان — ارتداد إنتاج من دمج F-05):** `_conversation_actions_or_files` كان يعتمد على `ValueError` لم يبقَ قائمًا؛ صار يفحص `conversation_callbacks_fit` صراحةً ويرجّع `files_only_menu(files_cb)` فيحتفظ بزر `fbo:<token>` (`bot/handlers.py` +7/−1).
+- **pyflakes:** `bot/ automation/ tools/ main.py tests/` ⇒ 0 ملاحظات (exit 0). التغطية/ratchet **لم تُشغَّل** (حماية `.coverage`: نفس sha256 `7fc8c08d…`)، و`.pytest_cache` لم تتغيّر.
+- **حدود:** محلي فقط وغير مُودَع؛ لا CI (3.11 UNVERIFIED)، لا مراجعة مستقلة، لا قبول مالك، لا نشر. التقرير: `docs/reviews/OHB2-PHASE1-RED-SUITE-ROOT-CAUSE-REMEDIATION-20261130.md`.
+
+### OHB2-QW-P1-PYTEST-TIMEOUT-AND-WARNING-POLICY (2026-11-30) — DONE (implementation + local verification)
+
+- **السياسة:** `timeout = 60`، `timeout_method = thread` في `pytest.ini` (أبطأ اختبار مقاس **3.13s** ⇒ هامش ~19×؛ مفيش أي مؤشر استثناء لأن أقصى زمن = 5% من الحد). سياسة التحذيرات `error` + **ثلاثة** استثناءات محصورة بنص الرسالة وفئتها (starlette `testclient` ×2، `telegram.error` ×1) — ممنوع `ignore::DeprecationWarning` العام.
+- **التبعية:** `pytest-timeout==2.4.0` مثبّتة في `requirements-dev.txt` ومثبَّتة **داخل `.venv` فقط** (host python: `ModuleNotFoundError`).
+- **الدليل (E2):** مسبار خارجي أثبت القيم السارية، وأن تحذيرًا جديدًا (**UserWarning** أو **DeprecationWarning غير المدرَج**) **يفشل**، والمدرَج فقط يُفلتر؛ ومسبار مهلة `-o timeout=1` على اختبار نائم 5s أجهضه وطبع `Timeout` (exit 1).
+- **E4:** الحزمة الكاملة **4643 passed، 0 warnings، exit 0** (353.22s) بعد أن كانت 77 تحذيرًا. **E1:** pyflakes 0 ملاحظات؛ `tools/check_quality_gates.py` ⇒ G1–G6 **PASS**.
+- **عيب كشفته السياسة (وأُصلح من مصدره لا بالكتم):** `test_repeated_post_init_starts_single_watcher_and_notifier` كان بينادي `app.post_init` مباشرة ⇒ نداء حقيقي لـ`api.telegram.org`، و`Bot.shutdown()` يخرج فورًا بلا `initialize()` فيتسرّب socket ⇒ `PytestUnraisableExceptionWarning` صار خطأ. الإصلاح: تعطيل `bot.app._register_commands` داخل الاختبار (8 أسطر، بلا إضعاف أي assert). محاولة `app.bot.shutdown()` قيست وفشلت فأُزيلت.
+- **متبقٍّ مُبلَّغ عنه لا مُصلَح:** ثلاثة اختبارات في `test_miniapp_integration.py` بتعمل اتصالات حقيقية لـ`app.all-hands.dev` (لم تسرّب حاليًا) ⇒ متابعة مقترحة `OHB2-TEST-NETWORK-ISOLATION`.
+- **حدود:** محلي وغير مُودَع ⇒ CI (3.11/3.13) UNVERIFIED؛ لا مراجعة مستقلة، لا قبول مالك، لا نشر. `.coverage` بنفس sha256 `7fc8c08d…`. التقرير: `docs/reviews/OHB2-QW-P1-PYTEST-TIMEOUT-AND-WARNING-POLICY-20261130.md`.
+
+### OHB2-TEST-NETWORK-ISOLATION (2026-11-30) — DONE (عزل اختبارات فقط، محلي)
+
+- **النطاق المرخَّص:** ثلاثة اختبارات في `tests/test_miniapp_integration.py` فقط: `test_build_application_wires_mini_app_lifecycle`، `test_post_init_repeated_does_not_start_second_web_server`، `test_single_database_owner`.
+- **السبب المُقاس:** `post_init` → `OpenHandsClient.search_conversations` → `GET https://app.all-hands.dev/api/v1/app-conversations/search?limit=50` → TCP إلى `34.44.63.36:443` (رصد `socket.connect`: 3 اتصالات، واحد لكل اختبار).
+- **العزل:** `_OfflineOpenHandsClient` (نفس العميل الحقيقي) مع `httpx.MockTransport` يرد `{"items": [], "next_page_id": None}` على مسار البحث و`AssertionError` على أي مسار آخر + حارس `_assert_local_address` على `socket.socket.connect` يمنع أي عنوان غير محلي — كلاهما داخل fixture `offline_openhands` غير autouse، مطلوبة في الاختبارات الثلاثة فقط.
+- **الدليل:** الثلاثة **3 passed**؛ رصد `socket.connect` ⇒ **0** اتصال غير محلي؛ مسبار خارجي (4 اختبارات) يثبت أن الحارس يرفض العنوان العام قبل أي حزمة وأن النقل يرفض أي مسار غير معروف؛ الملف كله 9 passed؛ الملف + `test_app.py` 21 passed؛ الحزمة الكاملة **4643 passed, 0 warnings, exit 0** (344.13s)؛ pyflakes exit 0؛ `git diff --check` نظيف.
+- **Assertions:** لم تُحذف/تُخفَّف؛ كل الـ asserts الأصلية كما هي (+59/−3 في ملف واحد).
+- **حدود:** لا تغيير في كود `bot/` أو `bot/web/` أو الواجهة أو أي اختبار آخر أو أي مانيفست؛ لا تثبيت/ترقية حزم؛ `.coverage` بنفس sha256 `7fc8c08d…`؛ `.pytest_cache` بنفس mtime؛ لا commit/push ⇒ CI **UNVERIFIED**.
+- **متبقٍّ (ملاحظة فقط):** `_no_network` autouse داخل نفس الملف يعطّل نداءات تيليجرام لكل اختبارات الملف (سلوك سابق، خارج النطاق). التقرير: `docs/reviews/OHB2-TEST-NETWORK-ISOLATION-20261130.md`.
+
+### OHB2-PHASE1-EVIDENCE-REFRESH-AND-GATE-RATCHET-CLOSURE (2026-11-30) — DONE (محلي، بلا نشر) — بلوك لاحق يُصحّح حالة سابقة
+
+**الطبيعة:** حزمة إغلاق محلية: دليل تغطية على الشجرة الحالية + بوابة G7 آلية + تحديث سجل الحالة. لا كود تطبيق، لا Mini App، لا تبعيات، لا CI، لا نشر، لا مراجعة مستقلة.
+
+**A) دليل الاختبارات والتغطية (الشجرة الحالية، `.venv` فقط: Python 3.13.15، pytest 9.0.3، pytest-cov 7.1.0، pytest-timeout 2.4.0، coverage 7.18.0):**
+- الاختيار: **4233** اختبارًا = كل الحزمة (4643) **مطروحًا منها 410** اختبارًا مستثنى بنطاق Mini App/frontend: `tests/test_miniapp_*.py` (17 ملفًا، بينها `test_miniapp_integration.py` كاملًا)، `tests/test_real_http_miniapp_download.py`، `tests/test_frontend_ops.py` (يشغّل `node --test` على `bot/web/static/ops.js`)، و`tests/frontend/`.
+- الأمر: `.venv/bin/python -m pytest -q -p no:cacheprovider <20 ignore> --cov=bot --cov=main --cov-report=term --cov-report=json:/tmp/qw_closeout/coverage.json` مع `COVERAGE_FILE=/tmp/qw_closeout/.coverage-subset`.
+- النتيجة: **4233 passed، 0 failed، 0 skipped، 0 errors، 0 warnings، exit 0، 355.04s**؛ **0 اتصال خارجي** (رصد `socket.connect` عبر plugin خارجي).
+- الاختبارات الثلاثة المرخَّصة فقط من `test_miniapp_integration.py`: **3 passed**، **0 اتصال خارجي**.
+- التغطية (خارج المستودع): **covered=13972 / statements=16308 = 85.68%**.
+- **مقارنة ratchet: `NOT COMPARABLE`** — (1) اختيار الاختبارات مختلف (410 اختبارًا مستثنى وهي المصدر الأساسي لتغطية `bot/web/*`: `runner.py` 0%، `download.py` 29%، `app.py` 67%)، (2) شجرة المصدر تغيّرت عن baseline (`16308` مقابل `15980` statement). لأجل الشفافية فقط: عند هذا المقام يلزم 14530 سطرًا مغطّى لتحقيق النسبة الأساسية 14237/15980، والفارق 558 سطرًا. **لا يُدَّعى PASS ولا FAIL.**
+- `pyflakes bot/ automation/ tools/ main.py tests/` ⇒ exit 0.
+
+**B) البوابة G7 (`tools/check_quality_gates.py`):** تفرض سياسة QW-P1 حرفيًا: `timeout = 60`، `timeout_method = thread`، `filterwarnings` يبدأ بـ`error` مجرّد، و**ثلاثة** استثناءات موثّقة فقط بنصها وفئتها؛ وترفض العام (`ignore::DeprecationWarning`)، غير الموثّق، المكرّر، المعاد تصنيفه، والمقيَّد بوحدة. **G1–G7 PASS** على الشجرة الحقيقية (`quality gates: OK`، exit 0)؛ **التحكم السلبي** على نسخة `/tmp` أعطى `G7 FAIL` مع `pytest.ini:10` و`pytest.ini:20` وexit 1. الاختبارات: `tests/test_quality_gates_g7.py` (14 اختبارًا، منها إعداد صحيح على نسخة مؤقتة + 10 تحكمات سلبية). التوثيق: `docs/quality/QUALITY-WORKFLOW.md` §11.1 (صف G7) و§11.2 (جملة الربط).
+
+**C) تصحيح سجلات الحالة (هذا البلوك يُلغي ما يسبقه في هذه النقاط فقط، والأسطر التاريخية تبقى كما هي):**
+- **F-01 L2**: البلوك `OHB2-F01-L2-ACCEPTANCE-GATES-AND-FINAL-REVIEW (2026-11-30) — PARTIAL` كان سببه غياب بيئة pytest. **الآن: DONE** لمستوى التنفيذ والاختبارات المحلية (`E3`+`E4`) — `tests/test_f01_l2_legacy_null_recovery.py` + `tests/test_f01_operator_recovery.py` خضراء داخل الـ4233. يبقى `INDEPENDENT_REVIEW_BLOCKED` (لا هوية مراجع منفصلة) — **لا تُدَّعى مراجعة أو قبول**.
+- **F-02/F-03/F-05/F-06**: مؤكَّدة بـ`E4` (4233 خضراء) فوق الأدلة السابقة؛ المرجع `docs/reviews/OHB2-PHASE1-RED-SUITE-ROOT-CAUSE-REMEDIATION-20261130.md` + `tests/test_f02_f03_f05_f06_remediation.py`.
+- **F-07/F-08 (سلسلة A)**: التنفيذ والاختبارات مؤكَّدة (`tests/test_def011_review_remediation.py` داخل الـ4233). **`DEF-011` ككل يبقى PARTIAL** لأن `DEF-011-A` محجوب بقرار المالك (`D-12`/`OD-04`) — لا تغيير.
+- **QW-P0B**: `DONE` توثيقًا (`E1`) — `docs/quality/QUALITY-WORKFLOW.md` + 4 قوالب + `AGENTS.md`؛ التقرير `docs/reviews/OHB2-QW-P0B-…-20261130.md`. **QW-P0C**: `DONE` (`E1`) — `tools/check_quality_gates.py`؛ التقرير `…QW-P0C-…`. **QW-P1**: `DONE` (`E2`+`E3`+`E4`) — `pytest.ini` + `pytest-timeout==2.4.0`؛ التقرير `…QW-P1-…`. **كلها غير منشورة (E8=0) وغير مراجَعة (E6=0).**
+- **بيئة pytest المعزولة**: `DONE` — `docs/reviews/OHB2-PHASE1-ISOLATED-PYTEST-ENV-AND-128-TEST-VERIFICATION-20261130.md` (تجاوزها لاحقًا إصلاح الحزمة الحمراء).
+- **إصلاح الحزمة الحمراء**: `DONE` — `docs/reviews/OHB2-PHASE1-RED-SUITE-ROOT-CAUSE-REMEDIATION-20261130.md` (E3 وقتها، وE4 الآن).
+- **OHB2-TEST-NETWORK-ISOLATION**: `DONE` — `docs/reviews/OHB2-TEST-NETWORK-ISOLATION-20261130.md`؛ النطاق المرخَّص ثلاثة اختبارات فقط، والاستثناء **لم يتوسّع**.
+
+**D) قرارات المالك والحواجز الخارجية — تبقى كما هي بلا تغيير:** `OD-01`/`OD-03` (`DEF-001`, `NEW-DEF-06`), `OD-02` (`WP-04` P2, `D-06`), `OD-04`/`D-12` (`DEF-006`, `DEF-011-A`), `O-5..O-7` (`DEF-010` P2), `OD-05` (`DEF-015/016`, `WP-10`, Stage B, `HOST-01/02`, SFTP, `H1`, `MT-2`), `R7 D-04` (schema v4), `PR #7` (merge/CI), `WP-03/D-05` + `FIND-02` (provenance). `PR #8/#9` تبقى `UNVERIFIED` (لا سجل محلي، ولا استعلام API).
+
+**E) حدود:** لا CI (`E5`) على الشجرة المتسخة — شهادة `F-04` تخصّ `1296e15` فقط؛ لا مراجعة مستقلة (`E6`)، لا قبول مالك (`E7`)، لا نشر (`E8`). `.coverage` الأصلي لم يُلمَس (نفس sha256 `7fc8c08d…`)، و`.pytest_cache` بنفس mtime، والتغطية كُتبت خارج المستودع. التقرير: `docs/reviews/OHB2-PHASE1-EVIDENCE-REFRESH-AND-GATE-RATCHET-CLOSURE-20261130.md`.
+
+### OHB2-PHASE1-OWNER-APPROVED-DECISIONS-LOCAL-EXECUTION (2026-11-30) — DONE (محلي، بلا نشر)
+
+**التفويض:** موافقة المالك على حزمة توصيات `OHB2-PHASE1-OWNER-DECISION-PACK` (5 بنود). لا يشمل: قبول WP-01، PR #7، أو أي commit/push/CI/نشر/OD-05.
+
+- **OD-04 / DEF-006 = Option A (مُنفَّذ سابقًا في الشجرة، مُثبَّت الآن بالتوثيق):** `bot/app.py:105` `.concurrent_updates(False)` + تعليق يذكر قرار المالك 2026-11-30؛ `docs/OPERATIONS_RUNBOOK.md:252-254` مطابق؛ `tests/test_u04_concurrency.py:113-116` يثبت `max_concurrent_updates == 1`. لا إثبات سلامة مستقلّ مُدَّعى.
+- **D-12 / DEF-011-A = Option A (توثيقيّ، بلا تغيير حدود):** ملاحظة صريحة في جدول حدود `bot/attachments.py:71-75` + اختبار `tests/test_d12_limits_semantics.py` (4 اختبارات) يثبّت الثلاثية (3 MiB / 3 MiB / 10) والنتيجة «ملف واحد بالحجم الكامل». `DEF-011` **يبقى PARTIAL** (A مغلق اتجاهيًّا، لكن بقية النطاق غير مكتملة/غير مراجَعة).
+- **OD-02 = Option B (مُنفَّذ):** مسار `TextDocumentTooLargeError` في `bot/handlers.py` صار: إشعار ناجح ⇒ `mark_rejected_ineligible` (`rejected_ineligible` **مؤهّل**، نتيجة موجودة سابقًا في `bot/update_outcomes.py`)؛ فشل الإشعار ⇒ `mark_display_failed` (`failed_transient` غير مؤهّل). الفشل غير المتوقّع يبقى `failed_permanent` (حجر يدوي). **النطاق المشمول:** المسار الحتميّ واحد فقط (ملف `.txt` فوق سقف تيليجرام). **غير مُنفَّذ:** `/updates_status` و`/updates_skip` ومخطط التدقيق — تحتاج تفويضًا صريحًا (لم يُصرَّح بها في هذا الأمر، ولم تُختلق أوامر/جداول). شرط «فحص التخطّي قبل الإرسال» لا حامل له بعد ⇒ مسجَّل كشرط لأي تنفيذ لاحق.
+- **DEF-010 P2 / O-1..O-7: BLOCKED (تحقّق قراءة فقط).** `grep callback_refs bot/` = **صفر**؛ تغيير WP-07 موجود في الشجرة **غير المُودَعة** فقط (`git diff HEAD -- bot/app.py` = 15+/3-)، و`origin/main == HEAD == 1296e15` ⇒ **O-7 غير محقَّق**. ما يفتحه: نشر WP-07 (commit+push+CI) + `OD-04` المُعتمد + `O-5`/`O-6`.
+- **R7 D-04 (تصميم فقط):** `docs/decisions/OHB2-R7-D04-APPROVED-DESIGN-RECORD-20261130.md` — موافقة مشروطة على Schema v4، `AUTH-03 = A1`، `LIFECYCLE-04 = TTL قصير + إبطال صريح`، `INTEGRATION-05 = مؤجَّل`. **محجوب بقيمة واحدة:** مدة TTL بالثواني + تعريف حدث الإبطال غير موجودين في أي مصدر authoritative (`Schema-V4 pack:342,467`) ⇒ `BLOCKED_ON_VALUE`. **لا DDL ولا تكامل تطبيقي.**
+- **التحقق:** 4252 passed / 0 failed / 0 warnings / 0 اتصال خارجي (اختيار غير Mini App، 342.93s) · المركّز 120 passed · `pyflakes` exit 0 · G1–G7 OK · `.coverage` نفس sha256 `7fc8c08d…` · `.pytest_cache` نفس mtime. **لا نشر ولا مراجعة مستقلة (E6=0) ولا قبول مالك (E7=0).** التقرير: `docs/reviews/OHB2-PHASE1-OWNER-APPROVED-DECISIONS-LOCAL-EXECUTION-20261130.md`.
+
+### OHB2-PHASE1-OD02-SKIP-BEFORE-DISPATCH-INVARIANT (2026-11-30) — DONE (محلي، بلا نشر)
+
+**الهدف:** الثابت الأول في OD-02 Option B — تحديث مسجّل `operator_skipped` نهائيًّا **مايتوزّعش** تاني.
+
+- **التنفيذ:** `bot/polling.py::process_updates` بيفحص `_is_operator_skipped(update_id)` **قبل** `dispatch_and_wait`؛ القراءة عبر `db.update_outcome()` (نفس مصدر الحكم ونفس المعرّف المستخدم في `collect_outcomes`) ومقارنة بـ`update_outcomes.OPERATOR_SKIPPED` فقط. باقي الفئات (`failed_permanent`/`failed_transient`/`rejected_ineligible`/`partial_or_unknown`/None) سلوكها **بلا تغيير**.
+- **لا سطح جديد:** لا أمر/route/جدول/فهرس/هجرة/حالة نتيجة جديدة، ولا تغيير في `record_operator_skip` أو قواعد الأهلية أو دلالات retry أو `callback_refs`.
+- **سباق متبقٍّ (موثَّق في الكود):** تخطّي يُسجَّل **بعد** القراءة (نفس الدفعة) ⇒ التحديث يتوزّع مرة واحدة في الدورة الحالية؛ الحماية من الدورة التالية. لا ادّعاء حماية داخل الدفعة.
+- **اختبارات (4 جديدة في `tests/test_f01_operator_recovery.py`):** عدم توزيع المتخطّى + تقدّم الحدّ · بقاء `failed_permanent` يتوزّع · بقاء `rejected_ineligible` يتوزّع · دفعة مختلطة `[11,12]` ⇒ يتوزّع 12 فقط والحدّ = 12.
+- **التحقق:** الحزمة الكاملة غير Mini App **4256 passed / 0 failed / 0 اتصال خارجي** (309.39s) · `pyflakes`=0 · G1–G7 OK · `git diff --check` نظيف · `.coverage` sha256 `7fc8c08d…` و`.pytest_cache` mtime بلا تغيير.
+- **ملاحظة سابقة للوجود:** تشغيل الملف **منفردًا** يظهر فشل `PytestUnraisableExceptionWarning` (event loop غير مغلق) ينتقل بين اختبارات مختلفة عند استثناء الاختبارات الجديدة (`-k`) ⇒ عيب عزل قائم في الملف، وليس من هذا التغيير؛ الحزمة الكاملة خضراء.
+- **الحالة:** `E3`/`E4` فقط. **لا نشر، لا مراجعة مستقلة، لا قبول مالك.** التقرير: `docs/reviews/OHB2-PHASE1-OD02-SKIP-BEFORE-DISPATCH-INVARIANT-20261130.md`.
+
+### OHB2-PHASE1-AUTHORITATIVE-STATUS-TRUTH-RECONCILIATION (2026-12-01) — DONE (توثيقي، بلا نشر)
+
+**النوع:** توثيق فقط. لا كود/اختبارات/بوابات/تثبيت/نشر. التقرير المرجعي: `docs/reviews/OHB2-PHASE1-AUTHORITATIVE-STATUS-TRUTH-RECONCILIATION-20261201.md`.
+
+**ادعاءات متقادمة (SUPERSEDED — تبقى كنص تاريخي، لا تُحذف ولا تُعاد كتابتها):**
+
+1. **سطر ~6962** في بلوك `OHB2-PHASE1-OWNER-APPROVED-DECISIONS-LOCAL-EXECUTION`: «`/updates_status` و`/updates_skip` غير منفَّذة وتحتاج تفويضًا صريحًا» + «لا حامل لشرط فحص التخطّي قبل الإرسال». **SUPERSEDED:** الأوامر منفَّذة ومسجَّلة (`bot/app.py:74-76,168-171`، `bot/handlers.py:4337,4349,4427`، `docs/OPERATIONS_RUNBOOK.md:467-468`)، والثابت مُنفَّذ (`bot/polling.py:164-172,185-187`).
+2. **الأسطر 6946 و5324-5327**: «`DEF-011` = PARTIAL بسبب حجب `D-12`/`OD-04`». **SUPERSEDED:** المحجوبان مُغلقان (D-12 Option A موثّق `bot/attachments.py:71-75`؛ OD-04 Option A منفَّذ `bot/app.py:107`) ⇒ الحالة السارية **`DEF-011 = REVIEW-PENDING`** (اكتمال تنفيذ، مراجعة مستقلة لازمة).
+3. **حزمة القرارات `OHB2-PHASE1-OWNER-DECISION-PACK`** (بند «سطح التخطّي غير موجود»): **SUPERSEDED** بنفس الدليل.
+
+**الحالة السارية (مختصرة):** `OD-01`/`OD-03` = قرار مالك 2026-11-22 (غير معاد فتحه) · `OD-04` = DONE-LOCAL / `WP-07` = PUBLICATION-BLOCKED · `D-12`/`DEF-011-A` = DONE-DOCUMENTATION · `OD-02` = DONE-LOCAL مع حدود موثَّقة (لا حماية داخل نفس الدفعة) · `DEF-011` = REVIEW-PENDING · `O-1..O-7`/`callback_refs` = PUBLICATION-BLOCKED (بوابة `O-7`) · R7 `D-04` = OWNER-VALUE-REQUIRED · `WP-01` = DONE-LOCAL + OWNER-ACCEPTANCE-PENDING · `E5` = PUBLICATION-BLOCKED · `E6` = REVIEW-PENDING · `QW-P18` = NOT-CI-VERIFIED-AT-ORIGINAL-COMMIT · `PR #7` = UNVERIFIED-REMOTE / PUBLICATION-BLOCKED.
+
+**الحواجز القائمة:** قيمة مالك (TTL بالثواني + تعريف حدث الإبطال) · تفويض نشر (commit/push/CI) · مراجعة مستقلة Phase 2 · قبول مالك · بنود خارجية (`OD-05`, `WP-03/D-05`, `FIND-02`).
+
+**لم يُنفَّذ هنا:** pytest/تغطية/pyflakes/G1–G7 (G5 = NOT RUN: لا خيار gate منفرد في `tools/check_quality_gates.py:622-626`، ونطاقه لا يشمل ملفات هذه المهمة). **Phase 1 غير مقبولة وغير منشورة.**

@@ -32,9 +32,18 @@ DUPLICATE_COMPLETED = "duplicate_completed"
 # OHB2-P0-A3/D-30: نتيجة نهائية **متينة** لنصّ مصاحب مرفوض نهائيًّا (غير مؤهّل/غامض/منتهٍ).
 # قرار دائم مُثبَّت في القاعدة ⇒ مؤهّل للإقرار (مفيش إعادة معالجة لاحقة).
 REJECTED_INELIGIBLE = "rejected_ineligible"
+# OHB2-F01 (OD-2): قرار مشغّل صريح بتخطّي تحديث فاشل. قيمة مستقلة (مش
+# `explicitly_ignored`) عشان الرصد يفرّق بين «مفيش handler مطابق» و«المالك تخطّى فشلًا».
+# مش تخطّي تلقائي: مفيش أي مسار يكتبها غير أمر `/updates_skip` المصرَّح به.
+OPERATOR_SKIPPED = "operator_skipped"
 FAILED_TRANSIENT = "failed_transient"
 FAILED_PERMANENT = "failed_permanent"
 PARTIAL_OR_UNKNOWN = "partial_or_unknown"
+# OHB2-F01-L2: صف قديم في `processed_updates` من غير نتيجة (عمود `outcome` اتضاف بعد ما
+# الصف اتكتب). فئة **غير مؤهّلة** بطبيعتها: مصدرها غير معروف (ممكن نجح/فشل/ضاع) ومفيش
+# دليل يثبت أي منهم. الحسم اليدوي `/updates_skip_legacy` بيسجّل قرار المشغّل في
+# `update_resolutions` **من غير** ما يكتب `processed_updates.outcome` (بيفضل NULL كدليل).
+LEGACY_NULL = "legacy_null"
 
 # الفئات المؤهّلة للإقرار: ليها دليل دائم في القاعدة (أو قرار تجاهل/رفض صريح مُوثَّق).
 _ACK_ELIGIBLE = frozenset(
@@ -44,12 +53,13 @@ _ACK_ELIGIBLE = frozenset(
         EXPLICITLY_IGNORED,
         DUPLICATE_COMPLETED,
         REJECTED_INELIGIBLE,
+        OPERATOR_SKIPPED,
     }
 )
 
 # الفئات غير المؤهّلة صراحةً (fail-closed). بنعدّها هنا للتوثيق والاختبار.
 _INELIGIBLE = frozenset(
-    {FAILED_TRANSIENT, FAILED_PERMANENT, PARTIAL_OR_UNKNOWN, None, ""}
+    {FAILED_TRANSIENT, FAILED_PERMANENT, PARTIAL_OR_UNKNOWN, LEGACY_NULL, None, ""}
 )
 
 

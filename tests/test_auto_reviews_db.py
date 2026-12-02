@@ -431,7 +431,7 @@ def test_no_plaintext_credentials_persisted(tmp_path):
         "TELEGRAM_BOT_TOKEN": "123456:ABCdef-ghiJKL_mnoPQR",
         "OPENHANDS_API_KEY": "sk-oh-test-key-123456",
         "ALLOWED_TELEGRAM_ID": "1",
-        "REVIEW_ENABLED": "1",
+        "REVIEW_ENABLED": "0",
         "REVIEW_REPOS": "Owner/Repo",
         "REVIEWER_PROVIDER": "testprovider",
         "REVIEWER_API_BASE": "https://reviewer.invalid/v1",

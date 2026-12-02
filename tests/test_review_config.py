@@ -76,6 +76,8 @@ def test_empty_optional_credentials_accepted_while_disabled():
     assert cfg.secrets == (TOKEN, KEY)
 
 
+# OHB2-F02/D1: REVIEW_ENABLED=1 مرفوض دايمًا (fail-closed) لأن ReviewWorker مش موصول
+# بدورة حياة التطبيق. الاختبارات دي بتثبت إن الرفض **مش** معتمد على وجود/غياب المفاتيح.
 @pytest.mark.parametrize(
     "missing",
     [
@@ -87,26 +89,54 @@ def test_empty_optional_credentials_accepted_while_disabled():
         "REVIEW_GITHUB_TOKEN",
     ],
 )
-def test_enabled_requires_each_review_setting(missing):
+def test_enabled_rejected_with_unsupported_message(missing):
     values = review_env()
     values.pop(missing)
     with pytest.raises(ConfigError) as info:
         load_config(values)
     message = str(info.value)
-    assert missing in message
+    assert "REVIEW_ENABLED=1" in message
+    assert "ReviewWorker" in message
+    assert "غير موصول" in message
     assert REVIEWER_KEY not in message
     assert GITHUB_TOKEN not in message
 
 
-def test_enabled_accepts_full_config_and_normalizes():
+def test_enabled_rejected_even_with_complete_configuration():
+    with pytest.raises(ConfigError) as info:
+        load_config(review_env())
+    message = str(info.value)
+    assert "REVIEW_ENABLED=1" in message
+    assert "ReviewWorker" in message
+    assert REVIEWER_KEY not in message
+    assert GITHUB_TOKEN not in message
+
+
+def test_enabled_rejection_is_independent_of_credentials():
+    """نفس الرسالة بالظبط سواء المفاتيح موجودة أو لأ (الرفض مش بسبب نقص إعداد)."""
+    with pytest.raises(ConfigError) as full:
+        load_config(review_env())
+    with pytest.raises(ConfigError) as bare:
+        load_config(env(REVIEW_ENABLED="1"))
+    assert str(full.value) == str(bare.value)
+
+
+def test_disabled_does_not_require_review_credentials():
+    cfg = load_config(env(REVIEW_ENABLED="0"))
+    assert cfg.review_enabled is False
+
+
+def test_disabled_full_config_still_parses_and_normalizes():
+    """التطبيع والتحقّق من الإعدادات لسه بيشتغلوا لما الميزة معطّلة (بلا تنفيذ)."""
     cfg = load_config(
         review_env(
+            REVIEW_ENABLED="0",
             REVIEW_REPOS=" Owner/Repo ; Other/Repo ",
             REVIEWER_PROVIDER="TestProvider",
             REVIEWER_API_BASE="https://reviewer.invalid/v1/",
         )
     )
-    assert cfg.review_enabled is True
+    assert cfg.review_enabled is False
     assert cfg.review_repos == frozenset({"owner/repo", "other/repo"})
     assert cfg.reviewer_provider == "testprovider"
     assert cfg.reviewer_api_base == "https://reviewer.invalid/v1"
@@ -194,7 +224,7 @@ def test_invalid_repo_allowlist_rejected(value):
 
 def test_repo_allowlist_normalization():
     cfg = load_config(
-        review_env(REVIEW_REPOS=" Owner/Repo ; Other/Repo ")
+        review_env(REVIEW_ENABLED="0", REVIEW_REPOS=" Owner/Repo ; Other/Repo ")
     )
     assert cfg.review_repos == frozenset({"owner/repo", "other/repo"})
 
@@ -210,7 +240,7 @@ def test_repo_allowlist_duplicate_entries_are_rejected(value):
 
 
 def test_review_secrets_are_in_registry_and_not_in_repr_or_errors():
-    cfg = load_config(review_env())
+    cfg = load_config(review_env(REVIEW_ENABLED="0"))
     assert REVIEWER_KEY in cfg.secrets
     assert GITHUB_TOKEN in cfg.secrets
     assert REVIEWER_KEY not in repr(cfg)
@@ -223,7 +253,7 @@ def test_review_secrets_are_in_registry_and_not_in_repr_or_errors():
 
 
 def test_review_secrets_are_redacted_in_logs():
-    cfg = load_config(review_env())
+    cfg = load_config(review_env(REVIEW_ENABLED="0"))
     register_secrets(*cfg.secrets)
     stream = io.StringIO()
     handler = logging.StreamHandler(stream)

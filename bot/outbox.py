@@ -527,6 +527,10 @@ async def wait_running(client, conversation_id: str, interval: float, timeout: f
     return "UNKNOWN"
 
 
+# OHB2-F06/D4 — DEPRECATED / TEST-ONLY: مش نقطة دخول وقت تشغيل.
+# الإنتاج بيسلّم عبر `OutboxWorker` (`_claim` → `_post_claimed`). الدالة دي بتُستخدم من
+# الاختبارات ومن الغلاف التاريخي `handlers._deliver_outbox` (اللي هو كمان بلا مستدعي
+# إنتاجي). **مايتحذفش** ومينفعش يتغيّر توقيعه بلا قرار مالك جديد.
 async def deliver_outbox(client, db, bot, outbox_id: int, *, on_sent=None) -> None:
     """مسار مباشر: نحجز **السجل المطلوب نفسه** ذرّياً ثم نرسله عبر _post_claimed.
 

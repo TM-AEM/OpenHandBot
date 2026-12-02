@@ -313,7 +313,13 @@ def _conversation_actions_or_files(
     """لوحة الشات الكاملة، أو لوحة ملفات مختصرة لو معرّف الشات الطويل كسر حد 64 بايت.
 
     ده مسار احتياطي لمتصفح الملفات فقط (DEF-010)؛ مسارات الشات التانية مااتغيّرتش.
+
+    OHB2-F05: `kb.conversation_actions` بقت بترجّع `long_id_fallback_menu` بدل ما ترفع
+    `ValueError`، فلازم نفحص الحدّ هنا عشان مسار متصفح الملفات يفضل يحتفظ بزر `fbo:<token>`
+    (الـtoken قصير) بدل ما يتحوّل للوحة العامّة اللي بتفقد زر الملفات.
     """
+    if not kb.conversation_callbacks_fit(conversation_id):
+        return kb.files_only_menu(files_cb)
     try:
         return kb.conversation_actions(conversation_id, files_cb=files_cb, **kwargs)
     except ValueError:
@@ -366,6 +372,10 @@ async def _authorized_conversation_status(
     return None, status, message, None
 
 
+# OHB2-F06/D4 — DEPRECATED / TEST-ONLY: مش نقطة دخول وقت تشغيل.
+# كل معالجات الإنتاج بتنادي `_authorized_conversation_status` (اللي بترجّع الحالة
+# والاستثناء الأصلي)، مش الغلاف ده. الغلاف فاضل عشان التوافق مع الاختبارات والتوثيق
+# اللي بيشاور على العقد ده. **مايتحذفش** ومينفعش يتغيّر توقيعه بلا قرار مالك جديد.
 async def _authorized_conversation(
     client, context: ContextTypes.DEFAULT_TYPE, conversation_id: str, *, allow_deleted: bool = False
 ):
@@ -941,9 +951,10 @@ def mark_display_failed(
 def mark_failed_permanent(
     update: Update, context: ContextTypes.DEFAULT_TYPE, reason: str
 ) -> None:
-    """يسجّل فشلًا **دائمًا** مؤكّدًا (مفيش إعادة محاولة مفيدة) ⇒ `FAILED_PERMANENT`.
+    """يسجّل فشلًا **دائمًا** غير متوقّع (مفيش إعادة محاولة مفيدة) ⇒ `FAILED_PERMANENT`.
 
-    (مثال: الرد أكبر من حد الملف النصي ⇒ مفيش داعي لإعادة المحاولة.)
+    غير مؤهّل للإقرار ⇒ الحدّ يتوقف عنده ويحتاج تدخّلًا يدويًّا (حجر خارجي). الرفض
+    الحتميّ لحدود المستخدم **مش** من هنا — له `mark_rejected_ineligible` (OD-02 Option B).
     """
     update_id = _update_id(update)
     db = context.bot_data.get("db") if getattr(context, "bot_data", None) else None
@@ -956,6 +967,30 @@ def mark_failed_permanent(
     except Exception as exc:  # noqa: BLE001 — تعذّر التسجيل ⇒ غير مؤهّل (آمن)
         log.warning(
             "تعذّر تسجيل الفشل الدائم (%s): %s", update_id, type(exc).__name__
+        )
+
+
+def mark_rejected_ineligible(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, reason: str
+) -> None:
+    """يسجّل **رفضًا حتميًّا لحدّ المستخدم** ⇒ `REJECTED_INELIGIBLE` (مؤهّل للإقرار).
+
+    OHB2-PHASE1/OD-02 Option B (2026-11-30): يُنادى **فقط بعد** نجاح إشعار المستخدم
+    بالرفض. الرفض حتميّ ومعروف قبل التنفيذ (مثال: ملف `.txt` أكبر من سقف تيليجرام) ⇒
+    إعادة التسليم كانت هتكرّر نفس الرفض بلا فايدة، فالقرار يتسجّل دائمًا مؤهّلًا.
+    **ممنوع** يُنادى لو الإشعار فشل: ساعتها المسار يسجّل `failed_transient` (إعادة محاولة).
+    """
+    update_id = _update_id(update)
+    db = context.bot_data.get("db") if getattr(context, "bot_data", None) else None
+    if update_id is None or db is None:
+        return
+    try:
+        db.mark_update_outcome(
+            update_id, outbox.now_iso(), update_outcomes.REJECTED_INELIGIBLE, reason=reason
+        )
+    except Exception as exc:  # noqa: BLE001 — تعذّر التسجيل ⇒ غير مؤهّل (آمن)
+        log.warning(
+            "تعذّر تسجيل الرفض النهائي (%s): %s", update_id, type(exc).__name__
         )
 
 
@@ -1048,7 +1083,16 @@ HELP_TEXT = (
     "/outbox — السجلات المعلّقة\n"
     "/outbox_status — تفاصيل سجل واحد\n"
     "/outbox_discard — شطب سجل (يتطلب confirm)\n"
-    "/outbox_mark_sent — تأكيد إرسال سجل (يتطلب confirm)"
+    "/outbox_mark_sent — تأكيد إرسال سجل (يتطلب confirm)\n"
+    "\n"
+    "استرجاع التحديثات الفاشلة (للمالك):\n"
+    "/updates_status — الحدّ + أول تحديث فاشل + آخر القرارات (قراءة فقط)\n"
+    "/updates_skip — تخطّي تحديث فاشل واحد (يتطلب confirm + سبب)\n"
+    "/updates_skip_legacy — حسم صف قديم بلا نتيجة (يتطلب confirm-legacy + سبب)\n"
+    "السبب بيتسجّل كدليل تدقيق — ماتكتبش أي كلمة سر أو توكن.\n"
+    "⚠️ التخطّي بيمنع إعادة التنفيذ بس؛ لو الفئة «غامض/جزئي» ممكن يكون فيه أثر خارجي "
+    "حصل جزئيًا أو نتيجته مش معروفة. الصفوف القديمة بلا نتيجة ممكن تكون نجحت أو فشلت "
+    "أو ضاعت — الحسم بيلغي المعالجة المستقبلية بس، ومفيش إعادة تنفيذ."
 )
 
 
@@ -1206,14 +1250,38 @@ def _without_deleted(db, items: list[dict]) -> list[dict]:
     عشان الشات المحذوف ما يظهرش لا من كاش قديم ولا من بحث جديد.
 
     OHB2-SW03 (كان OHB2-AUDIT-FIX-04): فشل قراءة شواهد الحذف **مايتحوّلش** لقايمة فاضية.
-    بنستخدم `db.is_deleted_with_retry` (إعادة محدودة للعابر BUSY/LOCKED ثم رفع الاستثناء
-    الأصلي). الفشل **بينتشر** للمستدعي بدل ما يُلبَس لبوس «مفيش شاتات» — الفراغ الحقيقي
-    (مدخل فاضي أو كل الشاتات متشاهدة) لسه بيرجّع `[]` بشكل مشروع، لكن فشل القاعدة **مش**
-    فراغ. حماية F-1 نفسها ما اتغيّرتش: الشات المتشاهد لسه بيُفلتر.
+    الفشل **بينتشر** للمستدعي بدل ما يُلبَس لبوس «مفيش شاتات» — الفراغ الحقيقي (مدخل فاضي
+    أو كل الشاتات متشاهدة) لسه بيرجّع `[]` بشكل مشروع، لكن فشل القاعدة **مش** فراغ.
+    حماية F-1 نفسها ما اتغيّرتش: الشات المتشاهد لسه بيُفلتر.
+
+    OHB2-F03: قراءة **واحدة** لكل الشواهد (`db.deleted_conversation_ids`) بميزانية إعادة
+    واحدة، بدل فحص كل شات لوحده (اللي كان بيضاعف النوم المتزامن على خيط الحلقة بعدد
+    الشاتات). الفلترة والترتيب في الذاكرة، ونفس سياسة الأخطاء.
     """
     if not items:
         return items
-    return [c for c in items if not db.is_deleted_with_retry(c.get("id") or "")]
+    deleted = db.deleted_conversation_ids()
+    return [c for c in items if (c.get("id") or "") not in deleted]
+
+
+def _long_id_note(conversation_id: str, *, mini_app_available: bool = False) -> str:
+    """نص بديل مرئي (OHB2-F05/D2) لو معرّف الشات أطول من حد الـcallback — وإلا سلسلة فاضية."""
+    if kb.conversation_callbacks_fit(conversation_id):
+        return ""
+    return "\n\n" + kb.long_id_fallback_text(
+        conversation_id, mini_app_available=mini_app_available
+    )
+
+
+def _long_id_note_for_items(items, *, mini_app_available: bool = False) -> str:
+    """زي `_long_id_note` لكن لقايمة: بيعلن كل معرّف «طويل» بدل ما يخفيه بصمت."""
+    skipped = kb.skipped_long_id_items(items)
+    if not skipped:
+        return ""
+    return "\n\n" + "\n\n".join(
+        kb.long_id_fallback_text(cid, mini_app_available=mini_app_available)
+        for cid in skipped
+    )
 
 
 async def list_conversations(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1300,6 +1368,7 @@ async def list_conversations(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if truncated:
         # OHB2-AUDIT-FIX-05: القايمة أطول من الحد المسموح ⇒ نعلن ده بدل إخفاء صامت.
         header += f"\n(القايمة طويلة — بنعرض أحدث {len(items)} شات.)"
+    header += _long_id_note_for_items(chunk, mini_app_available=bool(_mini_app_url(context)))
     await _safe_edit(
         q,
         header,
@@ -1393,6 +1462,7 @@ async def _open_conversation_view(
     db = context.bot_data["db"]
     watched = db.is_watched(conversation_id)
     text, reply_cut = format_conversation_view(conv, user_text, reply)
+    text += _long_id_note(conversation_id, mini_app_available=bool(_mini_app_url(context)))
     markup = kb.conversation_actions(
         conversation_id,
         watched,
@@ -1711,9 +1781,14 @@ async def send_reply_txt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     try:
         await send_text_document(chat_id, reply, context.bot, reply_to_message_id=reply_to)
     except TextDocumentTooLargeError:
-        # الحد الأقصى للحجم ⇒ مفيش إعادة محاولة مفيدة ⇒ فشل **دائم**.
-        await _safe_send_html(context.bot, chat_id, "الرد كبير أوي للتنزيل كملف نصي.")
-        mark_failed_permanent(update, context, "text_document_too_large")
+        # OD-02 Option B (2026-11-30): رفض حتميّ لحدّ المستخدم (ملف `.txt` أكبر من سقف
+        # تيليجرام) ⇒ قابل للإقرار **بس بعد** نجاح إشعار المستخدم. فشل الإشعار معناه إن
+        # الرفض ما وصلش للمستخدم ⇒ فشل عابر (إعادة محاولة)، وممنوع يتسجّل كرفض مؤهّل.
+        displayed = await _safe_send_html(context.bot, chat_id, "الرد كبير أوي للتنزيل كملف نصي.")
+        if not displayed:
+            mark_display_failed(update, context, "send_txt_too_large_notice_failed")
+            return
+        mark_rejected_ineligible(update, context, "text_document_too_large")
         return
     except (TelegramError, asyncio.TimeoutError) as exc:
         # OHB2-WP-03 (NEW-DEF-04): فشل تسليم المستند (فشل عرض تيليجرام) ⇒ failed_transient.
@@ -1760,7 +1835,7 @@ async def list_watches(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     has_more = len(items) > start + PAGE_SIZE
     await _safe_edit(
         q,
-        f"متابعاتي (صفحة {page + 1}) — {len(items)} شات:",
+        f"متابعاتي (صفحة {page + 1}) — {len(items)} شات:" + _long_id_note_for_items(chunk, mini_app_available=bool(_mini_app_url(context))),
         reply_markup=kb.watches_menu(chunk, page, has_more),
     )
     context.bot_data["db"].clear_awaiting_and_record_outcome(
@@ -1850,7 +1925,8 @@ async def unwatch_conversation(update: Update, context: ContextTypes.DEFAULT_TYP
             markup = None
         await _safe_edit(
             q,
-            "تعذّر إلغاء المتابعة دلوقتي (خطأ مؤقت في قاعدة البيانات). جرّب تاني.",
+            "تعذّر إلغاء المتابعة دلوقتي (خطأ مؤقت في قاعدة البيانات). جرّب تاني."
+            + _long_id_note(conversation_id, mini_app_available=bool(_mini_app_url(context))),
             reply_markup=markup,
         )
         raise
@@ -1887,7 +1963,8 @@ async def delete_conversation_prompt(update: Update, context: ContextTypes.DEFAU
     await _safe_edit(
         q,
         f"متأكد إنك عايز تحذف الشات «{title}»؟\n"
-        "ده هيحذفه نهائيًا من OpenHands نفسه (مش إخفاء محلي) — العملية مش قابلة للرجوع.",
+        "ده هيحذفه نهائيًا من OpenHands نفسه (مش إخفاء محلي) — العملية مش قابلة للرجوع."
+        + _long_id_note(conversation_id, mini_app_available=bool(_mini_app_url(context))),
         reply_markup=kb.delete_confirm_menu(conversation_id),
     )
     mark_explicitly_ignored(update, context)
@@ -2082,7 +2159,7 @@ async def list_files(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not files:
         await _safe_edit(
             q,
-            "ما فيهاش ملفات.",
+            "ما فيهاش ملفات." + _long_id_note(conversation_id, mini_app_available=bool(_mini_app_url(context))),
             reply_markup=_conversation_actions_or_files(
                 context, conversation_id, files_cb=_files_open_cb(context, conversation_id)
             ),
@@ -2097,7 +2174,7 @@ async def list_files(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     has_more = len(files) > start + FILES_PAGE_SIZE
     await _safe_edit(
         q,
-        f"ملفات الشات (صفحة {page + 1}):",
+        f"ملفات الشات (صفحة {page + 1}):" + _long_id_note(conversation_id, mini_app_available=bool(_mini_app_url(context))),
         reply_markup=kb.files_menu(conversation_id, chunk, start, page, has_more, gen),
     )
     mark_explicitly_ignored(update, context)
@@ -2262,7 +2339,7 @@ async def browse_open(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not listing.files:
         await _safe_edit(
             q,
-            "ما فيهاش ملفات.",
+            "ما فيهاش ملفات." + _long_id_note(conversation_id, mini_app_available=bool(_mini_app_url(context))),
             reply_markup=_conversation_actions_or_files(
                 context, conversation_id, files_cb=f"fbo:{token}"
             ),
@@ -2409,7 +2486,7 @@ async def browse_refresh(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         token = _browser_cache(context).token_for(state.conversation_id)
         await _safe_edit(
             q,
-            "ما فيهاش ملفات.",
+            "ما فيهاش ملفات." + _long_id_note(state.conversation_id, mini_app_available=bool(_mini_app_url(context))),
             reply_markup=_conversation_actions_or_files(
                 context, state.conversation_id, files_cb=f"fbo:{token}"
             ),
@@ -2495,7 +2572,7 @@ async def browse_back(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     token = _browser_cache(context).token_for(state.conversation_id)
     await _safe_edit(
         q,
-        "رجعت للشات.",
+        "رجعت للشات." + _long_id_note(state.conversation_id, mini_app_available=bool(_mini_app_url(context))),
         reply_markup=_conversation_actions_or_files(
             context, state.conversation_id, files_cb=f"fbo:{token}"
         ),
@@ -3608,6 +3685,9 @@ async def _send_prompt(
         worker.wake()
 
 
+# OHB2-F06/D4 — DEPRECATED / TEST-ONLY: مش نقطة دخول وقت تشغيل.
+# التسليم الفعلي في الإنتاج بيمرّ عبر `OutboxWorker` (طابور الصندوق). الغلاف ده بقى
+# للاختبارات والتوثيق التاريخي بس. **مايتحذفش** ومينفعش يتغيّر توقيعه بلا قرار مالك جديد.
 async def _deliver_outbox(client, db, bot, outbox_id: int) -> None:
     await outbox.deliver_outbox(client, db, bot, outbox_id)
 
@@ -4096,5 +4176,316 @@ async def outbox_mark_sent(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return
     await update.message.reply_text(
         f"{label} {kind}:{rid} حالته '{record.status}' — الأمر ده لـ 'unknown' بس."
+    )
+    mark_explicitly_ignored(update, context)
+
+
+# ============================================================================
+# OHB2-F01 — استرجاع المشغّل لتحديثات فاشلة (قراءة + تخطّي صريح)
+#
+# القاعدة الحاكمة: **مفيش تخطّي تلقائي**. الحلقة تفضل fail-closed (ADR C4/C11)،
+# والمشغّل هو المسار الوحيد لتخطّي تحديث واحد بعينه. الدليل الأصلي في
+# `update_failures` **مايتغيّرش**، والقرار بيتسجّل append-only في `update_resolutions`.
+# ============================================================================
+
+# OD-4: سبب حرّ إلزامي، بحد أقصى 200 محرف، وممنوع أي محرف تحكّم (بما فيه NUL/سطر جديد).
+_UPDATE_SKIP_REASON_MAX = 200
+
+_UPDATES_SKIP_USAGE = (
+    "استخدام: /updates_skip <update_id> confirm <reason>\n"
+    "مثال: /updates_skip 12345 confirm handler-bug\n"
+    "السبب إلزامي (≤200 محرف) وبيتسجّل كدليل تدقيق — **ماتكتبش أي كلمة سر أو توكن**.\n"
+    "⚠️ التخطّي بيمنع إعادة تنفيذ الـ handler بس. لو الفئة «غامض/جزئي»، ممكن يكون فيه "
+    "أثر خارجي حصل جزئيًا أو نتيجته مش معروفة — التخطّي مش بيثبت ولا بيلغي ولا بيسوّي الأثر."
+)
+
+
+def _is_valid_skip_reason(reason: str) -> bool:
+    """سبب تدقيق صالح؟ (غير فاضي، ≤200، بلا محارف تحكّم)."""
+    if not reason or len(reason) > _UPDATE_SKIP_REASON_MAX:
+        return False
+    return not any(ord(ch) < 0x20 or ch == "\x7f" for ch in reason)
+
+
+def _parse_updates_skip_args(args: list[str]) -> tuple[int, str] | None:
+    """يحلّل `<update_id> confirm <reason...>` ⇒ (معرّف، سبب) أو None.
+
+    صارم عمدًا: معرّف ASCII رقمي موجب، كلمة `confirm` الحرفية، وسبب غير فاضي.
+    أي نقص/زيادة شكل ⇒ None (مفيش تخمين).
+    """
+    if len(args) < 3:
+        return None
+    raw_id = args[0].strip()
+    if not raw_id.isascii() or not raw_id.isdigit():
+        return None
+    update_id = int(raw_id)
+    if update_id <= 0:
+        return None
+    if args[1].strip().lower() != "confirm":
+        return None
+    reason = " ".join(args[2:]).strip()
+    if not _is_valid_skip_reason(reason):
+        return None
+    return update_id, reason
+
+
+_UPDATES_SKIP_LEGACY_USAGE = (
+    "استخدام: /updates_skip_legacy <update_id> confirm-legacy <reason>\n"
+    "مثال: /updates_skip_legacy 12345 confirm-legacy pre-outcome-column\n"
+    "السبب إلزامي (≤200 محرف) وبيتسجّل كدليل تدقيق — **ماتكتبش أي كلمة سر أو توكن**.\n"
+    "⚠️ ده تحديث قديم اتسجّل قبل ما البوت يبدأ يسجّل النتيجة، فمصدره **غير معروف**: "
+    "ممكن يكون نجح، أو فشل، أو ضاع. الحسم **بيلغي أي معالجة مستقبلية له بس** — "
+    "**مش** إثبات نجاح، **ومش** بيلغي أثر خارجي، و**مش** بيسوّي مع OpenHands. "
+    "مفيش إعادة تنفيذ تلقائية."
+)
+
+
+def _parse_updates_skip_legacy_args(args: list[str]) -> tuple[int, str] | None:
+    """يحلّل `<update_id> confirm-legacy <reason...>` ⇒ (معرّف، سبب) أو None.
+
+    صارم عمدًا: معرّف ASCII رقمي موجب، وكلمة `confirm-legacy` الحرفية (مختلفة عن
+    `confirm` عشان مايحصلش حسم صف قديم بالعادة العضلية)، وسبب غير فاضي.
+    """
+    if len(args) < 3:
+        return None
+    raw_id = args[0].strip()
+    if not raw_id.isascii() or not raw_id.isdigit():
+        return None
+    update_id = int(raw_id)
+    if update_id <= 0:
+        return None
+    if args[1].strip().lower() != "confirm-legacy":
+        return None
+    reason = " ".join(args[2:]).strip()
+    if not _is_valid_skip_reason(reason):
+        return None
+    return update_id, reason
+
+
+def _updates_status_text(db) -> str:
+    """يبني نص `/updates_status` — قراءة فقط، بدون محتوى رسائل أو أي بيانات مستخدم."""
+    boundary = db.get_acknowledgment_boundary()
+    # `outstanding_only=True`: الصفوف المحسومة (عليها قرار مشغّل) والصفوف القديمة (NULL)
+    # مايتعرضوش في قسم الفشل — التانية ليها قسمها المخصص ⇒ كل معرّف يظهر **مرة واحدة**.
+    failures = db.list_outstanding_update_failures(boundary, outstanding_only=True)
+    count = db.count_outstanding_update_failures(boundary, outstanding_only=True)
+    legacy_count = db.count_legacy_null_rows(boundary)
+    legacy_rows = db.list_legacy_null_rows(boundary) if legacy_count else []
+    resolutions = db.list_recent_update_resolutions(5)
+    total = count + legacy_count
+
+    lines = ["🧭 حالة إقرار التحديثات (قراءة فقط):"]
+    lines.append(
+        "• الحدّ المحفوظ: " + (str(boundary) if boundary is not None else "لا يوجد (مفيش إقرار مؤكَّد)")
+    )
+    if total == 0:
+        lines.append("• مفيش تحديثات فاشلة معلّقة. ✅")
+    else:
+        lines.append(
+            f"• عدد المعلّق: {total} (فشل: {count} · قديم بلا نتيجة: {legacy_count})"
+        )
+        first_failure_id = failures[0]["update_id"] if failures else None
+        first_legacy_id = legacy_rows[0]["update_id"] if legacy_rows else None
+        legacy_leads = first_legacy_id is not None and (
+            first_failure_id is None or first_legacy_id < first_failure_id
+        )
+        if legacy_leads:
+            lines.append(
+                f"• أول عائق: {first_legacy_id} | legacy_null | راجع قسم الصفوف القديمة"
+            )
+        # أول فشل حقيقي بيتعرض **دايمًا** لو موجود — حتى لو الصف القديم قبله — عشان
+        # مايتخفيش أي سجل. التسمية بتفرّق بين «أول عائق» و«أول فشل» من غير تكرار.
+        if failures:
+            first = failures[0]
+            label = "• أول فشل" if legacy_leads else "• أول عائق"
+            lines.append(
+                f"{label}: "
+                f"{first['update_id']} | {first['outcome']} | "
+                f"السبب: {first['reason'] or 'غير مسجّل'} | {_safe_ts(first['failed_at'])}"
+            )
+            if count > len(failures):
+                lines.append(f"• (معروض أول {len(failures)} فشل فقط)")
+    if legacy_count:
+        lines.append(f"• صفوف قديمة بلا نتيجة (legacy NULL): {legacy_count}")
+        for row in legacy_rows:
+            derived = row["failure_outcome"] or "غير مسجّل"
+            lines.append(
+                f"  - {row['update_id']} | اتسجّل: {_safe_ts(row['processed_at'])} "
+                f"| مشتقّ: {derived}"
+            )
+        if legacy_count > len(legacy_rows):
+            lines.append(f"  (معروض أول {len(legacy_rows)} فقط)")
+        lines.append(
+            "  ⚠️ نتيجة غير معروفة (ممكن نجح/فشل/ضاع) — مفيش إعادة تنفيذ تلقائية.\n"
+            "  للحسم اليدوي: /updates_skip_legacy <update_id> confirm-legacy <reason>"
+        )
+    if resolutions:
+        lines.append("• آخر القرارات:")
+        for row in resolutions:
+            lines.append(
+                f"  - {row['update_id']} | {row['action']} | كان: {row['prior_outcome']} "
+                f"| {_safe_ts(row['created_at'])}"
+            )
+    lines.append(
+        "للتخطّي اليدوي: /updates_skip <update_id> confirm <reason>\n"
+        "للصفوف القديمة بلا نتيجة: /updates_skip_legacy <update_id> confirm-legacy <reason>\n"
+        "السبب بيتسجّل كدليل تدقيق — ماتكتبش أي كلمة سر أو توكن."
+    )
+    return "\n".join(lines)
+
+
+async def updates_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/updates_status — قراءة فقط: الحدّ + أول تحديث فاشل + العدد + آخر القرارات."""
+    if not await _guard(update, context):
+        return
+    db = context.bot_data["db"]
+    text = _updates_status_text(db)
+    await update.message.reply_text(text)
+    # أمر قراءة فقط ⇒ مفيش نيّة دائمة (نفس عُرف `/outbox_status`). النتيجة بتتسجّل
+    # **بعد** الرد عشان فشل الإرسال يرفع قبل أي كتابة (fail-closed).
+    mark_explicitly_ignored(update, context)
+
+
+async def updates_skip(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/updates_skip <update_id> confirm <reason> — تخطّي صريح لتحديث فاشل واحد.
+
+    - للمالك بس، وفي محادثة خاصة بس (نفس `_guard`/`_allowed`).
+    - مفيش زر callback ومفيش استدعاء من مجموعة.
+    - القرار ذرّي (معاملة واحدة) + append-only، و`update_failures` مايتغيّرش.
+    - تكرار الأمر حتمي: نفس الرسالة، بدون صف تدقيق جديد.
+    """
+    if not await _guard(update, context):
+        return
+    db = context.bot_data["db"]
+    parsed = _parse_updates_skip_args(list(context.args or []))
+    if parsed is None:
+        await update.message.reply_text(_UPDATES_SKIP_USAGE)
+        mark_explicitly_ignored(update, context)
+        return
+    update_id, reason = parsed
+    # لقطة للعرض فقط (الفئة وقت الأمر)؛ الحسم الفعلي جوه معاملة القاعدة.
+    prior = db.update_failure(update_id)
+    result = db.record_operator_skip(
+        update_id,
+        reason=reason,
+        actor_id=update.effective_user.id,
+        now=outbox.now_iso(),
+    )
+    if result == db.SKIP_OK:
+        log.info(
+            "updates_skip: id=%s prior=%s actor=%s", update_id, prior, update.effective_user.id
+        )
+        # الحسم الدائم خلص بالفعل ⇒ نسجّل النتيجة **قبل** الرد، عشان فشل الإرسال
+        # مايحوّلش أمر المشغّل نفسه لتحديث poison غير محدود.
+        mark_durable_completed(update, context)
+        text = (
+            f"تم تخطّي التحديث {update_id} (كان: {prior}).\n"
+            "الدليل الأصلي محفوظ، والحدّ هيتقدّم في دورة الاستطلاع الجاية."
+        )
+        if prior == update_outcomes.PARTIAL_OR_UNKNOWN:
+            text += (
+                "\n\n⚠️ تحذير أقوى — فئة «غامض/جزئي»:\n"
+                "• ممكن يكون **حصل أثر خارجي جزئي فعلًا** (رسالة اتبعتت، محادثة اتفتحت، "
+                "أو برومت اتسجّل)، أو النتيجة **مش معروفة** خالص.\n"
+                "• التخطّي **بيمنع إعادة تنفيذ الـ handler مستقبلًا بس**.\n"
+                "• التخطّي **مش إثبات** إن العملية نجحت، و**مش بيلغي** الأثر، "
+                "و**مش بيعمل تسوية** مع OpenHands.\n"
+                "راجع الشات على الموقع بنفسك قبل ما تعتمد على النتيجة."
+            )
+        elif prior == update_outcomes.FAILED_TRANSIENT:
+            text += (
+                "\n⚠️ تنبيه: الفئة كانت «فشل عابر» — غالبًا كان هيتحلّ تلقائيًا. "
+                "لو السبب مش واضح، راجع /updates_status."
+            )
+        await update.message.reply_text(text)
+        return
+    if result == db.SKIP_ALREADY_RESOLVED:
+        await update.message.reply_text(
+            f"التحديث {update_id} محسوم بالفعل — مفيش تغيير."
+        )
+        mark_explicitly_ignored(update, context)
+        return
+    if result == db.SKIP_ALREADY_ACKNOWLEDGED:
+        await update.message.reply_text(
+            f"التحديث {update_id} متأكَّد عند تيليجرام بالفعل (≤ الحدّ) — مفيش تغيير."
+        )
+        mark_explicitly_ignored(update, context)
+        return
+    if result == db.SKIP_UNKNOWN_UPDATE:
+        await update.message.reply_text(
+            f"مفيش فشل مسجّل بالمعرّف {update_id}. راجع /updates_status."
+        )
+        mark_explicitly_ignored(update, context)
+        return
+    # SKIP_NOT_SKIPPABLE
+    await update.message.reply_text(
+        f"التحديث {update_id} فئته ({prior or 'غير معروفة'}) مش قابلة للتخطّي اليدوي."
+    )
+    mark_explicitly_ignored(update, context)
+
+
+async def updates_skip_legacy(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/updates_skip_legacy <update_id> confirm-legacy <reason> — حسم صف قديم بلا نتيجة.
+
+    - للمالك بس، وفي محادثة خاصة بس (نفس `_guard`/`_allowed`).
+    - **مفيش replay**: الـ handler ما بيتنفّذش تاني، ومفيش أي نداء خارجي.
+    - **مفيش ادّعاء نجاح**: `processed_updates.outcome` بيفضل NULL (دليل تاريخي)،
+      والقرار بيتسجّل في `update_resolutions` (`prior_outcome='legacy_null'`).
+    - صف واحد لكل نداء؛ مفيش تخطّي جماعي/تلقائي.
+    - تكرار الأمر حتمي: نفس الرسالة، بدون صف تدقيق جديد.
+    """
+    if not await _guard(update, context):
+        return
+    db = context.bot_data["db"]
+    parsed = _parse_updates_skip_legacy_args(list(context.args or []))
+    if parsed is None:
+        await update.message.reply_text(_UPDATES_SKIP_LEGACY_USAGE)
+        mark_explicitly_ignored(update, context)
+        return
+    update_id, reason = parsed
+    result = db.record_legacy_null_resolution(
+        update_id,
+        reason=reason,
+        actor_id=update.effective_user.id,
+        now=outbox.now_iso(),
+    )
+    if result == db.LEGACY_SKIP_OK:
+        log.info(
+            "updates_skip_legacy: id=%s actor=%s", update_id, update.effective_user.id
+        )
+        # القرار الدائم خلص بالفعل ⇒ نسجّل نتيجة الأمر **قبل** الرد، عشان فشل الإرسال
+        # مايحوّلش أمر المشغّل نفسه لتحديث poison غير محدود.
+        mark_durable_completed(update, context)
+        await update.message.reply_text(
+            f"تم حسم التحديث القديم {update_id} (قرار مشغّل).\n"
+            "⚠️ ده صف اتسجّل قبل ما البوت يبدأ يسجّل النتيجة: ممكن يكون **نجح**، "
+            "أو **فشل**، أو **ضاع** — النتيجة مش معروفة.\n"
+            "الحسم بيلغي أي معالجة مستقبلية له بس. **مش** إثبات نجاح، **ومش** بيلغي "
+            "أثر خارجي، و**مش** بيسوّي مع OpenHands. **مفيش إعادة تنفيذ.**\n"
+            "الدليل الأصلي (الصف ونتيجته NULL) محفوظ، والحدّ هيتقدّم في دورة الاستطلاع الجاية."
+        )
+        return
+    if result == db.SKIP_ALREADY_RESOLVED:
+        await update.message.reply_text(
+            f"التحديث القديم {update_id} محسوم بالفعل — مفيش تغيير."
+        )
+        mark_explicitly_ignored(update, context)
+        return
+    if result == db.SKIP_ALREADY_ACKNOWLEDGED:
+        await update.message.reply_text(
+            f"التحديث {update_id} متأكَّد عند تيليجرام بالفعل (≤ الحدّ) — مفيش تغيير."
+        )
+        mark_explicitly_ignored(update, context)
+        return
+    if result == db.LEGACY_SKIP_NOT_LEGACY:
+        await update.message.reply_text(
+            f"التحديث {update_id} عنده نتيجة مسجّلة — ده مش صف قديم. "
+            "استخدم /updates_skip لو محتاج تخطّيه."
+        )
+        mark_explicitly_ignored(update, context)
+        return
+    # SKIP_UNKNOWN_UPDATE: مفيش صف في processed_updates بالمعرّف ده خالص.
+    await update.message.reply_text(
+        f"مفيش تحديث مسجّل بالمعرّف {update_id}. راجع /updates_status."
     )
     mark_explicitly_ignored(update, context)
