@@ -12,7 +12,14 @@ import pytest
 
 from bot import callback_refs
 from bot.db import Database
-from tests.cb_refs import DEFAULT_TELEGRAM_ID, issue_ref
+from tests.cb_refs import (
+    DEFAULT_TELEGRAM_ID,
+    copy_payload,
+    cost_payload,
+    full_payload,
+    issue_ref,
+    txt_payload,
+)
 
 CID = "c" * 56
 
@@ -66,6 +73,65 @@ def test_issue_ref_enforces_scope_and_owner(tmp_path):
                 token, telegram_id=7, action_scope="copy", now=1001.0
             ) == (None, callback_refs.OWNER)
         assert db.lookup_callback_ref(token)["consumed_at"] is None
+    finally:
+        db.close()
+
+
+def test_cost_payload_binds_cost_scope_and_owner(tmp_path):
+    db = _db(tmp_path)
+    try:
+        payload = cost_payload(db, CID, 77)
+        prefix, token = payload.split(":", 1)
+        assert prefix == "cost"
+        row = db.lookup_callback_ref(token)
+        assert row["conversation_id"] == CID
+        assert row["telegram_id"] == 77
+        assert row["action_scope"] == "cost"
+    finally:
+        db.close()
+
+
+def test_copy_payload_binds_copy_scope_and_owner(tmp_path):
+    db = _db(tmp_path)
+    try:
+        payload = copy_payload(db, CID, 77)
+        prefix, token = payload.split(":", 1)
+        assert prefix == "copy"
+        assert len(payload.encode()) <= 64
+        row = db.lookup_callback_ref(token)
+        assert row["conversation_id"] == CID
+        assert row["telegram_id"] == 77
+        assert row["action_scope"] == "copy"
+    finally:
+        db.close()
+
+
+def test_full_payload_binds_full_scope_and_owner(tmp_path):
+    db = _db(tmp_path)
+    try:
+        payload = full_payload(db, CID, 77)
+        prefix, token = payload.split(":", 1)
+        assert prefix == "full"
+        assert len(payload.encode()) <= 64
+        row = db.lookup_callback_ref(token)
+        assert row["conversation_id"] == CID
+        assert row["telegram_id"] == 77
+        assert row["action_scope"] == "full"
+    finally:
+        db.close()
+
+
+def test_txt_payload_binds_txt_scope_and_owner(tmp_path):
+    db = _db(tmp_path)
+    try:
+        payload = txt_payload(db, CID, 77)
+        prefix, token = payload.split(":", 1)
+        assert prefix == "txt"
+        assert len(payload.encode()) <= 64
+        row = db.lookup_callback_ref(token)
+        assert row["conversation_id"] == CID
+        assert row["telegram_id"] == 77
+        assert row["action_scope"] == "txt"
     finally:
         db.close()
 

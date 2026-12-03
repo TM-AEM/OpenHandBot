@@ -23,6 +23,7 @@ from bot import update_outcomes as uo
 from bot.errors import ApiError
 from bot.messages import format_cost, state_label
 from bot.polling import TelegramPoller
+from tests import cb_refs
 from tests.test_duplicate_update_dispatch import OWNER_ID
 from tests.test_handlers import DetailClient, FakeQuery, _cb_update, _ctx_with
 from tests.test_stage2_custom_polling import _callback, _with_started_app
@@ -40,7 +41,16 @@ class _AnswerFailQuery(FakeQuery):
         raise self._exc
 
 
-def _cb_with_answer_error(data: str, exc: BaseException, update_id: int = 7001):
+def _expand(db, data: str) -> str:
+    if data == "status":
+        return cb_refs.status_payload(db, "c1", OWNER_ID)
+    if data.startswith("cost:"):
+        return cb_refs.cost_payload(db, data.split(":", 1)[1], OWNER_ID)
+    return data
+
+
+def _cb_with_answer_error(db, data: str, exc: BaseException, update_id: int = 7001):
+    data = _expand(db, data)
     update = _cb_update(OWNER_ID, data)
     update.update_id = update_id
     update.callback_query = _AnswerFailQuery(data, exc)
@@ -61,7 +71,7 @@ def _cb_with_answer_error(data: str, exc: BaseException, update_id: int = 7001):
 @pytest.mark.parametrize(
     "handler,data,expected_fragment",
     [
-        (h.show_status, "status:c1", "شغال"),
+        (h.show_status, "status", "شغال"),
         (h.show_cost, "cost:c1", "1.5000"),
     ],
     ids=["status", "cost"],
@@ -77,7 +87,7 @@ def test_show_status_cost_answer_failure_continues_and_logs_type_only(
     }
     ctx = _ctx_with(tmp_path, DetailClient(conv))
     exc = exc_factory()
-    update = _cb_with_answer_error(data, exc, update_id=7101)
+    update = _cb_with_answer_error(ctx.bot_data["db"], data, exc, update_id=7101)
 
     with caplog.at_level(logging.WARNING, logger="bot.handlers"):
         asyncio.run(handler(update, ctx))
@@ -93,17 +103,19 @@ def test_show_status_cost_answer_failure_continues_and_logs_type_only(
 
 @pytest.mark.parametrize(
     "handler,data",
-    [(h.show_status, "status:c1"), (h.show_cost, "cost:c1")],
+    [(h.show_status, "status"), (h.show_cost, "cost:c1")],
     ids=["status", "cost"],
 )
 def test_show_status_cost_answer_cancelled_error_not_swallowed(tmp_path, handler, data):
     ctx = _ctx_with(tmp_path, DetailClient({"id": "c1"}))
-    update = _cb_with_answer_error(data, asyncio.CancelledError(), update_id=7102)
+    update = _cb_with_answer_error(
+        ctx.bot_data["db"], data, asyncio.CancelledError(), update_id=7102
+    )
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(handler(update, ctx))
 
 
-@pytest.mark.parametrize("data", ["status:c1", "cost:c1"], ids=["status", "cost"])
+@pytest.mark.parametrize("data", ["status", "cost:c1"], ids=["status", "cost"])
 def test_e2e_redelivery_recovery_when_callback_query_expired(tmp_path, monkeypatch, data):
     """التعافي بعد 503 ثم انتهاء صلاحية الكولباك عند إعادة التسليم لا يتعطّل إلى FAILED_PERMANENT."""
     async def run(app, _install_bot):
@@ -128,9 +140,11 @@ def test_e2e_redelivery_recovery_when_callback_query_expired(tmp_path, monkeypat
         app.bot_data["client"] = _RecoveringClient()
         db = app.bot_data["db"]
         poller = TelegramPoller(app, db)
+        first = _expand(db, data)
+        second = _expand(db, data)
 
         # الدورة 1: فشل تشغيلي ⇒ FAILED_TRANSIENT والحدّ يتوقف.
-        assert await poller.process_updates([_callback(app, 7201, data)]) is None
+        assert await poller.process_updates([_callback(app, 7201, first)]) is None
         assert poller._next_offset is None
         assert db.update_outcome(7201) == uo.FAILED_TRANSIENT
 
@@ -139,7 +153,7 @@ def test_e2e_redelivery_recovery_when_callback_query_expired(tmp_path, monkeypat
             raise BadRequest("Query is too old and response timeout expired")
 
         monkeypatch.setattr("telegram.Bot.answer_callback_query", _expired_answer)
-        boundary = await poller.process_updates([_callback(app, 7201, data)])
+        boundary = await poller.process_updates([_callback(app, 7201, second)])
         assert boundary == 7201
         assert poller._next_offset == 7202
         assert db.update_outcome(7201) == uo.EXPLICITLY_IGNORED
@@ -169,7 +183,7 @@ def test_state_label_non_string_unhashable_safe(bad_state):
 
 def test_show_cost_malformed_metrics_displays_safely_and_is_eligible(tmp_path):
     ctx = _ctx_with(tmp_path, DetailClient({"id": "c1", "metrics": "not-a-dict"}))
-    update = _cb_update(OWNER_ID, "cost:c1")
+    update = _cb_update(OWNER_ID, cb_refs.cost_payload(ctx.bot_data["db"], "c1", OWNER_ID))
     update.update_id = 7301
     asyncio.run(h.show_cost(update, ctx))
     assert update.callback_query.edits
@@ -182,7 +196,7 @@ def test_show_status_unhashable_execution_status_displays_safely(tmp_path):
         tmp_path,
         DetailClient({"id": "c1", "title": "شات", "execution_status": {"bad": 1}}),
     )
-    update = _cb_update(OWNER_ID, "status:c1")
+    update = _cb_update(OWNER_ID, cb_refs.status_payload(ctx.bot_data["db"], "c1", OWNER_ID))
     update.update_id = 7302
     asyncio.run(h.show_status(update, ctx))
     assert update.callback_query.edits

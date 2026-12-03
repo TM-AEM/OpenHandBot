@@ -19,6 +19,7 @@ import asyncio
 import bot.handlers as h
 from bot.errors import ApiError, ResponseTooLargeError
 from bot.file_cache import FileCache
+from tests import cb_refs
 from tests.test_handlers import _cb_update, _ctx_with
 
 OWNER_UUID = "owner-uuid-123"
@@ -171,7 +172,7 @@ def test_show_file_other_owner_denied_no_read(tmp_path):
 def test_show_status_other_owner_denied(tmp_path):
     client = FileFlowClient(conv_owner="someone-else")
     ctx = _ctx_with(tmp_path, client)
-    update = _cb_update(1, "status:c1")
+    update = _cb_update(1, cb_refs.status_payload(ctx.bot_data["db"], "c1", 1))
     asyncio.run(h.show_status(update, ctx))
     assert "مش مسموح" in update.callback_query.edits[-1]
 
@@ -179,7 +180,7 @@ def test_show_status_other_owner_denied(tmp_path):
 def test_show_cost_other_owner_denied(tmp_path):
     client = FileFlowClient(conv_owner="someone-else")
     ctx = _ctx_with(tmp_path, client)
-    update = _cb_update(1, "cost:c1")
+    update = _cb_update(1, cb_refs.cost_payload(ctx.bot_data["db"], "c1", 1))
     asyncio.run(h.show_cost(update, ctx))
     assert "مش مسموح" in update.callback_query.edits[-1]
 
@@ -208,7 +209,11 @@ def test_identity_cache_shared_single_users_me_call(tmp_path):
     ctx = _ctx_with(tmp_path, client)
 
     async def go():
-        for data in ("status:c1", "cost:c1", "files:c1:0"):
+        for data in (
+            cb_refs.status_payload(ctx.bot_data["db"], "c1", 1),
+            cb_refs.cost_payload(ctx.bot_data["db"], "c1", 1),
+            "files:c1:0",
+        ):
             await _dispatch(data, ctx)
 
     asyncio.run(go())
@@ -238,7 +243,7 @@ def test_open_other_owner_denied_no_exchange(tmp_path):
 def test_copy_other_owner_denied(tmp_path):
     client = FileFlowClient(conv_owner="someone-else")
     ctx = _ctx_with(tmp_path, client)
-    update = _cb_update(1, "copy:c1")
+    update = _cb_update(1, cb_refs.copy_payload(ctx.bot_data["db"], "c1", 1))
     asyncio.run(h.copy_reply(update, ctx))
     assert any("مش مسموح" in m for m in ctx.bot.sent)
 
@@ -246,7 +251,7 @@ def test_copy_other_owner_denied(tmp_path):
 def test_full_other_owner_denied(tmp_path):
     client = FileFlowClient(conv_owner="someone-else")
     ctx = _ctx_with(tmp_path, client)
-    update = _cb_update(1, "full:c1")
+    update = _cb_update(1, cb_refs.full_payload(ctx.bot_data["db"], "c1", 1))
     asyncio.run(h.full_reply(update, ctx))
     assert any("مش مسموح" in m for m in ctx.bot.sent)
 
@@ -256,7 +261,7 @@ def test_status_invalid_conversation_id_denied_no_upstream(tmp_path):
     # معرّف غير آمن (مسافة) ⇒ يترفض محليًا قبل أي نداء upstream (حماية حقن المسار).
     client = FileFlowClient()
     ctx = _ctx_with(tmp_path, client)
-    update = _cb_update(1, "status:bad id!")
+    update = _cb_update(1, cb_refs.status_payload(ctx.bot_data["db"], "bad id!", 1))
     asyncio.run(h.show_status(update, ctx))
     assert client.list_calls == 0
     assert "مش موجود" in update.callback_query.edits[-1]

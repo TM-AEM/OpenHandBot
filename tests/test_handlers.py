@@ -1,14 +1,16 @@
 import asyncio
 import sqlite3
+import time
 from types import SimpleNamespace
 
 import pytest
 
 import bot.handlers as h
-from bot import outbox
+from bot import outbox, update_outcomes as uo
 from bot.db import Database
 from bot.errors import ApiError
 from bot.file_cache import FileCache
+from tests import cb_refs
 
 
 class FakeMessage:
@@ -294,19 +296,497 @@ def test_deliver_outbox_handles_missing_state_as_unknown(tmp_path):
 def test_show_status_reports_state(tmp_path):
     client = DetailClient({"id": "c1", "title": "شات", "execution_status": "running", "sandbox_status": "RUNNING"})
     ctx = _ctx_with(tmp_path, client)
-    update = _cb_update(1, "status:c1")
+    update = _cb_update(1, cb_refs.status_payload(ctx.bot_data["db"], "c1", 1))
     asyncio.run(h.show_status(update, ctx))
     assert "شغال" in update.callback_query.edits[-1]
     assert "RUNNING" in update.callback_query.edits[-1]
 
 
+class CountingDetailClient(DetailClient):
+    def __init__(self, conv):
+        super().__init__(conv)
+        self.calls = 0
+
+    async def get_conversations(self, ids):
+        self.calls += 1
+        return await super().get_conversations(ids)
+
+
+def test_show_status_keyboard_uses_ref_not_raw_conversation_id(tmp_path):
+    client = DetailClient({"id": "c1", "title": "شات", "execution_status": "running"})
+    ctx = _ctx_with(tmp_path, client)
+    update = _cb_update(1, cb_refs.status_payload(ctx.bot_data["db"], "c1", 1))
+    asyncio.run(h.show_status(update, ctx))
+
+    markup = update.callback_query.edits_markup[-1]
+    callbacks = [b.callback_data for row in markup.inline_keyboard for b in row]
+    status_cb = next(cb for cb in callbacks if cb.startswith("status:"))
+    assert status_cb != "status:c1"
+    assert len(status_cb.encode()) <= 64
+    assert ctx.bot_data["db"].lookup_callback_ref(status_cb.split(":", 1)[1]) is not None
+
+
+def test_show_status_missing_ref_shows_stale_without_upstream(tmp_path):
+    client = CountingDetailClient({"id": "c1", "title": "شات", "execution_status": "running"})
+    ctx = _ctx_with(tmp_path, client)
+    update = _cb_update(1, "status:missingtoken")
+    update.update_id = 9001
+    asyncio.run(h.show_status(update, ctx))
+
+    assert update.callback_query.edits[-1] == h._STATUS_REF_EXPIRED
+    assert client.calls == 0
+    assert ctx.bot_data["db"].update_outcome(9001) == uo.EXPLICITLY_IGNORED
+
+
+def test_show_status_replayed_ref_is_single_use(tmp_path):
+    client = CountingDetailClient({"id": "c1", "title": "شات", "execution_status": "running"})
+    ctx = _ctx_with(tmp_path, client)
+    payload = cb_refs.status_payload(ctx.bot_data["db"], "c1", 1)
+
+    first = _cb_update(1, payload)
+    first.update_id = 9010
+    asyncio.run(h.show_status(first, ctx))
+    assert first.callback_query.edits
+    assert client.calls == 1
+
+    second = _cb_update(1, payload)
+    second.update_id = 9011
+    asyncio.run(h.show_status(second, ctx))
+    assert second.callback_query.edits[-1] == h._STATUS_REF_EXPIRED
+    assert client.calls == 1
+    assert ctx.bot_data["db"].update_outcome(9011) == uo.EXPLICITLY_IGNORED
+
+
+def test_show_status_foreign_owner_ref_is_denied(tmp_path):
+    client = CountingDetailClient({"id": "c1", "title": "شات", "execution_status": "running"})
+    ctx = _ctx_with(tmp_path, client)
+    db = ctx.bot_data["db"]
+    payload = cb_refs.status_payload(db, "c1", 42)
+    token = payload.split(":", 1)[1]
+    update = _cb_update(1, payload)
+    update.update_id = 9020
+    asyncio.run(h.show_status(update, ctx))
+
+    assert update.callback_query.edits[-1] == h._STATUS_REF_DENIED
+    assert client.calls == 0
+    assert db.update_outcome(9020) == uo.EXPLICITLY_IGNORED
+    assert db.lookup_callback_ref(token)["consumed_at"] is None
+
+
+def test_show_status_wrong_scope_ref_is_denied(tmp_path):
+    client = CountingDetailClient({"id": "c1", "title": "شات", "execution_status": "running"})
+    ctx = _ctx_with(tmp_path, client)
+    db = ctx.bot_data["db"]
+    payload = f"status:{cb_refs.issue_ref(db, 'cost', 'c1', 1)}"
+    update = _cb_update(1, payload)
+    update.update_id = 9030
+    asyncio.run(h.show_status(update, ctx))
+
+    assert update.callback_query.edits[-1] == h._STATUS_REF_DENIED
+    assert client.calls == 0
+    assert db.update_outcome(9030) == uo.EXPLICITLY_IGNORED
+
+
+def test_show_status_expired_ref_shows_stale(tmp_path):
+    client = CountingDetailClient({"id": "c1", "title": "شات", "execution_status": "running"})
+    ctx = _ctx_with(tmp_path, client)
+    db = ctx.bot_data["db"]
+    payload = cb_refs.status_payload(db, "c1", 1, now=time.time() - 30 * 60 - 1)
+    update = _cb_update(1, payload)
+    update.update_id = 9040
+    asyncio.run(h.show_status(update, ctx))
+
+    assert update.callback_query.edits[-1] == h._STATUS_REF_EXPIRED
+    assert client.calls == 0
+    assert db.update_outcome(9040) == uo.EXPLICITLY_IGNORED
+
+
 def test_show_cost_reports_metrics(tmp_path):
     client = DetailClient({"id": "c1", "metrics": {"model_name": "m", "accumulated_cost": 2.5}})
     ctx = _ctx_with(tmp_path, client)
-    update = _cb_update(1, "cost:c1")
+    update = _cb_update(1, cb_refs.cost_payload(ctx.bot_data["db"], "c1", 1))
     asyncio.run(h.show_cost(update, ctx))
     assert "$2.5" not in update.callback_query.edits[-1]  # OHB2-09-A2-03: مفيش عملة مفبركة
     assert "2.5000" in update.callback_query.edits[-1]
+
+
+def test_show_cost_keyboard_uses_ref_not_raw_conversation_id(tmp_path):
+    client = DetailClient({"id": "c1", "metrics": {"accumulated_cost": 2.5}})
+    ctx = _ctx_with(tmp_path, client)
+    update = _cb_update(1, cb_refs.cost_payload(ctx.bot_data["db"], "c1", 1))
+    asyncio.run(h.show_cost(update, ctx))
+
+    markup = update.callback_query.edits_markup[-1]
+    callbacks = [b.callback_data for row in markup.inline_keyboard for b in row]
+    cost_cb = next(cb for cb in callbacks if cb.startswith("cost:"))
+    assert cost_cb != "cost:c1"
+    assert len(cost_cb.encode()) <= 64
+    assert ctx.bot_data["db"].lookup_callback_ref(cost_cb.split(":", 1)[1]) is not None
+
+
+def test_show_cost_missing_ref_shows_stale_without_upstream(tmp_path):
+    client = CountingDetailClient({"id": "c1", "metrics": {"accumulated_cost": 2.5}})
+    ctx = _ctx_with(tmp_path, client)
+    update = _cb_update(1, "cost:missingtoken")
+    update.update_id = 9101
+    asyncio.run(h.show_cost(update, ctx))
+
+    assert update.callback_query.edits[-1] == h._STATUS_REF_EXPIRED
+    assert client.calls == 0
+    assert ctx.bot_data["db"].update_outcome(9101) == uo.EXPLICITLY_IGNORED
+
+
+def test_show_cost_raw_conversation_id_fails_closed(tmp_path):
+    client = CountingDetailClient({"id": "c1", "metrics": {"accumulated_cost": 2.5}})
+    ctx = _ctx_with(tmp_path, client)
+    update = _cb_update(1, "cost:c1")
+    update.update_id = 9102
+    asyncio.run(h.show_cost(update, ctx))
+
+    assert update.callback_query.edits[-1] == h._STATUS_REF_EXPIRED
+    assert client.calls == 0
+    assert ctx.bot_data["db"].update_outcome(9102) == uo.EXPLICITLY_IGNORED
+
+
+def test_show_cost_replayed_ref_is_single_use(tmp_path):
+    client = CountingDetailClient({"id": "c1", "metrics": {"accumulated_cost": 2.5}})
+    ctx = _ctx_with(tmp_path, client)
+    payload = cb_refs.cost_payload(ctx.bot_data["db"], "c1", 1)
+
+    first = _cb_update(1, payload)
+    first.update_id = 9110
+    asyncio.run(h.show_cost(first, ctx))
+    assert first.callback_query.edits
+    assert client.calls == 1
+
+    second = _cb_update(1, payload)
+    second.update_id = 9111
+    asyncio.run(h.show_cost(second, ctx))
+    assert second.callback_query.edits[-1] == h._STATUS_REF_EXPIRED
+    assert client.calls == 1
+    assert ctx.bot_data["db"].update_outcome(9111) == uo.EXPLICITLY_IGNORED
+
+
+def test_show_cost_raced_ref_shows_stale_without_upstream(tmp_path):
+    client = CountingDetailClient({"id": "c1", "metrics": {"accumulated_cost": 2.5}})
+    ctx = _ctx_with(tmp_path, client)
+    db = ctx.bot_data["db"]
+    # Simulate a concurrent consumer winning after our SELECT: the UPDATE is ignored,
+    # so rowcount is 0 and the real DB helper returns RACED.
+    db._conn.execute(
+        "CREATE TRIGGER simulate_race BEFORE UPDATE ON callback_refs "
+        "BEGIN SELECT RAISE(IGNORE); END"
+    )
+    db._conn.commit()
+    update = _cb_update(1, cb_refs.cost_payload(db, "c1", 1))
+    update.update_id = 9115
+    asyncio.run(h.show_cost(update, ctx))
+
+    assert update.callback_query.edits[-1] == h._STATUS_REF_EXPIRED
+    assert client.calls == 0
+    assert db.update_outcome(9115) == uo.EXPLICITLY_IGNORED
+
+
+def test_show_cost_foreign_owner_ref_is_denied(tmp_path):
+    client = CountingDetailClient({"id": "c1", "metrics": {"accumulated_cost": 2.5}})
+    ctx = _ctx_with(tmp_path, client)
+    db = ctx.bot_data["db"]
+    payload = cb_refs.cost_payload(db, "c1", 42)
+    token = payload.split(":", 1)[1]
+    update = _cb_update(1, payload)
+    update.update_id = 9120
+    asyncio.run(h.show_cost(update, ctx))
+
+    assert update.callback_query.edits[-1] == h._STATUS_REF_DENIED
+    assert client.calls == 0
+    assert db.update_outcome(9120) == uo.EXPLICITLY_IGNORED
+    assert db.lookup_callback_ref(token)["consumed_at"] is None
+
+
+def test_show_cost_wrong_scope_ref_is_denied(tmp_path):
+    client = CountingDetailClient({"id": "c1", "metrics": {"accumulated_cost": 2.5}})
+    ctx = _ctx_with(tmp_path, client)
+    db = ctx.bot_data["db"]
+    payload = f"cost:{cb_refs.issue_ref(db, 'status', 'c1', 1)}"
+    token = payload.split(":", 1)[1]
+    update = _cb_update(1, payload)
+    update.update_id = 9130
+    asyncio.run(h.show_cost(update, ctx))
+
+    assert update.callback_query.edits[-1] == h._STATUS_REF_DENIED
+    assert client.calls == 0
+    assert db.update_outcome(9130) == uo.EXPLICITLY_IGNORED
+    assert db.lookup_callback_ref(token)["consumed_at"] is None
+
+
+def test_show_cost_expired_ref_shows_stale(tmp_path):
+    client = CountingDetailClient({"id": "c1", "metrics": {"accumulated_cost": 2.5}})
+    ctx = _ctx_with(tmp_path, client)
+    db = ctx.bot_data["db"]
+    payload = cb_refs.cost_payload(db, "c1", 1, now=time.time() - 30 * 60 - 1)
+    token = payload.split(":", 1)[1]
+    update = _cb_update(1, payload)
+    update.update_id = 9140
+    asyncio.run(h.show_cost(update, ctx))
+
+    assert update.callback_query.edits[-1] == h._STATUS_REF_EXPIRED
+    assert client.calls == 0
+    assert db.update_outcome(9140) == uo.EXPLICITLY_IGNORED
+    assert db.lookup_callback_ref(token)["consumed_at"] is None
+
+
+def test_copy_missing_ref_shows_stale_without_upstream(tmp_path):
+    client = CountingExchangeClient(CONV55)
+    ctx = make_context(1, tmp_path, client=client)
+    ctx.bot = RecBot()
+    update = _t55_cb_update(CQ("copy:missingtoken"))
+    update.update_id = 9200
+    asyncio.run(h.copy_reply(update, ctx))
+
+    assert update.callback_query.edits[-1] == h._STATUS_REF_EXPIRED
+    assert client.conv_calls == 0
+    assert client.exchange_calls == 0
+    assert ctx.bot.messages == []
+    assert ctx.bot_data["db"].update_outcome(9200) == uo.EXPLICITLY_IGNORED
+
+
+def test_copy_raw_conversation_id_fails_closed(tmp_path):
+    client = CountingExchangeClient(CONV55)
+    ctx = make_context(1, tmp_path, client=client)
+    ctx.bot = RecBot()
+    update = _t55_cb_update(CQ("copy:A"))
+    update.update_id = 9205
+    asyncio.run(h.copy_reply(update, ctx))
+
+    assert update.callback_query.edits[-1] == h._STATUS_REF_EXPIRED
+    assert client.conv_calls == 0
+    assert client.exchange_calls == 0
+    assert ctx.bot.messages == []
+    assert ctx.bot_data["db"].update_outcome(9205) == uo.EXPLICITLY_IGNORED
+
+
+def test_copy_replayed_ref_shows_stale_without_second_upstream(tmp_path):
+    client = CountingExchangeClient(CONV55)
+    ctx = make_context(1, tmp_path, client=client)
+    ctx.bot = RecBot()
+    db = ctx.bot_data["db"]
+    payload = cb_refs.copy_payload(db, "A", 1)
+    token = payload.split(":", 1)[1]
+
+    first = _t55_cb_update(CQ(payload))
+    first.update_id = 9210
+    asyncio.run(h.copy_reply(first, ctx))
+    assert ctx.bot.messages
+    assert db.lookup_callback_ref(token)["consumed_at"] is not None
+
+    second = _t55_cb_update(CQ(payload))
+    second.update_id = 9211
+    asyncio.run(h.copy_reply(second, ctx))
+
+    assert second.callback_query.edits[-1] == h._STATUS_REF_EXPIRED
+    assert client.conv_calls == 1
+    assert client.exchange_calls == 1
+    assert len(ctx.bot.messages) == 1
+
+
+def test_copy_raced_ref_shows_stale_without_upstream(tmp_path):
+    client = CountingExchangeClient(CONV55)
+    ctx = make_context(1, tmp_path, client=client)
+    ctx.bot = RecBot()
+    db = ctx.bot_data["db"]
+    db._conn.execute(
+        "CREATE TRIGGER simulate_race BEFORE UPDATE ON callback_refs "
+        "BEGIN SELECT RAISE(IGNORE); END"
+    )
+    db._conn.commit()
+    update = _t55_cb_update(CQ(cb_refs.copy_payload(db, "A", 1)))
+    update.update_id = 9215
+    asyncio.run(h.copy_reply(update, ctx))
+
+    assert update.callback_query.edits[-1] == h._STATUS_REF_EXPIRED
+    assert client.conv_calls == 0
+    assert client.exchange_calls == 0
+    assert ctx.bot.messages == []
+
+
+def test_copy_foreign_owner_ref_is_denied_without_upstream(tmp_path):
+    client = CountingExchangeClient(CONV55)
+    ctx = make_context(1, tmp_path, client=client)
+    ctx.bot = RecBot()
+    db = ctx.bot_data["db"]
+    payload = cb_refs.copy_payload(db, "A", 42)
+    token = payload.split(":", 1)[1]
+    update = _t55_cb_update(CQ(payload))
+    update.update_id = 9220
+    asyncio.run(h.copy_reply(update, ctx))
+
+    assert update.callback_query.edits[-1] == h._STATUS_REF_DENIED
+    assert client.conv_calls == 0
+    assert client.exchange_calls == 0
+    assert db.lookup_callback_ref(token)["consumed_at"] is None
+
+
+def test_copy_wrong_scope_ref_is_denied_without_upstream(tmp_path):
+    client = CountingExchangeClient(CONV55)
+    ctx = make_context(1, tmp_path, client=client)
+    ctx.bot = RecBot()
+    db = ctx.bot_data["db"]
+    payload = f"copy:{cb_refs.issue_ref(db, 'status', 'A', 1)}"
+    token = payload.split(":", 1)[1]
+    update = _t55_cb_update(CQ(payload))
+    update.update_id = 9225
+    asyncio.run(h.copy_reply(update, ctx))
+
+    assert update.callback_query.edits[-1] == h._STATUS_REF_DENIED
+    assert client.conv_calls == 0
+    assert client.exchange_calls == 0
+    assert db.lookup_callback_ref(token)["consumed_at"] is None
+
+
+def test_copy_expired_ref_shows_stale_without_upstream(tmp_path):
+    client = CountingExchangeClient(CONV55)
+    ctx = make_context(1, tmp_path, client=client)
+    ctx.bot = RecBot()
+    db = ctx.bot_data["db"]
+    payload = cb_refs.copy_payload(
+        db, "A", 1, now=time.time() - h.callback_refs.TTL_SECONDS - 1
+    )
+    token = payload.split(":", 1)[1]
+    update = _t55_cb_update(CQ(payload))
+    update.update_id = 9230
+    asyncio.run(h.copy_reply(update, ctx))
+
+    assert update.callback_query.edits[-1] == h._STATUS_REF_EXPIRED
+    assert client.conv_calls == 0
+    assert client.exchange_calls == 0
+    assert db.lookup_callback_ref(token)["consumed_at"] is None
+
+
+def test_full_missing_ref_shows_stale_without_upstream(tmp_path):
+    client = CountingExchangeClient(CONV55)
+    ctx = make_context(1, tmp_path, client=client)
+    ctx.bot = RecBot()
+    update = _t55_cb_update(CQ("full:missingtoken"))
+    update.update_id = 9240
+    asyncio.run(h.full_reply(update, ctx))
+
+    assert update.callback_query.edits[-1] == h._STATUS_REF_EXPIRED
+    assert client.conv_calls == 0
+    assert client.exchange_calls == 0
+    assert ctx.bot.messages == []
+    assert ctx.bot_data["db"].update_outcome(9240) == uo.EXPLICITLY_IGNORED
+
+
+def test_full_raw_conversation_id_fails_closed(tmp_path):
+    client = CountingExchangeClient(CONV55)
+    ctx = make_context(1, tmp_path, client=client)
+    ctx.bot = RecBot()
+    update = _t55_cb_update(CQ("full:A"))
+    update.update_id = 9241
+    asyncio.run(h.full_reply(update, ctx))
+
+    assert update.callback_query.edits[-1] == h._STATUS_REF_EXPIRED
+    assert client.conv_calls == 0
+    assert client.exchange_calls == 0
+    assert ctx.bot.messages == []
+    assert ctx.bot_data["db"].update_outcome(9241) == uo.EXPLICITLY_IGNORED
+
+
+def test_full_replayed_ref_shows_stale_without_second_upstream(tmp_path):
+    client = CountingExchangeClient(CONV55)
+    ctx = make_context(1, tmp_path, client=client)
+    ctx.bot = RecBot()
+    db = ctx.bot_data["db"]
+    payload = cb_refs.full_payload(db, "A", 1)
+    token = payload.split(":", 1)[1]
+
+    first = _t55_cb_update(CQ(payload))
+    first.update_id = 9242
+    asyncio.run(h.full_reply(first, ctx))
+    assert ctx.bot.messages
+    assert db.lookup_callback_ref(token)["consumed_at"] is not None
+
+    second = _t55_cb_update(CQ(payload))
+    second.update_id = 9243
+    asyncio.run(h.full_reply(second, ctx))
+
+    assert second.callback_query.edits[-1] == h._STATUS_REF_EXPIRED
+    assert client.conv_calls == 1
+    assert client.exchange_calls == 1
+    assert len(ctx.bot.messages) == 1
+
+
+def test_full_raced_ref_shows_stale_without_upstream(tmp_path):
+    client = CountingExchangeClient(CONV55)
+    ctx = make_context(1, tmp_path, client=client)
+    ctx.bot = RecBot()
+    db = ctx.bot_data["db"]
+    db._conn.execute(
+        "CREATE TRIGGER simulate_full_race BEFORE UPDATE ON callback_refs "
+        "BEGIN SELECT RAISE(IGNORE); END"
+    )
+    db._conn.commit()
+    update = _t55_cb_update(CQ(cb_refs.full_payload(db, "A", 1)))
+    update.update_id = 9244
+    asyncio.run(h.full_reply(update, ctx))
+
+    assert update.callback_query.edits[-1] == h._STATUS_REF_EXPIRED
+    assert client.conv_calls == 0
+    assert client.exchange_calls == 0
+    assert ctx.bot.messages == []
+
+
+def test_full_foreign_owner_ref_is_denied_without_upstream(tmp_path):
+    client = CountingExchangeClient(CONV55)
+    ctx = make_context(1, tmp_path, client=client)
+    ctx.bot = RecBot()
+    db = ctx.bot_data["db"]
+    payload = cb_refs.full_payload(db, "A", 42)
+    token = payload.split(":", 1)[1]
+    update = _t55_cb_update(CQ(payload))
+    update.update_id = 9245
+    asyncio.run(h.full_reply(update, ctx))
+
+    assert update.callback_query.edits[-1] == h._STATUS_REF_DENIED
+    assert client.conv_calls == 0
+    assert client.exchange_calls == 0
+    assert db.lookup_callback_ref(token)["consumed_at"] is None
+
+
+def test_full_wrong_scope_ref_is_denied_without_upstream(tmp_path):
+    client = CountingExchangeClient(CONV55)
+    ctx = make_context(1, tmp_path, client=client)
+    ctx.bot = RecBot()
+    db = ctx.bot_data["db"]
+    payload = f"full:{cb_refs.issue_ref(db, 'status', 'A', 1)}"
+    token = payload.split(":", 1)[1]
+    update = _t55_cb_update(CQ(payload))
+    update.update_id = 9246
+    asyncio.run(h.full_reply(update, ctx))
+
+    assert update.callback_query.edits[-1] == h._STATUS_REF_DENIED
+    assert client.conv_calls == 0
+    assert client.exchange_calls == 0
+    assert db.lookup_callback_ref(token)["consumed_at"] is None
+
+
+def test_full_expired_ref_shows_stale_without_upstream(tmp_path):
+    client = CountingExchangeClient(CONV55)
+    ctx = make_context(1, tmp_path, client=client)
+    ctx.bot = RecBot()
+    db = ctx.bot_data["db"]
+    payload = cb_refs.full_payload(
+        db, "A", 1, now=time.time() - h.callback_refs.TTL_SECONDS - 1
+    )
+    token = payload.split(":", 1)[1]
+    update = _t55_cb_update(CQ(payload))
+    update.update_id = 9247
+    asyncio.run(h.full_reply(update, ctx))
+
+    assert update.callback_query.edits[-1] == h._STATUS_REF_EXPIRED
+    assert client.conv_calls == 0
+    assert client.exchange_calls == 0
+    assert db.lookup_callback_ref(token)["consumed_at"] is None
 
 
 def test_list_files_caches_and_paginates(tmp_path):
@@ -748,6 +1228,18 @@ class ExchangeClient:
         return {"items": self._list_items[:limit], "next_page_id": None}
 
 
+class CountingExchangeClient(ExchangeClient):
+    """ExchangeClient مع عدّاد لنداءات التفويض (لإثبات fail-closed قبل upstream)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.conv_calls = 0
+
+    async def get_conversations(self, ids):
+        self.conv_calls += 1
+        return await super().get_conversations(ids)
+
+
 class RecBot:
     def __init__(self):
         self.messages = []
@@ -785,6 +1277,14 @@ def _t55_cb_update(q, user_id=1):
     )
 
 
+def _copy_cb(ctx, cid="A", user_id=1):
+    return CQ(cb_refs.copy_payload(ctx.bot_data["db"], cid, user_id))
+
+
+def _full_cb(ctx, cid="A", user_id=1):
+    return CQ(cb_refs.full_payload(ctx.bot_data["db"], cid, user_id))
+
+
 def _markup_callbacks(markup):
     return [b.callback_data for row in markup.inline_keyboard for b in row]
 
@@ -811,7 +1311,12 @@ def test_open_long_reply_offers_full_button(tmp_path):
     q = CQ("open:A")
     asyncio.run(h.open_conversation(_t55_cb_update(q), ctx))
     cbs = _markup_callbacks(q.markups[-1])
-    assert "copy:A" in cbs and "full:A" in cbs
+    assert any(cb.startswith("copy:") for cb in cbs)
+    full_cb = next(cb for cb in cbs if cb.startswith("full:"))
+    row = ctx.bot_data["db"].lookup_callback_ref(full_cb.split(":", 1)[1])
+    assert row["telegram_id"] == 1
+    assert row["conversation_id"] == "A"
+    assert row["action_scope"] == "full"
 
 
 def test_open_short_reply_has_no_full_button(tmp_path):
@@ -820,7 +1325,8 @@ def test_open_short_reply_has_no_full_button(tmp_path):
     q = CQ("open:A")
     asyncio.run(h.open_conversation(_t55_cb_update(q), ctx))
     cbs = _markup_callbacks(q.markups[-1])
-    assert "copy:A" in cbs and "full:A" not in cbs
+    assert any(cb.startswith("copy:") for cb in cbs)
+    assert not any(cb.startswith("full:") for cb in cbs)
 
 
 def test_open_no_reply_has_no_copy_button(tmp_path):
@@ -830,7 +1336,7 @@ def test_open_no_reply_has_no_copy_button(tmp_path):
     asyncio.run(h.open_conversation(_t55_cb_update(q), ctx))
     assert "لسه مفيش رد." in q.edits[0]
     assert "عرض للنسخ اليدوي" not in q.edits[0]
-    assert "copy:A" not in _markup_callbacks(q.markups[-1])
+    assert not any(cb.startswith("copy:") for cb in _markup_callbacks(q.markups[-1]))
 
 
 def test_open_with_reply_has_manual_copy_without_explanatory_text(tmp_path):
@@ -843,7 +1349,7 @@ def test_open_with_reply_has_manual_copy_without_explanatory_text(tmp_path):
     assert "عرض للنسخ اليدوي" not in q.edits[0]
     assert "code block" not in q.edits[0]
     assert "Mini App" not in q.edits[0]
-    assert "copy:A" in _markup_callbacks(q.markups[-1])
+    assert any(cb.startswith("copy:") for cb in _markup_callbacks(q.markups[-1]))
     web_btns = [b for row in q.markups[-1].inline_keyboard for b in row if b.web_app is not None]
     assert len(web_btns) == 1
     assert web_btns[0].web_app["url"] == "https://app.example.com/mini"
@@ -886,7 +1392,7 @@ def test_open_exchange_error_shows_error_and_no_route(tmp_path):
 def test_copy_reply_sends_pre_escaped(tmp_path):
     ctx = make_context(1, tmp_path, client=ExchangeClient(CONV55, "ب", "رد <b> & </b>"))
     ctx.bot = RecBot()
-    q = CQ("copy:A")
+    q = _copy_cb(ctx)
     asyncio.run(h.copy_reply(_t55_cb_update(q), ctx))
     assert ctx.bot.messages
     text = ctx.bot.messages[0][0]
@@ -897,7 +1403,7 @@ def test_copy_reply_sends_pre_escaped(tmp_path):
 def test_copy_reply_non_owner_ignored(tmp_path):
     ctx = make_context(1, tmp_path, client=ExchangeClient(CONV55))
     ctx.bot = RecBot()
-    q = CQ("copy:A")
+    q = _copy_cb(ctx)
     asyncio.run(h.copy_reply(_t55_cb_update(q, user_id=999), ctx))
     assert ctx.bot.messages == []
     assert q.answered == 1
@@ -906,7 +1412,7 @@ def test_copy_reply_non_owner_ignored(tmp_path):
 def test_copy_reply_no_reply_message(tmp_path):
     ctx = make_context(1, tmp_path, client=ExchangeClient(CONV55, "ب", None))
     ctx.bot = RecBot()
-    q = CQ("copy:A")
+    q = _copy_cb(ctx)
     asyncio.run(h.copy_reply(_t55_cb_update(q), ctx))
     assert [m[0] for m in ctx.bot.messages] == ["لسه مفيش رد للشات ده."]
 
@@ -920,7 +1426,7 @@ def test_copy_reply_api_error_sends_new_message_only(tmp_path):
     client = ExchangeClient(CONV55, exchange_error=ApiError("server", 500))
     ctx = make_context(1, tmp_path, client=client)
     ctx.bot = RecBot()
-    q = CQ("copy:A")
+    q = _copy_cb(ctx)
     with pytest.raises(h.OperationalApiFailure):
         asyncio.run(h.copy_reply(_t55_cb_update(q), ctx))
     assert ctx.bot.messages and "server" in ctx.bot.messages[0][0]
@@ -932,7 +1438,7 @@ def test_copy_reply_very_long_sends_document(tmp_path):
 
     ctx = make_context(1, tmp_path, client=ExchangeClient(CONV55, "ب", "ب" * (COPY_PART_LIMIT * 4)))
     ctx.bot = RecBot()
-    q = CQ("copy:A")
+    q = _copy_cb(ctx)
     asyncio.run(h.copy_reply(_t55_cb_update(q), ctx))
     assert ctx.bot.documents and ctx.bot.messages == []
 
@@ -940,7 +1446,7 @@ def test_copy_reply_very_long_sends_document(tmp_path):
 def test_full_reply_sends_long_reply(tmp_path):
     ctx = make_context(1, tmp_path, client=ExchangeClient(CONV55, "ب", "ب" * 5000))
     ctx.bot = RecBot()
-    q = CQ("full:A")
+    q = _full_cb(ctx)
     asyncio.run(h.full_reply(_t55_cb_update(q), ctx))
     assert len(ctx.bot.messages) == 2  # send_long يقسّم لقطعتين
     assert ctx.bot.documents == []
@@ -1010,7 +1516,7 @@ def test_copy_after_open_uses_cache(tmp_path):
     ctx.bot = RecBot()
     asyncio.run(h.open_conversation(_t55_cb_update(CQ("open:A")), ctx))
     assert client.exchange_calls == 1
-    asyncio.run(h.copy_reply(_t55_cb_update(CQ("copy:A")), ctx))
+    asyncio.run(h.copy_reply(_t55_cb_update(_copy_cb(ctx)), ctx))
     assert client.exchange_calls == 1  # من الكاش، مفيش طلب تاني
 
 
@@ -1022,7 +1528,7 @@ def test_copy_after_ttl_refetches(tmp_path, monkeypatch):
     monkeypatch.setattr(h.time, "monotonic", lambda: clock["t"])
     asyncio.run(h.open_conversation(_t55_cb_update(CQ("open:A")), ctx))
     clock["t"] += h.EXCHANGE_TTL + 1
-    asyncio.run(h.copy_reply(_t55_cb_update(CQ("copy:A")), ctx))
+    asyncio.run(h.copy_reply(_t55_cb_update(_copy_cb(ctx)), ctx))
     assert client.exchange_calls == 2
 
 

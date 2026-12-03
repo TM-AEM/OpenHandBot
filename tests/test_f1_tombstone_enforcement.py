@@ -33,6 +33,7 @@ from bot.db import INBOX_KIND_TERMINAL, Database
 from bot.openhands_client import OpenHandsClient
 from bot.watcher import Watcher
 from bot.web import build_web_app
+from tests import cb_refs
 from tests._miniapp_helpers import BOT_TOKEN, make_init_data
 from tests.test_handlers import FakeMessage, _cb_update, _ctx_with
 from tests.test_b06_file_routing import _seed_files
@@ -349,7 +350,7 @@ class CountingClient:
 # (اسم المعالج، callback_data، مكان ظهور الرد المتوقّع، الرسالة الآمنة المتوقّعة)
 BOT_READ_HANDLERS = [
     ("open", "open:c1", "edit", SAFE_BOT_MESSAGE),
-    ("status", "status:c1", "edit", SAFE_BOT_MESSAGE),
+    ("status", "status", "edit", SAFE_BOT_MESSAGE),
     ("cost", "cost:c1", "edit", SAFE_BOT_MESSAGE),
     ("copy", "copy:c1", "sent", SAFE_BOT_MESSAGE),
     ("full", "full:c1", "sent", SAFE_BOT_MESSAGE),
@@ -395,6 +396,14 @@ def test_bot_handler_blocked_when_tombstoned(name, data, where, safe, state, tmp
     if name == "file":
         gen = _seed_files(ctx, ["a/b/main.py"])
         data = f"file:c1:{gen}:0"
+    elif name == "status":
+        data = cb_refs.status_payload(db, "c1", 1)
+    elif name == "cost":
+        data = cb_refs.cost_payload(db, "c1", 1)
+    elif name == "copy":
+        data = cb_refs.copy_payload(db, "c1", 1)
+    elif name == "full":
+        data = cb_refs.full_payload(db, "c1", 1)
     update = _cb_update(1, data)
     asyncio.run(_HANDLER_FUNCS[name](update, ctx))
 
@@ -420,6 +429,14 @@ def test_bot_handler_ok_when_not_deleted(name, data, where, safe, tmp_path):
     if name == "file":
         gen = _seed_files(ctx, ["a/b/main.py"])
         data = f"file:c1:{gen}:0"
+    elif name == "status":
+        data = cb_refs.status_payload(ctx.bot_data["db"], "c1", 1)
+    elif name == "cost":
+        data = cb_refs.cost_payload(ctx.bot_data["db"], "c1", 1)
+    elif name == "copy":
+        data = cb_refs.copy_payload(ctx.bot_data["db"], "c1", 1)
+    elif name == "full":
+        data = cb_refs.full_payload(ctx.bot_data["db"], "c1", 1)
     update = _cb_update(1, data)
     asyncio.run(_HANDLER_FUNCS[name](update, ctx))
     if name in BOT_DOC_HANDLERS:

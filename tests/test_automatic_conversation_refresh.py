@@ -506,3 +506,55 @@ def test_active_schedule_survives_a_new_service_instance(tmp_path):
 
     assert len(bot.edits) == 1
     assert db.get_conversation_view(OWNER_ID, CID).active is True
+
+
+def test_view_fingerprint_ignores_rotating_callback_refs():
+    first = kb.conversation_actions(CID, refs=lambda scope: "refaaaaaaaaa")
+    second = kb.conversation_actions(CID, refs=lambda scope: "refbbbbbbbbb")
+    assert view_fingerprint("نفس النص", first) == view_fingerprint("نفس النص", second)
+
+
+def test_view_fingerprint_ignores_rotating_full_and_txt_refs():
+    first = kb.conversation_actions(
+        CID, has_reply=True, reply_cut=True, refs=lambda scope: "refaaaaaaaaa"
+    )
+    second = kb.conversation_actions(
+        CID, has_reply=True, reply_cut=True, refs=lambda scope: "refbbbbbbbbb"
+    )
+    assert view_fingerprint("نفس النص", first) == view_fingerprint("نفس النص", second)
+
+
+def test_refresh_issues_refs_for_rendered_keyboard(tmp_path):
+    client = FakeClient(exchange=("برومت", "رد"))
+    bot = FakeBot()
+    db, service = make_service(tmp_path, client=client, bot=bot)
+    target = record(service)
+
+    asyncio.run(service.refresh(target))
+
+    assert db.count_callback_refs() == 4
+    markup = bot.edits[-1]["reply_markup"]
+    callbacks = [b.callback_data for row in markup.inline_keyboard for b in row]
+    for family in ("status", "cost", "copy", "txt"):
+        cb = next(c for c in callbacks if c.startswith(f"{family}:"))
+        assert cb != f"{family}:{CID}"
+        assert len(cb.encode()) <= 64
+        assert db.lookup_callback_ref(cb.split(":", 1)[1]) is not None
+
+
+def test_refresh_issues_full_ref_for_cut_reply(tmp_path):
+    client = FakeClient(exchange=("برومت", "رد" * 900))
+    bot = FakeBot()
+    db, service = make_service(tmp_path, client=client, bot=bot)
+    target = record(service)
+
+    asyncio.run(service.refresh(target))
+
+    assert db.count_callback_refs() == 5
+    markup = bot.edits[-1]["reply_markup"]
+    callbacks = [b.callback_data for row in markup.inline_keyboard for b in row]
+    for family in ("full", "txt"):
+        cb = next(c for c in callbacks if c.startswith(f"{family}:"))
+        assert cb != f"{family}:{CID}"
+        assert len(cb.encode()) <= 64
+        assert db.lookup_callback_ref(cb.split(":", 1)[1]) is not None

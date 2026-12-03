@@ -30,3 +30,58 @@ def issue_ref(
     نفس عقد الإنتاج بلا التفاف.
     """
     return db.issue_callback_ref(cid, tg, scope, now=now)
+
+
+def status_payload(
+    db: Database,
+    cid: str,
+    tg: int = DEFAULT_TELEGRAM_ID,
+    *,
+    now: float | None = None,
+) -> str:
+    """`status:<real-token>` — حمولة جاهزة للاختبارات التي تقود `show_status`."""
+    return f"status:{issue_ref(db, 'status', cid, tg, now=now)}"
+
+
+def cost_payload(
+    db: Database,
+    cid: str,
+    tg: int = DEFAULT_TELEGRAM_ID,
+    *,
+    now: float | None = None,
+) -> str:
+    """`cost:<real-token>` — حمولة جاهزة للاختبارات التي تقود `show_cost`."""
+    return f"cost:{issue_ref(db, 'cost', cid, tg, now=now)}"
+
+
+def copy_payload(
+    db: Database,
+    cid: str,
+    tg: int = DEFAULT_TELEGRAM_ID,
+    *,
+    now: float | None = None,
+) -> str:
+    """`copy:<real-token>` — حمولة جاهزة للاختبارات التي تقود `copy_reply`."""
+    return f"copy:{issue_ref(db, 'copy', cid, tg, now=now)}"
+
+
+def full_payload(
+    db: Database,
+    cid: str,
+    tg: int = DEFAULT_TELEGRAM_ID,
+    *,
+    now: float | None = None,
+) -> str:
+    """`full:<real-token>` — حمولة جاهزة للاختبارات التي تقود `full_reply`."""
+    return f"full:{issue_ref(db, 'full', cid, tg, now=now)}"
+
+
+def txt_payload(
+    db: Database,
+    cid: str,
+    tg: int = DEFAULT_TELEGRAM_ID,
+    *,
+    now: float | None = None,
+) -> str:
+    """`txt:<real-token>` — حمولة جاهزة للاختبارات التي تقود `send_reply_txt`."""
+    return f"txt:{issue_ref(db, 'txt', cid, tg, now=now)}"

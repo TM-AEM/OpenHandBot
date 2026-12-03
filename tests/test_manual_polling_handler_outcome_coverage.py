@@ -26,6 +26,7 @@ from bot import update_outcomes as uo
 from bot.db import Database
 from bot.errors import ApiError, OperationalApiFailure
 
+from tests import cb_refs
 from tests.test_duplicate_update_dispatch import OWNER_ID
 from tests.test_handlers import (
     DetailClient,
@@ -39,6 +40,12 @@ from tests.test_handlers import (
 
 def _cb(tmp_path, client, data, update_id):
     ctx = _ctx_with(tmp_path, client)
+    if data == "status":
+        data = cb_refs.status_payload(ctx.bot_data["db"], "c1", OWNER_ID)
+    elif data.startswith("cost:"):
+        data = cb_refs.cost_payload(ctx.bot_data["db"], data.split(":", 1)[1], OWNER_ID)
+    elif data.startswith("txt:"):
+        data = cb_refs.txt_payload(ctx.bot_data["db"], data.split(":", 1)[1], OWNER_ID)
     update = _cb_update(OWNER_ID, data)
     update.update_id = update_id
     return update, ctx
@@ -155,7 +162,7 @@ def test_outbox_list_records_ignored(tmp_path):
 
 
 def test_show_status_conversation_not_found_records_ignored(tmp_path):
-    update, ctx = _cb(tmp_path, DetailClient(None), "status:c1", 9305)
+    update, ctx = _cb(tmp_path, DetailClient(None), "status", 9305)
     asyncio.run(h.show_status(update, ctx))
     assert ctx.bot_data["db"].update_outcome(9305) == uo.EXPLICITLY_IGNORED
 
@@ -210,10 +217,11 @@ def test_show_status_display_failure_records_transient(tmp_path):
             raise RuntimeError("telegram down")
 
     ctx = _ctx_with(tmp_path, DetailClient({"id": "c1", "title": "شات", "execution_status": "running"}))
-    update = _cb_update(OWNER_ID, "status:c1")
+    payload = cb_refs.status_payload(ctx.bot_data["db"], "c1", OWNER_ID)
+    update = _cb_update(OWNER_ID, payload)
     update.update_id = 9404
     update.callback_query = _FailingEditQuery()
-    update.callback_query.data = "status:c1"
+    update.callback_query.data = payload
     asyncio.run(h.show_status(update, ctx))
     db = ctx.bot_data["db"]
     assert db.update_outcome(9404) == uo.FAILED_TRANSIENT
@@ -322,7 +330,7 @@ def test_show_status_success_records_ignored(tmp_path):
         tmp_path,
         DetailClient({"id": "c1", "title": "شات", "execution_status": "running"}),
     )
-    update = _cb_update(OWNER_ID, "status:c1")
+    update = _cb_update(OWNER_ID, cb_refs.status_payload(ctx.bot_data["db"], "c1", OWNER_ID))
     update.update_id = 9701
     asyncio.run(h.show_status(update, ctx))
     db = ctx.bot_data["db"]
@@ -337,7 +345,7 @@ def test_show_cost_success_records_ignored(tmp_path):
             {"id": "c1", "title": "شات", "metrics": {"accumulated_cost": 1.5}}
         ),
     )
-    update = _cb_update(OWNER_ID, "cost:c1")
+    update = _cb_update(OWNER_ID, cb_refs.cost_payload(ctx.bot_data["db"], "c1", OWNER_ID))
     update.update_id = 9702
     asyncio.run(h.show_cost(update, ctx))
     db = ctx.bot_data["db"]
@@ -364,10 +372,11 @@ def test_show_cost_display_failure_records_transient(tmp_path):
             {"id": "c1", "title": "شات", "metrics": {"accumulated_cost": 2.0}}
         ),
     )
-    update = _cb_update(OWNER_ID, "cost:c1")
+    payload = cb_refs.cost_payload(ctx.bot_data["db"], "c1", OWNER_ID)
+    update = _cb_update(OWNER_ID, payload)
     update.update_id = 9704
     update.callback_query = _FailingEditQuery()
-    update.callback_query.data = "cost:c1"
+    update.callback_query.data = payload
     asyncio.run(h.show_cost(update, ctx))
     db = ctx.bot_data["db"]
     assert db.update_outcome(9704) == uo.FAILED_TRANSIENT

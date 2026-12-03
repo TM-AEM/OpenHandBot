@@ -66,16 +66,37 @@ _PERMANENT_EDIT_MARKERS = (
 )
 
 
+def _fingerprint_keyboard(markup):
+    try:
+        keyboard = markup.to_dict() if markup is not None else None
+    except Exception:  # noqa: BLE001 — fingerprint must never break rendering
+        return None
+    if isinstance(keyboard, dict):
+        # Rotating callback buttons carry a fresh single-use reference on every
+        # render. Normalise them so the no-op guard tracks rendered content, not
+        # token identity.
+        for row in keyboard.get("inline_keyboard") or []:
+            for button in row:
+                if not isinstance(button, dict):
+                    continue
+                callback_data = button.get("callback_data")
+                if not isinstance(callback_data, str):
+                    continue
+                for family in ("status", "cost", "copy", "full", "txt"):
+                    if callback_data.startswith(f"{family}:"):
+                        button["callback_data"] = f"{family}:*"
+                        break
+    return keyboard
+
+
 def view_fingerprint(text: str, markup) -> str:
     """Stable digest of the rendered text and keyboard.
 
     Telegram cannot tell us whether an edit is redundant, so this is the local
-    no-op guard. It is derived only from the exact content we render.
+    no-op guard. It is derived from the exact content we render, with single-use
+    callback references normalised to their family prefix.
     """
-    try:
-        keyboard = markup.to_dict() if markup is not None else None
-    except Exception:  # noqa: BLE001 — fingerprint must never break rendering
-        keyboard = None
+    keyboard = _fingerprint_keyboard(markup)
     payload = json.dumps(
         {"text": text, "keyboard": keyboard},
         ensure_ascii=False,
@@ -291,6 +312,14 @@ class ConversationRefreshService:
         if changed:
             self.wake()
 
+    def _ref_issuer(self, target: ConversationView):
+        def issue(scope: str) -> str:
+            return self.db.issue_callback_ref(
+                target.conversation_id, target.telegram_id, scope
+            )
+
+        return issue
+
     async def refresh(self, target: ConversationView) -> None:
         """Run one refresh while guaranteeing cleanup of the lease it owns.
 
@@ -360,6 +389,7 @@ class ConversationRefreshService:
                     reply_cut=reply_cut,
                     mini_app_url=self._mini_app_url,
                     files_cb=files_cb,
+                    refs=self._ref_issuer(target),
                 )
             except ValueError:
                 # A conversation id that cannot fit Telegram callback limits is a

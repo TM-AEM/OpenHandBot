@@ -188,7 +188,8 @@ def test_chat_command_still_opens_last_accessed(tmp_path):
 
 def test_other_conversation_buttons_unaffected():
     callbacks = _callbacks(kb.conversation_actions("c1", has_reply=True, reply_cut=True))
-    for expected in ("copy:c1", "full:c1", "txt:c1", "status:c1", "list:0"):
+    for expected in ("copy:c1", "full:c1", "txt:c1", "list:0"):
         assert expected in callbacks
+    assert any(cb.startswith("status:") for cb in callbacks)
     assert "open:c1" not in callbacks
     assert "cancelroute" not in callbacks

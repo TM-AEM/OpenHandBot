@@ -6991,3 +6991,82 @@ L2 ⇒ **صفر nodeid لـL2**. pytest **UNVERIFIED**.
 **الحواجز القائمة:** قيمة مالك (TTL بالثواني + تعريف حدث الإبطال) · تفويض نشر (commit/push/CI) · مراجعة مستقلة Phase 2 · قبول مالك · بنود خارجية (`OD-05`, `WP-03/D-05`, `FIND-02`).
 
 **لم يُنفَّذ هنا:** pytest/تغطية/pyflakes/G1–G7 (G5 = NOT RUN: لا خيار gate منفرد في `tools/check_quality_gates.py:622-626`، ونطاقه لا يشمل ملفات هذه المهمة). **Phase 1 غير مقبولة وغير منشورة.**
+
+### OHB2-PHASE1-DEF010-WP2A-INTEGRATED-IMPLEMENTATION-AND-VALIDATION (2026-12-02) — DONE-LOCAL (بلا نشر)
+
+**الهدف:** تنفيذ WP-2A كاملًا: إصدار/استهلاك مراجع `status:{ref}` بدل `status:{cid}`، مع ترحيل كل fixtures الاختبارية وF-03.
+
+- **الإنتاج:** `bot/keyboards.py` (`refs: Callable[[str], str] | None`، إصدار `status` فقط، حذف الزر عند `CallbackRefCapacityExhausted`) · `bot/handlers.py` (`_ref_issuer(context, cid, tg)`، `_consume_ref` بمعاملة self-wrapped + `now=time.time()`، تمييز OWNER/SCOPE عن MISSING/EXPIRED/CONSUMED/RACED، تمرير `refs=` و`telegram_id=update.effective_user.id` في كل مواقع العرض) · `bot/refresh.py` (`_ref_issuer` من `db.issue_callback_ref` + تطبيع `status:*` في `view_fingerprint`).
+- **الاختبارات:** إعادة قياس inventory قبل التعديل: كان لا يزال **19 موضعًا خامًا في 5 ملفات** (خطة سابقة كانت رحّلت الباقي من أصل 40/14)؛ تم ترحيلها كلها إلى `tests/cb_refs.status_payload`. إجمالي diff الاختبارات يحذف **37 سطرًا** يحمل `status:c1`/`status:A`/`f"status:{CID}"` في **13 ملفًا** (بعض الأسطر تحمل أكثر من موضع). أُضيف F-03 fixture + اختبارات جديدة: إصدار المرجع، حذف الزر عند السعة، missing/replay/owner/scope/expired، وعدم استدعاء upstream، وتطبيع fingerprint، وإصدار refresh.
+- **التحقق:** `.venv/bin/python -m pytest -q` ⇒ **4710 passed / 0 failed** (406.96s) · `--cov=bot --cov=main` ⇒ 89% (14711/16490، أعلى من baseline 14237/15980) · `pyflakes` exit 0 · `node --test tests/frontend/*.test.js` ⇒ 272 pass · `bandit` High=0 · `pip-audit` no known vulnerabilities · `tools/check_quality_gates.py` G1–G7 OK.
+- **ملاحظة بيئة:** التشغيل بـ`/usr/local/bin/python` (deps في user-site) يفشل اختبار `test_documented_manifest_is_import_sufficient` لأن الاختبار يعزل `HOME`; التشغيل داخل `.venv` (المُثبَّت من `requirements-dev.txt`) يمرّ. ليس عيبًا في الشجرة.
+- **الحالة:** E0–E4 + بوابات محلية فقط. **لا commit/push/PR/CI/مراجعة مستقلة/قبول مالك/نشر.** الملفات المعدّلة 19 (3 إنتاج + 16 اختبار/مساعد).
+
+### OHB2-PHASE1-DEF010-WP2A-INTEGRATED-IMPLEMENTATION-AND-VALIDATION (2026-12-02) — DONE-LOCAL (بلا نشر)
+
+**الهدف:** إغلاق WP-2A (Status refs) والتحقق منه داخل الشجرة، مع إكمال WP-2B (Cost refs) ضمن نفس التسليم المتكامل للعائلة.
+
+- **Baseline:** الفرع `openhands-workspace-W5myGSFrpne5YO2xFy4vF` · HEAD `222bd46` · لا upstream · نقطة WP-2A غير المودعة 19 ملفًا · الحالة الحالية 21 ملفًا (أُضيف `test_cb_refs_helper.py` و`test_sw04_sw05…`) · `git diff --shortstat = 21 files, 700+/89-` تراكمي · `.coverage`/`coverage.json`/`.pytest_cache` regenerated ومتجاهلة.
+- **Inventory:** لا توجد fixtures خام `status:<cid>` مباشرة بعد WP-2A؛ المتبقي تأكيدات سلبية/`refs=None`. Cost: 31 موضعًا خامًا في 11 ملفًا؛ حُوّلت fixtures الـhandlers إلى `tests.cb_refs.cost_payload`، والمتبقي markers/prefix/negative/fail-closed.
+- **الإنتاج:** `bot/keyboards.py` يصدر `cost:{ref}` مع حذف الزر عند `CallbackRefCapacityExhausted` لكل زر على حدة · `bot/handlers.py::show_cost` يستهلك `cost:` قبل أي تفويض/upstream · `bot/refresh.py` يطبّع `cost:*` في fingerprint · كل مواقع العرض الخمسة تمرّر `refs=` و`telegram_id=update.effective_user.id`.
+- **الاختبارات:** أُضيفت تغطية Cost (keyboard/64B/missing/raw fail-closed/replay/RACED via SQLite trigger/owner/scope/expired/per-button capacity/refresh/fingerprint) وتحديث عدد refs في refresh إلى 2؛ كل تأكيدات Status القائمة محفوظة.
+- **التحقق:** focused 17 ملفًا ⇒ **610 passed** · الحزمة الكاملة `.venv/bin/python -m pytest -q` ⇒ **4722 passed / 0 failed** (407.72s) · التغطية **14727/16507 = 89.2167%** وratchet **PASS** (baseline 14237/15980) · `pyflakes`=0 · `git diff --check`=0 · G1–G7 OK · frontend **272 passed** · `bandit` High=0 · `pip_audit` no known vulnerabilities.
+- **حدود:** Python 3.11 غير متاح (UNVERIFIED) · لا CI/E5 · `INDEPENDENT_REVIEW_BLOCKED` (لا هوية منفصلة) · لا قبول مالك/E7 · لا نشر/E8 · لا commit/push.
+- **التقرير:** `docs/reviews/OHB2-PHASE1-DEF010-WP2A-INTEGRATED-IMPLEMENTATION-AND-VALIDATION-20261202.md`.
+
+### OHB2-PHASE1-DEF010-WP2C-COPY-REF-ISSUANCE-AND-MIGRATION (2026-12-02) — DONE-LOCAL (بلا نشر)
+
+**الهدف:** ترحيل كولباك Copy من `copy:{conversation_id}` الخام إلى `copy:{ref}` أحادي الاستخدام ومقيّد بالملكية والنطاق، مع استهلاك قبل أي تفويض/upstream.
+
+- **Baseline:** الفرع `openhands-workspace-W5myGSFrpne5YO2xFy4vF` · HEAD `222bd46` · لا upstream · staged=0 · unstaged=24 · untracked=1 (تقرير WP-2A الموجود مسبقًا؛ صار 2 بعد إضافة تقرير WP-2C) · deleted=0 · ignored=11 · `git diff --shortstat = 24 files, 994+/118-` تراكمي (WP-2A/B/C وليس WP-2C فقط) · `.coverage`/`coverage.json`/`.pytest_cache` regenerated ومتجاهلة.
+- **Inventory:** التقرير السابق 40 موضعًا/14 ملفًا؛ grep مباشر على HEAD = 45/12 لأنّه يشمل تأكيدات البناء/prefix/negative. بعد الترحيل: 44/11، وكلها مقصودة (builder `refs=None`، markers تُوسَّع إلى refs، اختبار raw fail-closed، والمساعد `tests/cb_refs.py`) — لا fixture خام يصل إلى `copy_reply`.
+- **الإنتاج:** `bot/keyboards.py` يصدر `copy:{ref}` عبر `refs("copy")` ويحذف زر Copy فقط عند `CallbackRefCapacityExhausted` (بلا صف فارغ) · `bot/handlers.py::copy_reply` يستهلك `copy:` قبل `_authorized_conversation_status` وقبل `_get_exchange` · `bot/refresh.py` يطبّع `copy:*` في fingerprint · كل مواقع العرض الخمسة تمرّر `refs=` و`telegram_id=update.effective_user.id`.
+- **الاختبارات:** أُضيف `tests/cb_refs.copy_payload` وتُرحّلت fixtures Copy في 8 ملفات؛ أُضيفت تغطية keyboard/64B/missing/raw fail-closed/replay/RACED via SQLite trigger/owner/scope/expired/per-button capacity/empty-row/refresh/fingerprint، مع إبقاء كل تأكيدات Status/Cost.
+- **التحقق:** focused 38 + 314 + 70 · الحزمة الكاملة `.venv/bin/python -m pytest -q` ⇒ **4733 passed / 0 failed** (401.58s) · التغطية **14739/16519 = 89.2245%** وratchet **PASS** (baseline 14237/15980) · `pyflakes`=0 · `git diff --check`=0 · G1–G7 OK · frontend **272 passed** · `bandit` High=0 · `pip_audit` no known vulnerabilities.
+- **حدود:** Python 3.11 غير متاح (UNVERIFIED) · لا CI/E5 · `INDEPENDENT_REVIEW_BLOCKED` (لا هوية منفصلة) · لا قبول مالك/E7 · لا نشر/E8 · لا commit/push.
+- **التقرير:** `docs/reviews/OHB2-PHASE1-DEF010-WP2C-COPY-REF-ISSUANCE-AND-MIGRATION-20261202.md`.
+
+### OHB2-PHASE1-DEF010-WP2D-FULL-REF-ISSUANCE-AND-MIGRATION (2026-12-02) — DONE-LOCAL (بلا نشر)
+
+**الهدف:** ترحيل كولباك «عرض كامل» من `full:{conversation_id}` الخام إلى `full:{ref}` أحادي الاستخدام، مقيّد بالملكية والنطاق، ويُستهلك قبل أي تفويض/upstream؛ مع إبقاء Status/Cost/Copy/TXT كما هي.
+
+- **Baseline:** الفرع `openhands-workspace-W5myGSFrpne5YO2xFy4vF` · HEAD `222bd46` · لا upstream · staged=0 · modified=24 · untracked=2 · deleted=0 · ignored=11 · `git diff --shortstat = 24 files, 1291+/128-` تراكمي (WP-2A/B/C/D وليس WP-2D فقط) · `.coverage` (61440B) و`coverage.json` (871688B) و`.pytest_cache` (mtime 21:09:16) محفوظة بلا لمس: التشغيل بـ`-p no:cacheprovider` و`COVERAGE_FILE=/tmp/wp2d/.coverage`.
+- **Inventory:** مرجع المهمة 40 موضعًا/14 ملفًا. القياس الدقيق على HEAD بـ`full:` = **31/13** (3 إنتاجية + 28 اختبارية/11 ملفًا؛ يشمل `as full` false positive وتأكيدات builder/prefix). بعد الترحيل = **43/13** (4 إنتاجية + 39 اختبارية/11 ملفًا): 2 helper + 11 marker تُوسَّع وقت التشغيل + 3 حالات سلبية مقصودة (missing/raw/wrong-scope) + 23 تأكيدات/routing/fingerprint. **لا fixture خام يصل إلى `full_reply`.**
+- **الإنتاج:** `bot/keyboards.py` يصدر `full:{ref}` عبر `refs("full")` ويحذف زر Full فقط عند `CallbackRefCapacityExhausted` (بلا صف فارغ) مع إبقاء fallback الخام عند `refs=None` · `bot/handlers.py::full_reply` يستهلك `full:` قبل `_authorized_conversation_status` وقبل `_get_exchange` · `bot/refresh.py` يطبّع `full:*` في fingerprint · كل مواقع العرض تمرّر `refs=` و`telegram_id=update.effective_user.id` (لا `tg=42` ولا `update_id`).
+- **الاختبارات:** أُضيف `tests/cb_refs.full_payload`؛ رُحّلت fixtures Full في `test_stage2`, `test_wp03`, `test_f1`, `test_sw07`, `test_b06`, `test_reply_txt_file_button`, `test_handlers`؛ أُضيفت تغطية keyboard/64B/owner-bound/capacity/empty-row/missing/raw fail-closed/replay/RACED/owner/scope/expired/refresh/fingerprint.
+- **التحقق:** focused **186 + 185 + 89 + 118 + 10 + 9 + 110 (WP-2A Status regression) passed** · الحزمة الآمنة غير Mini App (20 ignore) ⇒ **4336 passed / 0 failed / 0 skipped / 0 warnings** (336.50s) · collect-only **4336** · تغطية **14169/16529 = 85.7221%** معلوماتية **NOT COMPARABLE** (Mini App مستثنى + الشجرة تغيّرت؛ لا ادّعاء ratchet) · `pyflakes`=0 · `git diff --check`=0 · G1–G7 OK · frontend **272 passed** · `bandit` High=0 · `pip_audit` no known vulnerabilities.
+- **حدود:** Python 3.13.15 فقط (3.11 UNVERIFIED) · لا CI/E5 · `INDEPENDENT_REVIEW_BLOCKED` (لا هوية منفصلة) · لا قبول مالك/E7 · لا نشر/E8 · لا commit/push.
+- **التقرير:** `docs/reviews/OHB2-PHASE1-DEF010-WP2D-FULL-REF-ISSUANCE-AND-MIGRATION-20261202.md`.
+
+### OHB2-PHASE1-DEF010-WP2E-TXT-REF-ISSUANCE-AND-MIGRATION (2026-12-02) — DONE-LOCAL (بلا نشر)
+
+**Goal:** ترحيل TXT فقط من `txt:{conversation_id}` الخام إلى `txt:{ref}` أحادي الاستخدام، مع استهلاك قبل التفويض/الاسترجاع/الملف/upstream، وحفظ Status/Cost/Copy/Full/Watch/Files.
+
+**Acceptance criteria (local E0–E4):**
+1. `conversation_actions` يصدر `txt:{ref}` عبر `refs("txt")`، ويحذف زر TXT فقط عند `CallbackRefCapacityExhausted` بلا صف فارغ.
+2. `send_reply_txt` يستهلك TXT ref قبل `_authorized_conversation_status` وقبل `_get_exchange`/`send_text_document`.
+3. الملكية من `update.effective_user.id` في الإصدار والاستهلاك، بلا `tg=42`/`update_id`/cid كبديل.
+4. MISSING/EXPIRED/CONSUMED/RACED/owner/scope/raw legacy كلها fail-closed بلا مستند أو upstream.
+5. refresh/fingerprint يطبّع `txt:*` لأن TXT يُصدَر في لوحات refresh.
+6. كل fixtures TXT التنفيذية تُرحّل إلى `txt_payload` runtime، وStatus/Cost/Copy/Full/Watch/Files تبقى خضراء.
+
+**Baseline audit (before edits):**
+- Repo `/workspace/project/OpenHandBot` · branch `openhands-workspace-W5myGSFrpne5YO2xFy4vF` · HEAD `222bd46cb0388ec0f3b4cd6997d8314ab6b17c98` · upstream none.
+- staged=0 · modified=24 · untracked=3 (WP-2A/C/D reports) · deleted=0 · ignored=11 · `git diff --shortstat = 24 files, 1303+/128-` cumulative.
+- Preserved: `.coverage` 61,440B (mtime 22:40:45) · `coverage.json` 871,688B (22:06:30) · `.pytest_cache` mtime 21:09:16 · `.venv` present. No cleaning/normalization.
+- Rev 3 spec exists at `docs/design/OHB2-WP06-PART2-CALLBACK-REFS-DESIGN-SPEC.md` (73,028B); §6.2 order, §10.2 producers/consumers, §16.3 TXT scope confirmed.
+- TXT inventory before: bot 4 lines/3 files (2 production issuer/registry, 1 handler docstring, 1 registration) + test 46 lines/7 files. Actual production consumer is `send_reply_txt` raw `q.data.split(":",1)[1]` (no literal `txt:` on that line).
+- Production TXT is emitted by `conversation_actions` whenever `has_reply=True`; refresh calls it with `refs=self._ref_issuer(target)`, so TXT is emitted during refresh and must join fingerprint normalization.
+- Classification: executable fixtures in `test_reply_txt_file_button.py` (direct), `test_manual_polling_handler_outcome_coverage.py` (2), `test_sw04_sw05...` (1), `test_wp03...` (6); builder `refs=None` assertions in `test_keyboards.py` (5), `test_automatic_prompt_routing.py` (1), `test_remove_chat_forwarding_and_cancel.py` (1); intentional raw/missing negative in `test_reply_txt_file_button.py` (invalid id).
+- Design is unambiguous and reuses existing `refs`/`_consume_ref`/`callback_refs`; no schema/config/dependency/lifecycle change required.
+
+**Result / evidence:**
+- Production: `bot/keyboards.py` TXT issuance + per-button capacity; `bot/handlers.py` consumes `txt:` before auth/exchange/document; `bot/refresh.py` normalizes `txt:*`.
+- Tests: `tests/cb_refs.txt_payload`; keyboard issuance/capacity/64B; handler missing/expired/replay/RACED/owner/scope/raw/wrong-conversation/no-upstream; refresh counts 4/5 and fingerprint; AST proof all production builder calls pass `refs=`.
+- Inventory after: bot 5 lines/3 files; tests 42 lines/8 files. No raw fixture reaches `send_reply_txt` except intentional fail-closed negatives.
+- Verification: focused **282 passed** (21.61s) · adjacent **378 passed** (37.78s) · full safe suite with exactly 20 Mini App/frontend ignores ⇒ **4350 passed, 0 failed, 0 skipped, 0 warnings** (336.74s) · collect **4350** · coverage **14181/16541 = 85.7324%** informational NOT COMPARABLE · pyflakes=0 · gates G1–G7 OK · diff-check=0 · node **272 passed** · bandit High severity=0 · pip-audit clean.
+- Final: staged=0 · modified=24 (cumulative) · untracked=4 reports · deleted=0 · ignored=11 · `shortstat=24 files, 1615+/157-` cumulative · no commits.
+- Limits: Python 3.13.15 only (3.11 UNVERIFIED) · no CI/E5 · `INDEPENDENT_REVIEW_BLOCKED` · no owner acceptance/E7 · no publication/E8.
+- Report: `docs/reviews/OHB2-PHASE1-DEF010-WP2E-TXT-REF-ISSUANCE-AND-MIGRATION-20261202.md`.
+
+- Report SHA-256: `ce4f4e5ffe4fd06365a85fe9846ccebff5e8f680592251ef9f95f548527dce1d`

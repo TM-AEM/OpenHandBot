@@ -33,6 +33,7 @@ from bot import update_outcomes as uo
 from bot.errors import ApiError, OperationalApiFailure
 from bot.polling import TelegramPoller
 
+from tests import cb_refs
 from tests.test_handlers import _cb_update, _ctx_with
 from tests.test_stage2_custom_polling import _callback, _text, _with_started_app
 from tests.test_duplicate_update_dispatch import OWNER_ID
@@ -85,6 +86,14 @@ def _update(update_id, data):
     update = _cb_update(OWNER_ID, data)
     update.update_id = update_id
     return update
+
+
+def _payload(ctx, data):
+    if data.startswith("copy:"):
+        return cb_refs.copy_payload(ctx.bot_data["db"], data.split(":", 1)[1], OWNER_ID)
+    if data.startswith("full:"):
+        return cb_refs.full_payload(ctx.bot_data["db"], data.split(":", 1)[1], OWNER_ID)
+    return data
 
 
 class _FailingEditQuery:
@@ -179,7 +188,7 @@ def test_copy_missing_or_deleted_records_eligible_ignored(tmp_path, deleted):
     db = ctx.bot_data["db"]
     if deleted:
         db.delete_conversation("c1", "2026-01-01T00:00:00+00:00")
-    asyncio.run(h.copy_reply(_update(1100, "copy:c1"), ctx))
+    asyncio.run(h.copy_reply(_update(1100, _payload(ctx, "copy:c1")), ctx))
     assert db.update_outcome(1100) == uo.EXPLICITLY_IGNORED
     assert db.is_update_acknowledgment_eligible(1100) is True
     db.close()
@@ -187,7 +196,7 @@ def test_copy_missing_or_deleted_records_eligible_ignored(tmp_path, deleted):
 
 def test_copy_unauthorized_records_eligible_ignored(tmp_path):
     ctx = _ctx_with(tmp_path, _AuthClient(owner="someone-else"))
-    asyncio.run(h.copy_reply(_update(1101, "copy:c1"), ctx))
+    asyncio.run(h.copy_reply(_update(1101, _payload(ctx, "copy:c1")), ctx))
     db = ctx.bot_data["db"]
     assert db.update_outcome(1101) == uo.EXPLICITLY_IGNORED
     assert db.is_update_acknowledgment_eligible(1101) is True
@@ -203,7 +212,7 @@ def test_full_missing_or_deleted_records_eligible_ignored(tmp_path, deleted):
     db = ctx.bot_data["db"]
     if deleted:
         db.delete_conversation("c1", "2026-01-01T00:00:00+00:00")
-    asyncio.run(h.full_reply(_update(1200, "full:c1"), ctx))
+    asyncio.run(h.full_reply(_update(1200, _payload(ctx, "full:c1")), ctx))
     assert db.update_outcome(1200) == uo.EXPLICITLY_IGNORED
     assert db.is_update_acknowledgment_eligible(1200) is True
     db.close()
@@ -211,7 +220,7 @@ def test_full_missing_or_deleted_records_eligible_ignored(tmp_path, deleted):
 
 def test_full_unauthorized_records_eligible_ignored(tmp_path):
     ctx = _ctx_with(tmp_path, _AuthClient(owner="someone-else"))
-    asyncio.run(h.full_reply(_update(1201, "full:c1"), ctx))
+    asyncio.run(h.full_reply(_update(1201, _payload(ctx, "full:c1")), ctx))
     db = ctx.bot_data["db"]
     assert db.update_outcome(1201) == uo.EXPLICITLY_IGNORED
     assert db.is_update_acknowledgment_eligible(1201) is True
@@ -232,7 +241,7 @@ def test_open_success_still_eligible(tmp_path):
 
 def test_copy_success_still_eligible(tmp_path):
     ctx = _ctx_with(tmp_path, _AuthClient(reply="ردي"))
-    asyncio.run(h.copy_reply(_update(1302, "copy:c1"), ctx))
+    asyncio.run(h.copy_reply(_update(1302, _payload(ctx, "copy:c1")), ctx))
     db = ctx.bot_data["db"]
     assert db.update_outcome(1302) == uo.EXPLICITLY_IGNORED
     assert db.is_update_acknowledgment_eligible(1302) is True
@@ -241,7 +250,7 @@ def test_copy_success_still_eligible(tmp_path):
 
 def test_full_success_still_eligible(tmp_path):
     ctx = _ctx_with(tmp_path, _AuthClient(reply="ردي"))
-    asyncio.run(h.full_reply(_update(1303, "full:c1"), ctx))
+    asyncio.run(h.full_reply(_update(1303, _payload(ctx, "full:c1")), ctx))
     db = ctx.bot_data["db"]
     assert db.update_outcome(1303) == uo.EXPLICITLY_IGNORED
     assert db.is_update_acknowledgment_eligible(1303) is True
@@ -250,7 +259,7 @@ def test_full_success_still_eligible(tmp_path):
 
 def test_copy_no_reply_still_eligible(tmp_path):
     ctx = _ctx_with(tmp_path, _AuthClient(reply=None))
-    asyncio.run(h.copy_reply(_update(1304, "copy:c1"), ctx))
+    asyncio.run(h.copy_reply(_update(1304, _payload(ctx, "copy:c1")), ctx))
     db = ctx.bot_data["db"]
     assert db.update_outcome(1304) == uo.EXPLICITLY_IGNORED
     assert db.is_update_acknowledgment_eligible(1304) is True
@@ -272,7 +281,7 @@ def test_copy_no_reply_still_eligible(tmp_path):
 def test_operational_upstream_error_propagates_not_ignored(tmp_path, handler, data):
     ctx = _ctx_with(tmp_path, _AuthClient(open_error=ApiError("server", 500)))
     with pytest.raises(OperationalApiFailure):
-        asyncio.run(handler(_update(1400, data), ctx))
+        asyncio.run(handler(_update(1400, _payload(ctx, data)), ctx))
     db = ctx.bot_data["db"]
     # لسه بلا نتيجة مؤهّلة (الفشل التشغيلي مايتسجّلش «تجاهل» ولا «نجاح»).
     assert db.update_outcome(1400) != uo.EXPLICITLY_IGNORED
@@ -292,7 +301,7 @@ def test_operational_upstream_error_propagates_not_ignored(tmp_path, handler, da
 def test_expected_4xx_rejection_records_ignored(tmp_path, handler, data):
     """رفض 4xx متوقّع (404) ⇒ نتيجة صريحة مؤهّلة (مفيش رفع)."""
     ctx = _ctx_with(tmp_path, _AuthClient(open_error=ApiError("reject 404", 404)))
-    asyncio.run(handler(_update(1401, data), ctx))
+    asyncio.run(handler(_update(1401, _payload(ctx, data)), ctx))
     db = ctx.bot_data["db"]
     assert db.update_outcome(1401) == uo.EXPLICITLY_IGNORED
     assert db.is_update_acknowledgment_eligible(1401) is True
@@ -306,7 +315,7 @@ def test_terminal_rejection_marks_update_processed(tmp_path):
     """بعد تسجيل `explicitly_ignored`، التحديث «معالَج» ⇒ إعادة تسليمه تُتخطّى (ديدَب)."""
     ctx = _ctx_with(tmp_path, _AuthClient(conv=None))
     db = ctx.bot_data["db"]
-    asyncio.run(h.copy_reply(_update(1500, "copy:c1"), ctx))
+    asyncio.run(h.copy_reply(_update(1500, _payload(ctx, "copy:c1")), ctx))
     assert db.update_outcome(1500) == uo.EXPLICITLY_IGNORED
     assert db.update_is_processed(1500) is True
     db.close()
@@ -325,13 +334,17 @@ def test_e2e_terminal_rejection_advances_boundary_and_offset(tmp_path, monkeypat
         db = app.bot_data["db"]
         poller = TelegramPoller(app, db)
 
-        blocked = await poller.process_updates([_callback(app, 2001, "copy:c1")])
+        blocked = await poller.process_updates(
+            [_callback(app, 2001, cb_refs.copy_payload(db, "c1", OWNER_ID))]
+        )
         assert blocked == 2001
         assert db.update_outcome(2001) == uo.EXPLICITLY_IGNORED
         assert db.is_update_acknowledgment_eligible(2001) is True
         assert poller._next_offset == 2002  # الـ offset اتقدّم
 
-        nxt = await poller.process_updates([_callback(app, 2002, "copy:c1")])
+        nxt = await poller.process_updates(
+            [_callback(app, 2002, cb_refs.copy_payload(db, "c1", OWNER_ID))]
+        )
         assert nxt == 2002
         assert poller._next_offset == 2003
 
@@ -360,7 +373,9 @@ def test_e2e_no_outcome_would_stall_boundary(tmp_path, monkeypatch):
         group0[idx] = TypeHandler(Update, noop, strict=False)
 
         poller = TelegramPoller(app, db)
-        boundary = await poller.process_updates([_callback(app, 2101, "copy:c1")])
+        boundary = await poller.process_updates(
+            [_callback(app, 2101, cb_refs.copy_payload(db, "c1", OWNER_ID))]
+        )
         assert boundary is None
         assert poller._next_offset is None
         # مفيش نتيجة مؤهّلة ⇒ الحلقة تسجّل `partial_or_unknown` (غير مؤهّل) ⇒ حجب fail-closed.
@@ -392,7 +407,10 @@ def test_e2e_unresolved_earlier_update_still_blocks_boundary(tmp_path, monkeypat
 
         poller = TelegramPoller(app, db)
         boundary = await poller.process_updates(
-            [_text(app, 2201), _callback(app, 2202, "copy:c1")]
+            [
+                _text(app, 2201),
+                _callback(app, 2202, cb_refs.copy_payload(db, "c1", OWNER_ID)),
+            ]
         )
         assert boundary is None  # أول تحديث غير مؤهّل ⇒ مفيش إقرار
         assert poller._next_offset is None

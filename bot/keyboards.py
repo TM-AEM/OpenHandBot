@@ -1,9 +1,12 @@
 """أزرار inline للبوت."""
 from __future__ import annotations
 
+from typing import Callable
+
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from . import features
+from .callback_refs import CallbackRefCapacityExhausted
 from .messages import get_status, state_label
 
 CALLBACK_DATA_LIMIT = 64  # حد تيليجرام بالبايت
@@ -219,6 +222,7 @@ def conversation_actions(
     reply_cut: bool = False,
     mini_app_url: str = "",
     files_cb: str | None = None,
+    refs: Callable[[str], str] | None = None,
 ) -> InlineKeyboardMarkup:
     # OHB2-F05: معرّف مش هيدخل في 64 بايت ⇒ لوحة بديلة بمعرّفات ثابتة، والنص البديل
     # (`long_id_fallback_text`) بيتعرض من المستدعي. مفيش اقتطاع ولا زر بيضيع بصمت.
@@ -235,25 +239,78 @@ def conversation_actions(
     # TASK 55 (المرحلة B): صف النسخ فوق كل حاجة لو فيه رد. الافتراضي (has_reply=False)
     # بيسيب الشكل القديم بالظبط عشان الاستدعاءات والاختبارات القديمة ما تتكسرش.
     if has_reply:
-        copy_row = [_btn(COPY_REPLY, callback_data=f"copy:{conversation_id}")]
+        copy_row: list[InlineKeyboardButton] = []
+        if refs is None:
+            copy_cb: str | None = f"copy:{conversation_id}"
+        else:
+            try:
+                copy_cb = f"copy:{refs('copy')}"
+            except CallbackRefCapacityExhausted:
+                copy_cb = None
+        if copy_cb is not None:
+            copy_row.append(_btn(COPY_REPLY, callback_data=copy_cb))
         if reply_cut:
-            copy_row.append(_btn(FULL_REPLY, callback_data=f"full:{conversation_id}"))
-        rows.append(copy_row)
+            full_cb: str | None
+            if refs is None:
+                full_cb = f"full:{conversation_id}"
+            else:
+                try:
+                    full_cb = f"full:{refs('full')}"
+                except CallbackRefCapacityExhausted:
+                    full_cb = None
+            if full_cb is not None:
+                copy_row.append(_btn(FULL_REPLY, callback_data=full_cb))
+        if copy_row:
+            rows.append(copy_row)
         # OHB2-BOT-REPLY-TXT-FILE-BUTTON: زر منفصل تمامًا (callback مختلف) لتنزيل الرد
         # الكامل كملف .txt. لو الـ Mini App متاح، نضيف رابط النسخ المباشر للحافظة جنبه.
-        txt_row = [_btn(TXT_REPLY, callback_data=f"txt:{conversation_id}")]
+        txt_row: list[InlineKeyboardButton] = []
+        if refs is None:
+            txt_cb: str | None = f"txt:{conversation_id}"
+        else:
+            try:
+                txt_cb = f"txt:{refs('txt')}"
+            except CallbackRefCapacityExhausted:
+                txt_cb = None
+        if txt_cb is not None:
+            txt_row.append(_btn(TXT_REPLY, callback_data=txt_cb))
         if mini_app_url:
             txt_row.append(InlineKeyboardButton(COPY_MINI_APP, web_app={"url": mini_app_url}))
-        rows.append(txt_row)
+        if txt_row:
+            rows.append(txt_row)
     extra: list[InlineKeyboardButton] = []
     if not features.is_hidden("files"):
         extra.append(_btn(FILES, callback_data=files_cb or f"files:{conversation_id}:0"))
     if not features.is_hidden("cost"):
-        extra.append(_btn(COST, callback_data=f"cost:{conversation_id}"))
-    if extra:
-        rows.append([_btn(STATUS, callback_data=f"status:{conversation_id}"), *extra])
+        cost_cb: str | None
+        if refs is None:
+            cost_cb = f"cost:{conversation_id}"
+        else:
+            try:
+                cost_cb = f"cost:{refs('cost')}"
+            except CallbackRefCapacityExhausted:
+                cost_cb = None
+        if cost_cb is not None:
+            extra.append(_btn(COST, callback_data=cost_cb))
+    # OHB2-DEF-010/WP-2: when an issuer is supplied the status, cost, copy, full,
+    # and txt payloads carry single-use references, never raw conversation ids.
+    # Capacity exhaustion is fail-closed per button: omit only the affected action.
+    status_cb: str | None
+    if refs is None:
+        status_cb = f"status:{conversation_id}"
     else:
-        rows.append([_btn(STATUS, callback_data=f"status:{conversation_id}")])
+        try:
+            status_cb = f"status:{refs('status')}"
+        except CallbackRefCapacityExhausted:
+            status_cb = None
+    if status_cb is not None:
+        status_button = _btn(STATUS, callback_data=status_cb)
+        if extra:
+            rows.append([status_button, *extra])
+        else:
+            rows.append([status_button])
+    elif extra:
+        rows.append(extra)
     if not features.is_hidden("followups"):
         rows.append([toggle])
     rows.append([_btn(BACK, callback_data="list:0")])

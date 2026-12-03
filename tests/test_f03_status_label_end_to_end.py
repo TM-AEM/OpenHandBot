@@ -12,15 +12,28 @@
 """
 import asyncio
 
+import pytest
+
 import bot.handlers as h
+from tests import cb_refs
 from tests.test_handlers import DetailClient, _cb_update, _ctx_with
 
 
-def test_show_status_absent_execution_status_shows_arabic_unknown(tmp_path):
+@pytest.fixture
+def status_payload():
+    """F-03 fixture: real status reference bound to the live test database."""
+
+    def build(ctx, cid: str = "c1", user_id: int = 1) -> str:
+        return cb_refs.status_payload(ctx.bot_data["db"], cid, user_id)
+
+    return build
+
+
+def test_show_status_absent_execution_status_shows_arabic_unknown(tmp_path, status_payload):
     """محادثة بلا `execution_status` ⇒ «الحالة: غير معروف» (مش «unknown» الخام)."""
     client = DetailClient({"id": "c1", "title": "شات"})  # مفيش execution_status خالص
     ctx = _ctx_with(tmp_path, client)
-    update = _cb_update(1, "status:c1")
+    update = _cb_update(1, status_payload(ctx))
 
     asyncio.run(h.show_status(update, ctx))
 
@@ -29,11 +42,11 @@ def test_show_status_absent_execution_status_shows_arabic_unknown(tmp_path):
     assert "unknown" not in text
 
 
-def test_show_status_normalizes_uppercase_status(tmp_path):
+def test_show_status_normalizes_uppercase_status(tmp_path, status_payload):
     """`execution_status` بحروف كبيرة ⇒ تسمية عربية معيارية (مش النص الخام)."""
     client = DetailClient({"id": "c1", "title": "شات", "execution_status": "FINISHED"})
     ctx = _ctx_with(tmp_path, client)
-    update = _cb_update(1, "status:c1")
+    update = _cb_update(1, status_payload(ctx))
 
     asyncio.run(h.show_status(update, ctx))
 
@@ -42,13 +55,13 @@ def test_show_status_normalizes_uppercase_status(tmp_path):
     assert "FINISHED" not in text
 
 
-def test_show_status_sandbox_error_overrides_execution_status(tmp_path):
+def test_show_status_sandbox_error_overrides_execution_status(tmp_path, status_payload):
     """`sandbox_status=ERROR` يتفوّق على `execution_status` ⇒ «الحالة: خطأ بيئة»."""
     client = DetailClient(
         {"id": "c1", "title": "شات", "execution_status": "running", "sandbox_status": "ERROR"}
     )
     ctx = _ctx_with(tmp_path, client)
-    update = _cb_update(1, "status:c1")
+    update = _cb_update(1, status_payload(ctx))
 
     asyncio.run(h.show_status(update, ctx))
 

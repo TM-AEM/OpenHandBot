@@ -37,6 +37,7 @@ from bot.files import (  # noqa: E402
 )
 from bot.openhands_client import OpenHandsClient  # noqa: E402
 from bot.web import build_web_app  # noqa: E402
+from tests import cb_refs  # noqa: E402
 from tests._miniapp_helpers import BOT_TOKEN, make_init_data  # noqa: E402
 from tests.test_handlers import (  # noqa: E402
     CONV55,
@@ -79,6 +80,18 @@ class IdentityMissingClient(ExchangeClient):
         return {}
 
 
+def _expand(ctx, data):
+    if data == "status":
+        return cb_refs.status_payload(ctx.bot_data["db"], "A", 1)
+    if data.startswith("cost:"):
+        return cb_refs.cost_payload(ctx.bot_data["db"], data.split(":", 1)[1], 1)
+    if data.startswith("copy:"):
+        return cb_refs.copy_payload(ctx.bot_data["db"], data.split(":", 1)[1], 1)
+    if data.startswith("txt:"):
+        return cb_refs.txt_payload(ctx.bot_data["db"], data.split(":", 1)[1], 1)
+    return data
+
+
 def _run(handler, data, client):
     """يشغّل handler كولباك ويرجّع `(ctx, q, exc)`.
 
@@ -89,7 +102,7 @@ def _run(handler, data, client):
     """
     ctx = make_context(1, pathlib.Path(_tmpdir()), client=client)
     ctx.bot = RecBot()
-    q = CQ(data)
+    q = CQ(_expand(ctx, data))
     exc = None
     try:
         asyncio.run(handler(_t55_cb_update(q), ctx))
@@ -173,7 +186,7 @@ def test_bot_open_identity_upstream_sets_no_awaiting_route(tmp_path):
 # (اسم، الـ handler، بيانات الكولباك) — كلهم بيمرّوا من `_authorized_conversation`.
 _CALLERS = [
     ("open", h.open_conversation, "open:A"),
-    ("status", h.show_status, "status:A"),
+    ("status", h.show_status, "status"),
     ("cost", h.show_cost, "cost:A"),
     ("copy", h.copy_reply, "copy:A"),
     ("txt", h.send_reply_txt, "txt:A"),
@@ -379,13 +392,13 @@ def _status_ctx(tmp_path, client):
 
 @pytest.mark.parametrize(
     "name, handler, data",
-    [("status", h.show_status, "status:A"), ("cost", h.show_cost, "cost:A")],
+    [("status", h.show_status, "status"), ("cost", h.show_cost, "cost:A")],
     ids=["status", "cost"],
 )
 def test_affected_caller_failed_delivery_logs_and_no_crash(name, handler, data, tmp_path, caplog):
     """فشل تعديل/إرسال ⇒ المعالج مايرميش، ويسجّل تحذير SW-05 صريح."""
     ctx = _status_ctx(tmp_path, ExchangeClient(CONV55))
-    q = CQ(data)
+    q = CQ(_expand(ctx, data))
     q.edit_message_text = _raise_edit_failure  # تعديل يفشل (رسالة قديمة)
     with caplog.at_level(logging.WARNING):
         asyncio.run(handler(_t55_cb_update(q), ctx))  # مايرميش
@@ -397,14 +410,14 @@ def test_affected_caller_failed_delivery_logs_and_no_crash(name, handler, data, 
 
 @pytest.mark.parametrize(
     "name, handler, data",
-    [("status", h.show_status, "status:A"), ("cost", h.show_cost, "cost:A")],
+    [("status", h.show_status, "status"), ("cost", h.show_cost, "cost:A")],
     ids=["status", "cost"],
 )
 def test_affected_caller_success_unchanged(name, handler, data, tmp_path, caplog):
     """المسار الناجح زي ما هو: تعديل ناجح، مفيش لوج فشل، والماركب صح."""
     ctx = make_context(1, tmp_path, client=ExchangeClient(CONV55))
     ctx.bot = RecBot()
-    q = CQ(data)
+    q = CQ(_expand(ctx, data))
     with caplog.at_level(logging.WARNING):
         asyncio.run(handler(_t55_cb_update(q), ctx))
     assert q.edits, f"{name}: العرض الناجح لازم يعدّل الرسالة"

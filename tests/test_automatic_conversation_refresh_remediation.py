@@ -17,6 +17,7 @@ from bot.refresh import (
     ConversationRefreshWorker,
     REFRESH_MAX_CONCURRENT,
 )
+from tests import cb_refs
 from tests.test_automatic_conversation_refresh import (
     CID,
     OWNER_ID,
@@ -111,7 +112,7 @@ def test_navigation_supersedes_claimed_target_delete_and_menu(tmp_path):
     for handler, data in (
         (h.delete_conversation_prompt, f"delete:{CID}"),
         (h.show_menu, "menu"),
-        (h.show_status, f"status:{CID}"),
+        (h.show_status, "status"),
         (h.show_cost, f"cost:{CID}"),
         (h.list_files, f"files:{CID}:0"),
         (h.list_conversations, "list:0"),
@@ -123,6 +124,10 @@ def test_navigation_supersedes_claimed_target_delete_and_menu(tmp_path):
         case_dir.mkdir()
         db, service = make_service(case_dir, client=client, bot=bot, clock=clock)
         target = _due_target(service)
+        if data == "status":
+            data = cb_refs.status_payload(db, CID, OWNER_ID)
+        elif data.startswith("cost:"):
+            data = cb_refs.cost_payload(db, CID, OWNER_ID)
         q = FakeQ(data)
         update = _update(q)
         ctx = _ctx(db, service, client, bot)

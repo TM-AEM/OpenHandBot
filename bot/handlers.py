@@ -11,6 +11,7 @@ import re
 import sqlite3
 import time
 from datetime import datetime, timezone
+from typing import Callable
 from urllib.parse import urlsplit
 
 import httpx
@@ -26,6 +27,7 @@ from telegram.error import (
 )
 from telegram.ext import ApplicationHandlerStop, ContextTypes
 
+from . import callback_refs
 from . import keyboards as kb
 from . import outbox
 from . import deletion
@@ -80,6 +82,10 @@ FILES_PAGE_SIZE = 10
 EXCHANGE_TTL = 45.0
 EXCHANGE_CACHE_MAX = 20
 LIST_TTL = 45.0
+
+# OHB2-DEF-010/WP-2A: stale-menu and denial copy for consumed callback references.
+_STATUS_REF_EXPIRED = "الزر ده قديم. ابعت /start وافتح الشات من جديد."
+_STATUS_REF_DENIED = "مش مسموح."
 
 
 def _allowed(update: Update, config) -> bool:
@@ -307,8 +313,71 @@ def _files_open_cb(context: ContextTypes.DEFAULT_TYPE, conversation_id: str) -> 
     return f"fbo:{_browser_cache(context).token_for(conversation_id)}"
 
 
+def _ref_issuer(
+    context: ContextTypes.DEFAULT_TYPE, conversation_id: str, telegram_id: int
+) -> Callable[[str], str]:
+    """Return a keyboard ref issuer bound to the live DB and the actual Telegram owner."""
+    db = context.bot_data["db"]
+
+    def issue(scope: str) -> str:
+        return db.issue_callback_ref(conversation_id, telegram_id, scope)
+
+    return issue
+
+
+def _callback_token(data: object, scope: str) -> str | None:
+    prefix = f"{scope}:"
+    if not isinstance(data, str) or not data.startswith(prefix):
+        return None
+    token = data[len(prefix):]
+    return token or None
+
+
+async def _consume_ref(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, scope: str
+) -> dict | None:
+    """Resolve and consume a callback reference before authorization (§6.2).
+
+    Returns the bound row on success. Every other outcome returns None after showing
+    the established denial/stale message and recording the durable outcome.
+    """
+    q = update.callback_query
+    token = _callback_token(getattr(q, "data", None), scope)
+    if token is None:
+        await _safe_edit(q, _STATUS_REF_EXPIRED)
+        mark_explicitly_ignored(update, context)
+        return None
+    db = context.bot_data["db"]
+    db._conn.execute("BEGIN IMMEDIATE")
+    try:
+        row, result = db.consume_callback_ref_nocommit(
+            token,
+            telegram_id=update.effective_user.id,
+            action_scope=scope,
+            now=time.time(),
+        )
+        db._conn.commit()
+    except BaseException:
+        db._conn.rollback()
+        raise
+    if result == callback_refs.OK:
+        return row
+    if result in (callback_refs.OWNER, callback_refs.SCOPE):
+        await _safe_edit(q, _STATUS_REF_DENIED)
+        _authorization_ignored(update, context)
+        return None
+    await _safe_edit(q, _STATUS_REF_EXPIRED)
+    mark_explicitly_ignored(update, context)
+    return None
+
+
 def _conversation_actions_or_files(
-    context: ContextTypes.DEFAULT_TYPE, conversation_id: str, *, files_cb: str, **kwargs
+    context: ContextTypes.DEFAULT_TYPE,
+    conversation_id: str,
+    *,
+    files_cb: str,
+    telegram_id: int,
+    **kwargs,
 ):
     """لوحة الشات الكاملة، أو لوحة ملفات مختصرة لو معرّف الشات الطويل كسر حد 64 بايت.
 
@@ -321,7 +390,12 @@ def _conversation_actions_or_files(
     if not kb.conversation_callbacks_fit(conversation_id):
         return kb.files_only_menu(files_cb)
     try:
-        return kb.conversation_actions(conversation_id, files_cb=files_cb, **kwargs)
+        return kb.conversation_actions(
+            conversation_id,
+            files_cb=files_cb,
+            refs=_ref_issuer(context, conversation_id, telegram_id),
+            **kwargs,
+        )
     except ValueError:
         return kb.files_only_menu(files_cb)
 
@@ -1470,6 +1544,7 @@ async def _open_conversation_view(
         reply_cut=reply_cut,
         mini_app_url=_mini_app_url(context),
         files_cb=_files_open_cb(context, conversation_id),
+        refs=_ref_issuer(context, conversation_id, update.effective_user.id),
     )
     # نحفظ آخر شات مفتوح/مختار بعد ما العرض يظهر فعلاً، عشان فشل العرض ما يغيّرش الهدف.
     # لا نُنشئ حالة `route` (توجيه تلقائي خاص بالشات) بعد إزالة هذه الميزة؛ نمسح أي
@@ -1537,7 +1612,12 @@ async def copy_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         # OHB2-MANUAL-POLLING-HANDLER-OUTCOME: رفض تفويض مقصود ⇒ نتيجة صريحة.
         _authorization_ignored(update, context)
         return
-    conversation_id = q.data.split(":", 1)[1]
+    # OHB2-DEF-010/WP-2C: resolve + consume the single-use copy reference before
+    # any authorization helper, so an unresolved token never reaches the remote API.
+    ref = await _consume_ref(update, context, "copy")
+    if ref is None:
+        return
+    conversation_id = ref["conversation_id"]
     chat_id = q.message.chat_id
     # OHB2-09-06: تفويض ملكية الشات قبل قراءة آخر تبادل (نفس عقد FileService).
     _conv, status, message, auth_exc = await _authorized_conversation_status(
@@ -1594,7 +1674,10 @@ async def full_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         # OHB2-MANUAL-POLLING-HANDLER-OUTCOME: رفض تفويض مقصود ⇒ نتيجة صريحة.
         _authorization_ignored(update, context)
         return
-    conversation_id = q.data.split(":", 1)[1]
+    ref = await _consume_ref(update, context, "full")
+    if ref is None:
+        return
+    conversation_id = ref["conversation_id"]
     chat_id = q.message.chat_id
     # OHB2-09-06: تفويض ملكية الشات قبل قراءة آخر تبادل (نفس عقد FileService).
     _conv, status, message, auth_exc = await _authorized_conversation_status(
@@ -1743,7 +1826,10 @@ async def send_reply_txt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         # OHB2-MANUAL-POLLING-HANDLER-OUTCOME: رفض تفويض مقصود ⇒ نتيجة صريحة.
         _authorization_ignored(update, context)
         return
-    conversation_id = q.data.split(":", 1)[1]
+    ref = await _consume_ref(update, context, "txt")
+    if ref is None:
+        return
+    conversation_id = ref["conversation_id"]
     chat_id = q.message.chat_id
     # OHB2-WP-03 (DEF-004): مسار التفويض المفصّل عشان نفرّق الفشل التشغيلي (ينتشر) عن
     # الرفض المتوقّع (يرجع عادي)، بدل ما نبلع 5xx/429 كتجاهل.
@@ -1885,7 +1971,10 @@ async def watch_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE)
         q,
         "تمام، الشات اتضاف للمتابعة ✅",
         reply_markup=kb.conversation_actions(
-            conversation_id, True, files_cb=_files_open_cb(context, conversation_id)
+            conversation_id,
+            True,
+            files_cb=_files_open_cb(context, conversation_id),
+            refs=_ref_issuer(context, conversation_id, update.effective_user.id),
         ),
     )
 
@@ -2040,7 +2129,12 @@ async def show_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         # OHB2-MANUAL-POLLING-HANDLER-OUTCOME: رفض تفويض مقصود ⇒ نتيجة صريحة.
         _authorization_ignored(update, context)
         return
-    conversation_id = q.data.split(":", 1)[1]
+    # OHB2-DEF-010/WP-2A: resolve + consume the single-use reference before any
+    # authorization helper, so an unresolved token never reaches the remote API.
+    ref = await _consume_ref(update, context, "status")
+    if ref is None:
+        return
+    conversation_id = ref["conversation_id"]
     # OHB2-09-06: تفويض الشات عبر نفس عقد FileService (ملكية + فشل مغلق) قبل أي عرض.
     # OHB2-STAGE4-F1: نستخدم المسار المفصّل عشان نفرّق بين **فشل تشغيلي** (5xx/429/مهلة/
     # انقطاع) و**رفض نهائي مؤكّد** (مش موجود/متشاهد/غير مصرّح). قبل كده كان الاتنين
@@ -2073,7 +2167,9 @@ async def show_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not await _edit_or_send(
         q, "\n".join(lines), q.message.chat_id, context.bot,
         reply_markup=kb.conversation_actions(
-            conversation_id, files_cb=_files_open_cb(context, conversation_id)
+            conversation_id,
+            files_cb=_files_open_cb(context, conversation_id),
+            refs=_ref_issuer(context, conversation_id, update.effective_user.id),
         ),
     ):
         log.warning("تعذّر عرض حالة الشات %s (فشل تعديل/إرسال تيليجرام).", conversation_id)
@@ -2094,7 +2190,12 @@ async def show_cost(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         # OHB2-MANUAL-POLLING-HANDLER-OUTCOME: رفض تفويض مقصود ⇒ نتيجة صريحة.
         _authorization_ignored(update, context)
         return
-    conversation_id = q.data.split(":", 1)[1]
+    # OHB2-DEF-010/WP-2B: resolve + consume the single-use cost reference before
+    # any authorization helper, so an unresolved token never reaches the remote API.
+    ref = await _consume_ref(update, context, "cost")
+    if ref is None:
+        return
+    conversation_id = ref["conversation_id"]
     # OHB2-09-A2-02: نفس عقد ملكية الشات قبل قراءة المقاييس (بدل get_conversations الخام).
     # OHB2-STAGE4-F1: نفس منطق show_status — مسار مفصّل للتفريق بين الفشل التشغيلي
     # (5xx/429/مهلة/انقطاع) والرفض النهائي المؤكّد (مش موجود/متشاهد/غير مصرّح).
@@ -2114,7 +2215,9 @@ async def show_cost(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await _edit_or_send(
         q, format_cost(conv.get("metrics")), q.message.chat_id, context.bot,
         reply_markup=kb.conversation_actions(
-            conversation_id, files_cb=_files_open_cb(context, conversation_id)
+            conversation_id,
+            files_cb=_files_open_cb(context, conversation_id),
+            refs=_ref_issuer(context, conversation_id, update.effective_user.id),
         ),
     ):
         log.warning("تعذّر عرض تكلفة الشات %s (فشل تعديل/إرسال تيليجرام).", conversation_id)
@@ -2161,7 +2264,10 @@ async def list_files(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             q,
             "ما فيهاش ملفات." + _long_id_note(conversation_id, mini_app_available=bool(_mini_app_url(context))),
             reply_markup=_conversation_actions_or_files(
-                context, conversation_id, files_cb=_files_open_cb(context, conversation_id)
+                context,
+                conversation_id,
+                files_cb=_files_open_cb(context, conversation_id),
+                telegram_id=update.effective_user.id,
             ),
         )
         mark_explicitly_ignored(update, context)
@@ -2341,7 +2447,10 @@ async def browse_open(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             q,
             "ما فيهاش ملفات." + _long_id_note(conversation_id, mini_app_available=bool(_mini_app_url(context))),
             reply_markup=_conversation_actions_or_files(
-                context, conversation_id, files_cb=f"fbo:{token}"
+                context,
+                conversation_id,
+                files_cb=f"fbo:{token}",
+                telegram_id=update.effective_user.id,
             ),
         )
         mark_explicitly_ignored(update, context)
@@ -2488,7 +2597,10 @@ async def browse_refresh(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             q,
             "ما فيهاش ملفات." + _long_id_note(state.conversation_id, mini_app_available=bool(_mini_app_url(context))),
             reply_markup=_conversation_actions_or_files(
-                context, state.conversation_id, files_cb=f"fbo:{token}"
+                context,
+                state.conversation_id,
+                files_cb=f"fbo:{token}",
+                telegram_id=update.effective_user.id,
             ),
         )
         mark_explicitly_ignored(update, context)
@@ -2574,7 +2686,10 @@ async def browse_back(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         q,
         "رجعت للشات." + _long_id_note(state.conversation_id, mini_app_available=bool(_mini_app_url(context))),
         reply_markup=_conversation_actions_or_files(
-            context, state.conversation_id, files_cb=f"fbo:{token}"
+            context,
+            state.conversation_id,
+            files_cb=f"fbo:{token}",
+            telegram_id=update.effective_user.id,
         ),
     )
     mark_explicitly_ignored(update, context)

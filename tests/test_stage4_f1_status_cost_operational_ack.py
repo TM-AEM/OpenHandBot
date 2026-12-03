@@ -32,6 +32,7 @@ from bot import update_outcomes as uo
 from bot.errors import ApiError
 from bot.polling import TelegramPoller
 
+from tests import cb_refs
 from tests.test_handlers import _cb_update, _ctx_with
 from tests.test_stage2_custom_polling import _callback, _with_started_app
 from tests.test_duplicate_update_dispatch import OWNER_ID
@@ -84,6 +85,14 @@ class _FailingEditQuery:
         raise BadRequest("message to edit not found")
 
 
+def _payload(db, data):
+    if data == "status":
+        return cb_refs.status_payload(db, "c1", OWNER_ID)
+    if data.startswith("cost:"):
+        return cb_refs.cost_payload(db, data.split(":", 1)[1], OWNER_ID)
+    return data
+
+
 def _update(update_id, data, *, failing_edit=False):
     if failing_edit:
         return SimpleNamespace(
@@ -121,7 +130,7 @@ _CONFIRMED_REJECTION = [
 @pytest.mark.parametrize("exc", _OPERATIONAL)
 def test_show_status_operational_failure_is_transient_not_eligible(tmp_path, exc):
     ctx = _ctx_with(tmp_path, _Client(open_error=exc))
-    update = _update(3001, "status:c1")
+    update = _update(3001, _payload(ctx.bot_data["db"], "status"))
     asyncio.run(h.show_status(update, ctx))
     db = ctx.bot_data["db"]
     # الرسالة اتعرّضت للمستخدم (مفيش رجوع صامت).
@@ -138,7 +147,7 @@ def test_show_status_operational_failure_is_transient_not_eligible(tmp_path, exc
 @pytest.mark.parametrize("exc", _OPERATIONAL)
 def test_show_cost_operational_failure_is_transient_not_eligible(tmp_path, exc):
     ctx = _ctx_with(tmp_path, _Client(open_error=exc))
-    update = _update(3101, "cost:c1")
+    update = _update(3101, _payload(ctx.bot_data["db"], "cost:c1"))
     asyncio.run(h.show_cost(update, ctx))
     db = ctx.bot_data["db"]
     assert update.callback_query.edits, "المستخدم لازم يشوف رسالة الفشل"
@@ -153,7 +162,7 @@ def test_show_cost_operational_failure_is_transient_not_eligible(tmp_path, exc):
 @pytest.mark.parametrize("exc", _CONFIRMED_REJECTION)
 def test_show_status_confirmed_rejection_is_ignored_eligible(tmp_path, exc):
     ctx = _ctx_with(tmp_path, _Client(open_error=exc))
-    update = _update(3201, "status:c1")
+    update = _update(3201, _payload(ctx.bot_data["db"], "status"))
     asyncio.run(h.show_status(update, ctx))
     db = ctx.bot_data["db"]
     assert db.update_outcome(3201) == uo.EXPLICITLY_IGNORED
@@ -164,7 +173,7 @@ def test_show_status_confirmed_rejection_is_ignored_eligible(tmp_path, exc):
 @pytest.mark.parametrize("exc", _CONFIRMED_REJECTION)
 def test_show_cost_confirmed_rejection_is_ignored_eligible(tmp_path, exc):
     ctx = _ctx_with(tmp_path, _Client(open_error=exc))
-    update = _update(3301, "cost:c1")
+    update = _update(3301, _payload(ctx.bot_data["db"], "cost:c1"))
     asyncio.run(h.show_cost(update, ctx))
     db = ctx.bot_data["db"]
     assert db.update_outcome(3301) == uo.EXPLICITLY_IGNORED
@@ -172,12 +181,12 @@ def test_show_cost_confirmed_rejection_is_ignored_eligible(tmp_path, exc):
     db.close()
 
 
-@pytest.mark.parametrize("handler,data", [(h.show_status, "status:c1"), (h.show_cost, "cost:c1")],
+@pytest.mark.parametrize("handler,data", [(h.show_status, "status"), (h.show_cost, "cost:c1")],
                          ids=["status", "cost"])
 def test_status_cost_not_found_is_ignored_eligible(tmp_path, handler, data):
     """`NOT_FOUND` (قايمة فاضية) ⇒ رفض نهائي مؤكّد ⇒ `explicitly_ignored` مؤهّل."""
     ctx = _ctx_with(tmp_path, _Client(conv=None))
-    update = _update(3401, data)
+    update = _update(3401, _payload(ctx.bot_data["db"], data))
     asyncio.run(handler(update, ctx))
     db = ctx.bot_data["db"]
     assert db.update_outcome(3401) == uo.EXPLICITLY_IGNORED
@@ -188,11 +197,11 @@ def test_status_cost_not_found_is_ignored_eligible(tmp_path, handler, data):
 # ============================================================================
 # 4) نجاح العرض ⇒ explicitly_ignored (مؤهّل) — السلوك القائم محفوظ
 # ============================================================================
-@pytest.mark.parametrize("handler,data", [(h.show_status, "status:c1"), (h.show_cost, "cost:c1")],
+@pytest.mark.parametrize("handler,data", [(h.show_status, "status"), (h.show_cost, "cost:c1")],
                          ids=["status", "cost"])
 def test_status_cost_success_is_ignored_eligible(tmp_path, handler, data):
     ctx = _ctx_with(tmp_path, _Client())
-    update = _update(3501, data)
+    update = _update(3501, _payload(ctx.bot_data["db"], data))
     asyncio.run(handler(update, ctx))
     db = ctx.bot_data["db"]
     assert db.update_outcome(3501) == uo.EXPLICITLY_IGNORED
@@ -203,11 +212,11 @@ def test_status_cost_success_is_ignored_eligible(tmp_path, handler, data):
 # ============================================================================
 # 5) فشل تسليم تيليجرام ⇒ failed_transient (غير مؤهّل) — السلوك القائم محفوظ
 # ============================================================================
-@pytest.mark.parametrize("handler,data", [(h.show_status, "status:c1"), (h.show_cost, "cost:c1")],
+@pytest.mark.parametrize("handler,data", [(h.show_status, "status"), (h.show_cost, "cost:c1")],
                          ids=["status", "cost"])
 def test_status_cost_delivery_failure_is_transient_not_eligible(tmp_path, handler, data):
     ctx = _ctx_with(tmp_path, _Client())
-    update = _update(3601, data, failing_edit=True)
+    update = _update(3601, _payload(ctx.bot_data["db"], data), failing_edit=True)
     asyncio.run(handler(update, ctx))
     db = ctx.bot_data["db"]
     assert db.update_outcome(3601) == uo.FAILED_TRANSIENT
@@ -218,7 +227,7 @@ def test_status_cost_delivery_failure_is_transient_not_eligible(tmp_path, handle
 # ============================================================================
 # 6) فشل تسجيل النتيجة ⇒ يرفع (ممنوع نجاح/تجاهل صامت)
 # ============================================================================
-@pytest.mark.parametrize("handler,data", [(h.show_status, "status:c1"), (h.show_cost, "cost:c1")],
+@pytest.mark.parametrize("handler,data", [(h.show_status, "status"), (h.show_cost, "cost:c1")],
                          ids=["status", "cost"])
 def test_status_cost_outcome_persistence_failure_propagates(tmp_path, monkeypatch, handler, data):
     """لو تعذّر تسجيل `failed_transient` (قاعدة معطوبة) ⇒ الاستثناء **ينتشر**،
@@ -232,7 +241,7 @@ def test_status_cost_outcome_persistence_failure_propagates(tmp_path, monkeypatc
         raise sqlite3.OperationalError("database is locked")
 
     monkeypatch.setattr(db, "mark_update_outcome", boom)
-    update = _update(3701, data)
+    update = _update(3701, _payload(ctx.bot_data["db"], data))
     with pytest.raises(sqlite3.OperationalError):
         asyncio.run(handler(update, ctx))
     # مفيش نتيجة مؤهّلة اتسجّلت.
@@ -243,7 +252,7 @@ def test_status_cost_outcome_persistence_failure_propagates(tmp_path, monkeypatc
 # ============================================================================
 # 7) end-to-end عبر حلقة الاستطلاع الحقيقية (TelegramPoller) — الحدّ والـ offset
 # ============================================================================
-@pytest.mark.parametrize("data,uid", [("status:c1", 4001), ("cost:c1", 4101)],
+@pytest.mark.parametrize("data,uid", [("status", 4001), ("cost:c1", 4101)],
                          ids=["status", "cost"])
 def test_e2e_operational_failure_blocks_boundary_and_offset(tmp_path, monkeypatch, data, uid):
     """فشل تشغيلي ⇒ `failed_transient` مُثبَّت ⇒ الحدّ None والـ offset مايتقدّمش،
@@ -270,8 +279,10 @@ def test_e2e_operational_failure_blocks_boundary_and_offset(tmp_path, monkeypatc
         db = app.bot_data["db"]
         poller = TelegramPoller(app, db)
 
+        first = _payload(db, data)
+        second = _payload(db, data)
         boundary = await poller.process_updates(
-            [_callback(app, uid, data), _callback(app, uid + 1, data)]
+            [_callback(app, uid, first), _callback(app, uid + 1, second)]
         )
         assert boundary is None  # أول تحديث غير مؤهّل ⇒ مفيش إقرار
         assert poller._next_offset is None  # الـ offset مااتقدّمش
@@ -291,7 +302,7 @@ def test_e2e_confirmed_rejection_advances_boundary(tmp_path, monkeypatch):
         db = app.bot_data["db"]
         poller = TelegramPoller(app, db)
 
-        boundary = await poller.process_updates([_callback(app, 4201, "status:c1")])
+        boundary = await poller.process_updates([_callback(app, 4201, _payload(db, "status"))])
         assert boundary == 4201
         assert poller._next_offset == 4202
         assert db.update_outcome(4201) == uo.EXPLICITLY_IGNORED
@@ -312,13 +323,15 @@ def test_e2e_recovery_after_operational_failure(tmp_path, monkeypatch):
         db = app.bot_data["db"]
         poller = TelegramPoller(app, db)
 
-        assert await poller.process_updates([_callback(app, 4301, "status:c1")]) is None
+        first = _payload(db, "status")
+        assert await poller.process_updates([_callback(app, 4301, first)]) is None
         assert poller._next_offset is None
         assert db.update_is_processed(4301) is False  # الفشل مايسجّلش «معالَج» ⇒ إعادة التسليم تنفّذ
 
         # «التعافي»: العميل بقى سليم ⇒ إعادة تسليم نفس التحديث تنفّذ وتنجح.
         app.bot_data["client"] = _Client()
-        boundary = await poller.process_updates([_callback(app, 4301, "status:c1")])
+        second = _payload(db, "status")
+        boundary = await poller.process_updates([_callback(app, 4301, second)])
         assert boundary == 4301
         assert poller._next_offset == 4302
         assert db.update_outcome(4301) == uo.EXPLICITLY_IGNORED
@@ -335,12 +348,12 @@ def test_e2e_recovery_after_operational_failure(tmp_path, monkeypatch):
 # ولا تقدّم حدّ/offset). النتيجة المُخزّنة نفسها مش الثابت: في نداء الـ handler مباشرة
 # بتبقى `None`؛ عبر حلقة الاستطلاع الحقيقية معالج الأخطاء بيسجّل `failed_permanent`.
 # الاتنين **غير مؤهّلين** — وبنأكّد على الأهم (عدم الأهلية + عدم `explicitly_ignored`).
-@pytest.mark.parametrize("handler,data", [(h.show_status, "status:c1"), (h.show_cost, "cost:c1")],
+@pytest.mark.parametrize("handler,data", [(h.show_status, "status"), (h.show_cost, "cost:c1")],
                          ids=["status", "cost"])
 def test_status_cost_operational_failure_with_error_delivery_failure(tmp_path, handler, data):
     """فشل تشغيلي + فشل تسليم رسالة الخطأ ⇒ **مفيش** `explicitly_ignored`، وغير مؤهّل."""
     ctx = _ctx_with(tmp_path, _Client(open_error=ApiError("internal", 500)))
-    update = _update(3801, data, failing_edit=True)
+    update = _update(3801, _payload(ctx.bot_data["db"], data), failing_edit=True)
     # `_safe_edit` بيعيد رفع `BadRequest` (مفيش "not modified") ⇒ الاستثناء ينتشر.
     with pytest.raises(BadRequest):
         asyncio.run(handler(update, ctx))
@@ -363,7 +376,7 @@ def test_e2e_operational_failure_with_error_delivery_failure_blocks_boundary(tmp
         db = app.bot_data["db"]
         poller = TelegramPoller(app, db)
 
-        boundary = await poller.process_updates([_callback(app, 5101, "status:c1")])
+        boundary = await poller.process_updates([_callback(app, 5101, _payload(db, "status"))])
         assert boundary is None  # مفيش بادئة مؤهّلة
         assert poller._next_offset is None  # الـ offset مااتقدّمش
         assert db.update_outcome(5101) != uo.EXPLICITLY_IGNORED
@@ -406,12 +419,12 @@ def test_authorize_detailed_identity_upstream_preserves_exception():
 
 
 @pytest.mark.parametrize("exc", _OPERATIONAL)
-@pytest.mark.parametrize("handler,data", [(h.show_status, "status:c1"), (h.show_cost, "cost:c1")],
+@pytest.mark.parametrize("handler,data", [(h.show_status, "status"), (h.show_cost, "cost:c1")],
                          ids=["status", "cost"])
 def test_status_cost_identity_operational_failure_is_transient_not_eligible(tmp_path, handler, data, exc):
     """فشل `/users/me` التشغيلي (5xx/429/مهلة/انقطاع) ⇒ `failed_transient`، مش تجاهل."""
     ctx = _ctx_with(tmp_path, _IdentityFailClient(exc))
-    update = _update(3901, data)
+    update = _update(3901, _payload(ctx.bot_data["db"], data))
     asyncio.run(handler(update, ctx))
     db = ctx.bot_data["db"]
     assert db.update_outcome(3901) == uo.FAILED_TRANSIENT
@@ -427,7 +440,7 @@ def test_e2e_identity_operational_failure_blocks_boundary(tmp_path, monkeypatch)
         db = app.bot_data["db"]
         poller = TelegramPoller(app, db)
 
-        boundary = await poller.process_updates([_callback(app, 5201, "status:c1")])
+        boundary = await poller.process_updates([_callback(app, 5201, _payload(db, "status"))])
         assert boundary is None
         assert poller._next_offset is None
         assert db.update_outcome(5201) == uo.FAILED_TRANSIENT

@@ -209,7 +209,7 @@ def test_f05_normal_id_keeps_existing_buttons():
     markup = kb.conversation_actions("abc")
     data = [b.callback_data for row in markup.inline_keyboard for b in row]
     assert "open:abc" not in data  # المسار العادي مش فيه open
-    assert "status:abc" in data
+    assert any(d.startswith("status:") for d in data)
     assert "delete:abc" in data
 
 

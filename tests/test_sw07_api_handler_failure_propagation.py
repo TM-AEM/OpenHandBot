@@ -21,6 +21,7 @@ import pytest
 import bot.handlers as h
 from bot.errors import ApiError, OperationalApiFailure, ResponseTooLargeError
 
+from tests import cb_refs
 from tests.test_handlers import ExchangeClient, RecBot, make_context
 
 CONV = {"id": "A", "title": "شات A", "execution_status": "finished", "selected_repository": "o/r"}
@@ -184,7 +185,7 @@ def test_open_success_unchanged(tmp_path):
 @pytest.mark.parametrize("exc", [ApiError("server", 500), ApiError("انتهى الوقت")])
 def test_copy_reply_operational_failure_propagates(tmp_path, exc):
     ctx = _ctx(tmp_path, ExchangeClient(CONV, exchange_error=exc))
-    q = FakeQ("copy:A")
+    q = FakeQ(cb_refs.copy_payload(ctx.bot_data["db"], "A", 1))
     with pytest.raises(OperationalApiFailure):
         asyncio.run(h.copy_reply(_cb_update(q), ctx))
     # copy_reply بيبعت رسالة جديدة (مش تعديل) — لسه رسالة واحدة، مفيش ازدواج
@@ -194,7 +195,7 @@ def test_copy_reply_operational_failure_propagates(tmp_path, exc):
 
 def test_copy_reply_success_unchanged(tmp_path):
     ctx = _ctx(tmp_path, ExchangeClient(CONV, "ب", "رد قابل للنسخ"))
-    q = FakeQ("copy:A")
+    q = FakeQ(cb_refs.copy_payload(ctx.bot_data["db"], "A", 1))
     asyncio.run(h.copy_reply(_cb_update(q), ctx))  # مايرميش
     assert ctx.bot.messages  # رد قابل للنسخ
 
@@ -204,7 +205,7 @@ def test_copy_reply_success_unchanged(tmp_path):
 # --------------------------------------------------------------------------- #
 def test_full_reply_operational_failure_propagates(tmp_path):
     ctx = _ctx(tmp_path, ExchangeClient(CONV, exchange_error=ApiError("gateway", 503)))
-    q = FakeQ("full:A")
+    q = FakeQ(cb_refs.full_payload(ctx.bot_data["db"], "A", 1))
     with pytest.raises(OperationalApiFailure):
         asyncio.run(h.full_reply(_cb_update(q), ctx))
     assert ctx.bot.messages and ctx.bot.messages[0][0] == "gateway"
@@ -212,7 +213,7 @@ def test_full_reply_operational_failure_propagates(tmp_path):
 
 def test_full_reply_success_unchanged(tmp_path):
     ctx = _ctx(tmp_path, ExchangeClient(CONV, "ب", "رد" * 200))
-    q = FakeQ("full:A")
+    q = FakeQ(cb_refs.full_payload(ctx.bot_data["db"], "A", 1))
     asyncio.run(h.full_reply(_cb_update(q), ctx))  # مايرميش
     assert ctx.bot.messages  # الرد الكامل
 

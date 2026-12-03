@@ -17,6 +17,7 @@ import bot.sender as sender
 from bot import keyboards as kb
 from bot.db import Database
 from bot.sender import TXT_FILENAME, TextDocumentTooLargeError, send_text_document
+from tests import cb_refs
 
 OWNER_UUID = "owner-uuid-123"
 CONV = {"id": "A", "title": "شات A", "execution_status": "finished", "selected_repository": "o/r"}
@@ -43,8 +44,10 @@ class FakeClient:
         self._reply = reply
         self._exchange_error = exchange_error
         self.exchange_calls = 0
+        self.conv_calls = 0
 
     async def get_conversations(self, ids):
+        self.conv_calls += 1
         if not self._conv:
             return []
         return [{**self._conv,
@@ -119,6 +122,10 @@ def _run_txt(ctx, q, user_id=1, chat_type="private"):
     asyncio.run(h.send_reply_txt(_update(q, user_id, chat_type), ctx))
 
 
+def _txt(ctx, cid="A"):
+    return cb_refs.txt_payload(ctx.bot_data["db"], cid, 1)
+
+
 # -------------------------------------------- 1. الزر في الكيبورد الصحيح
 def test_txt_button_present_with_reply():
     cbs = [b.callback_data for row in kb.conversation_actions("A", has_reply=True).inline_keyboard for b in row]
@@ -149,10 +156,39 @@ def test_txt_callback_within_telegram_limit():
         assert len(c.encode("utf-8")) <= 64
 
 
+def test_txt_button_uses_issued_ref_only():
+    markup = kb.conversation_actions(
+        "A", has_reply=True, refs=lambda scope: f"{scope}ref12345"
+    )
+    cbs = [b.callback_data for row in markup.inline_keyboard for b in row]
+    assert "txt:txtref12345" in cbs
+    assert "txt:A" not in cbs
+    assert len("txt:txtref12345".encode("utf-8")) <= 64
+
+
+def test_all_production_conversation_actions_calls_pass_refs():
+    import ast
+    import pathlib
+
+    root = pathlib.Path(__file__).resolve().parents[1]
+    for name in ("handlers.py", "refresh.py"):
+        tree = ast.parse((root / "bot" / name).read_text(encoding="utf-8"))
+        calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "conversation_actions"
+        ]
+        assert calls, name
+        for call in calls:
+            assert any(kw.arg == "refs" for kw in call.keywords), (name, call.lineno)
+
+
 # ---------------------------------------- 3/4/10. إرسال مستند كامل صحيح
 def test_txt_button_sends_txt_document(tmp_path):
     ctx = _ctx(tmp_path, FakeClient(reply="ردي الكامل"))
-    _run_txt(ctx, CQ("txt:A"))
+    _run_txt(ctx, CQ(_txt(ctx)))
     assert len(ctx.bot.documents) == 1
     doc = ctx.bot.documents[0]
     assert doc.filename.endswith(".txt")
@@ -161,13 +197,13 @@ def test_txt_button_sends_txt_document(tmp_path):
 def test_txt_document_contains_complete_response(tmp_path):
     reply = "السطر الأول\nالسطر الثاني\nالسطر الثالث"
     ctx = _ctx(tmp_path, FakeClient(reply=reply))
-    _run_txt(ctx, CQ("txt:A"))
+    _run_txt(ctx, CQ(_txt(ctx)))
     assert ctx.bot.documents[0].input_file_content.decode("utf-8") == reply
 
 
 def test_txt_document_sent_to_correct_chat_and_associated(tmp_path):
     ctx = _ctx(tmp_path, FakeClient())
-    _run_txt(ctx, CQ("txt:A", message_id=777))
+    _run_txt(ctx, CQ(_txt(ctx), message_id=777))
     kw = ctx.bot.doc_kwargs[0]
     assert ctx.bot.doc_chat_ids[0] == 99
     assert kw["reply_to_message_id"] == 777
@@ -176,21 +212,21 @@ def test_txt_document_sent_to_correct_chat_and_associated(tmp_path):
 
 def test_txt_document_filename_is_reply_txt(tmp_path):
     ctx = _ctx(tmp_path, FakeClient())
-    _run_txt(ctx, CQ("txt:A"))
+    _run_txt(ctx, CQ(_txt(ctx)))
     assert ctx.bot.documents[0].filename == "reply.txt"
     assert TXT_FILENAME == "reply.txt"
 
 
 def test_txt_document_mime_is_text_plain(tmp_path):
     ctx = _ctx(tmp_path, FakeClient())
-    _run_txt(ctx, CQ("txt:A"))
+    _run_txt(ctx, CQ(_txt(ctx)))
     assert ctx.bot.documents[0].mimetype.startswith("text/plain")
 
 
 def test_txt_no_message_body_sent_on_success(tmp_path):
     # النجاح = مستند فقط؛ مفيش نص الرد جوه رسالة (ومفيش كابشن).
     ctx = _ctx(tmp_path, FakeClient(reply="ردي"))
-    _run_txt(ctx, CQ("txt:A"))
+    _run_txt(ctx, CQ(_txt(ctx)))
     assert ctx.bot.messages == []
     assert "caption" not in ctx.bot.doc_kwargs[0]
 
@@ -199,7 +235,7 @@ def test_txt_no_message_body_sent_on_success(tmp_path):
 def test_txt_arabic_utf8_roundtrip(tmp_path):
     reply = "مرحبًا بالعالم — هذا رد عربي كامل."
     ctx = _ctx(tmp_path, FakeClient(reply=reply))
-    _run_txt(ctx, CQ("txt:A"))
+    _run_txt(ctx, CQ(_txt(ctx)))
     raw = ctx.bot.documents[0].input_file_content
     assert isinstance(raw, bytes)
     assert raw.decode("utf-8") == reply
@@ -209,7 +245,7 @@ def test_txt_arabic_utf8_roundtrip(tmp_path):
 def test_txt_preserves_emoji_punctuation_blank_lines(tmp_path):
     reply = "سطر ١ 🎉\n\nسطر ٢ — «اقتباس»، علامات: ؟!؛\n\n\nسطر ٣ ✅"
     ctx = _ctx(tmp_path, FakeClient(reply=reply))
-    _run_txt(ctx, CQ("txt:A"))
+    _run_txt(ctx, CQ(_txt(ctx)))
     assert ctx.bot.documents[0].input_file_content.decode("utf-8") == reply
 
 
@@ -217,14 +253,14 @@ def test_txt_preserves_emoji_punctuation_blank_lines(tmp_path):
 def test_txt_longer_than_message_limit_exported_completely(tmp_path):
     reply = "ب" * 5000  # أطول من حد رسالة تيليجرام (4096)
     ctx = _ctx(tmp_path, FakeClient(reply=reply))
-    _run_txt(ctx, CQ("txt:A"))
+    _run_txt(ctx, CQ(_txt(ctx)))
     assert ctx.bot.documents[0].input_file_content.decode("utf-8") == reply
 
 
 def test_txt_longer_than_256_chars_exported_completely(tmp_path):
     reply = "ن" * 300
     ctx = _ctx(tmp_path, FakeClient(reply=reply))
-    _run_txt(ctx, CQ("txt:A"))
+    _run_txt(ctx, CQ(_txt(ctx)))
     assert ctx.bot.documents[0].input_file_content.decode("utf-8") == reply
 
 
@@ -238,7 +274,7 @@ def test_txt_split_across_messages_exported_as_one_complete_response(tmp_path):
     assert len(parts) > 3  # الرد اتبعت في البوت مقسومًا لعدة رسايل
     assert "".join(parts) == reply
     ctx = _ctx(tmp_path, FakeClient(reply=reply))
-    _run_txt(ctx, CQ("txt:A"))
+    _run_txt(ctx, CQ(_txt(ctx)))
     assert len(ctx.bot.documents) == 1
     assert ctx.bot.documents[0].input_file_content.decode("utf-8") == reply
 
@@ -246,21 +282,21 @@ def test_txt_split_across_messages_exported_as_one_complete_response(tmp_path):
 # ------------------------------------------------ 11. التفويض/الملكية
 def test_txt_unauthorized_user_gets_no_document(tmp_path):
     ctx = _ctx(tmp_path, FakeClient())
-    _run_txt(ctx, CQ("txt:A"), user_id=999)
+    _run_txt(ctx, CQ(_txt(ctx)), user_id=999)
     assert ctx.bot.documents == []
     assert ctx.bot.messages == []
 
 
 def test_txt_non_private_chat_gets_no_document(tmp_path):
     ctx = _ctx(tmp_path, FakeClient())
-    _run_txt(ctx, CQ("txt:A"), chat_type="group")
+    _run_txt(ctx, CQ(_txt(ctx)), chat_type="group")
     assert ctx.bot.documents == []
 
 
 def test_txt_owner_mismatch_refused(tmp_path):
     other = {**CONV, "created_by_user_id": "someone-else"}
     ctx = _ctx(tmp_path, FakeClient(conv=other))
-    _run_txt(ctx, CQ("txt:A"))
+    _run_txt(ctx, CQ(_txt(ctx)))
     assert ctx.bot.documents == []
     assert ctx.bot.messages  # رسالة رفض آمنة
 
@@ -269,22 +305,136 @@ def test_txt_callback_data_cannot_cross_conversations(tmp_path):
     # تغيير المعرّف في callback data لا يمنح وصولًا: التفويض server-side على المعرّف.
     other = {**CONV, "id": "B", "created_by_user_id": "someone-else"}
     ctx = _ctx(tmp_path, FakeClient(conv=other))
-    _run_txt(ctx, CQ("txt:B"))
+    _run_txt(ctx, CQ(_txt(ctx, "B")))
     assert ctx.bot.documents == []
+
+
+def test_txt_ref_for_missing_conversation_cannot_fall_back(tmp_path):
+    class BMissingClient(FakeClient):
+        async def get_conversations(self, ids):
+            self.conv_calls += 1
+            return [] if "B" in ids else await super().get_conversations(ids)
+
+    client = BMissingClient()
+    ctx = _ctx(tmp_path, client)
+    payload = _txt(ctx, "B")
+    assert payload.startswith("txt:")
+    assert "B" not in payload
+    q = CQ(payload)
+    _run_txt(ctx, q)
+    assert ctx.bot.documents == []
+    assert ctx.bot.messages
+    assert client.exchange_calls == 0
+
+
+def test_txt_missing_ref_fails_closed_without_upstream(tmp_path):
+    client = FakeClient()
+    ctx = _ctx(tmp_path, client)
+    q = CQ("txt:missingtoken")
+    _run_txt(ctx, q)
+    assert ctx.bot.documents == []
+    assert client.conv_calls == 0
+    assert client.exchange_calls == 0
+    assert q.edits[-1] == h._STATUS_REF_EXPIRED
+
+
+def test_txt_raw_conversation_id_fails_closed(tmp_path):
+    client = FakeClient()
+    ctx = _ctx(tmp_path, client)
+    q = CQ("txt:A")
+    _run_txt(ctx, q)
+    assert ctx.bot.documents == []
+    assert client.conv_calls == 0
+    assert client.exchange_calls == 0
+    assert q.edits[-1] == h._STATUS_REF_EXPIRED
+
+
+def test_txt_expired_ref_fails_closed_without_upstream(tmp_path):
+    client = FakeClient()
+    ctx = _ctx(tmp_path, client)
+    payload = cb_refs.txt_payload(ctx.bot_data["db"], "A", 1, now=0.0)
+    q = CQ(payload)
+    _run_txt(ctx, q)
+    assert ctx.bot.documents == []
+    assert client.conv_calls == 0
+    assert client.exchange_calls == 0
+    assert q.edits[-1] == h._STATUS_REF_EXPIRED
+
+
+def test_txt_replayed_ref_fails_closed_without_second_upstream(tmp_path):
+    client = FakeClient(reply="ردي")
+    ctx = _ctx(tmp_path, client)
+    payload = _txt(ctx)
+    first = CQ(payload)
+    _run_txt(ctx, first)
+    second = CQ(payload)
+    _run_txt(ctx, second)
+    assert len(ctx.bot.documents) == 1
+    assert client.exchange_calls == 1
+    assert second.edits[-1] == h._STATUS_REF_EXPIRED
+
+
+def test_txt_raced_ref_fails_closed_without_upstream(tmp_path):
+    client = FakeClient()
+    ctx = _ctx(tmp_path, client)
+    db = ctx.bot_data["db"]
+    payload = _txt(ctx)
+    db._conn.execute(
+        "CREATE TRIGGER simulate_txt_race BEFORE UPDATE ON callback_refs "
+        "BEGIN SELECT RAISE(IGNORE); END"
+    )
+    db._conn.commit()
+    q = CQ(payload)
+    _run_txt(ctx, q)
+    assert ctx.bot.documents == []
+    assert client.conv_calls == 0
+    assert client.exchange_calls == 0
+    assert q.edits[-1] == h._STATUS_REF_EXPIRED
+
+
+def test_txt_foreign_owner_ref_is_denied_without_upstream(tmp_path):
+    client = FakeClient()
+    ctx = _ctx(tmp_path, client)
+    payload = cb_refs.txt_payload(ctx.bot_data["db"], "A", 42)
+    q = CQ(payload)
+    _run_txt(ctx, q)
+    assert ctx.bot.documents == []
+    assert client.conv_calls == 0
+    assert client.exchange_calls == 0
+    assert q.edits[-1] == h._STATUS_REF_DENIED
+    token = payload.split(":", 1)[1]
+    assert ctx.bot_data["db"].lookup_callback_ref(token)["consumed_at"] is None
+
+
+def test_txt_wrong_scope_ref_is_denied_without_upstream(tmp_path):
+    client = FakeClient()
+    ctx = _ctx(tmp_path, client)
+    token = cb_refs.issue_ref(ctx.bot_data["db"], "status", "A", 1)
+    q = CQ(f"txt:{token}")
+    _run_txt(ctx, q)
+    assert ctx.bot.documents == []
+    assert client.conv_calls == 0
+    assert client.exchange_calls == 0
+    assert q.edits[-1] == h._STATUS_REF_DENIED
+    assert ctx.bot_data["db"].lookup_callback_ref(token)["consumed_at"] is None
 
 
 # ---------------------------------- 12. مرجع غير صالح/متشاهد/مش متاح
 def test_txt_invalid_reference_refused(tmp_path):
-    ctx = _ctx(tmp_path, FakeClient(conv=None))
-    _run_txt(ctx, CQ("txt:not-a-valid-id"))
+    client = FakeClient(conv=None)
+    ctx = _ctx(tmp_path, client)
+    q = CQ("txt:not-a-valid-id")
+    _run_txt(ctx, q)
     assert ctx.bot.documents == []
-    assert ctx.bot.messages
+    assert client.conv_calls == 0
+    assert client.exchange_calls == 0
+    assert q.edits[-1] == h._STATUS_REF_EXPIRED
 
 
 def test_txt_deleted_conversation_refused(tmp_path):
     ctx = _ctx(tmp_path, FakeClient())
     ctx.bot_data["db"].delete_conversation("A", "2026-01-01T00:00:00+00:00", remote_confirmed=True)
-    _run_txt(ctx, CQ("txt:A"))
+    _run_txt(ctx, CQ(_txt(ctx)))
     assert ctx.bot.documents == []
     assert ctx.bot.messages
 
@@ -298,7 +448,7 @@ def test_txt_db_read_failure_fails_closed_no_document(tmp_path, monkeypatch):
         raise RuntimeError("db down")
 
     monkeypatch.setattr(db, "is_deleted", boom)
-    _run_txt(ctx, CQ("txt:A"))
+    _run_txt(ctx, CQ(_txt(ctx)))
     assert ctx.bot.documents == []  # مفيش ملف فاضي/مضلّل
     assert ctx.bot.messages  # رفض آمن صريح
 
@@ -309,7 +459,7 @@ def test_txt_upload_failure_reports_error_not_success(tmp_path):
 
     bot = TxtRecBot(fail_document=TelegramError("upload failed"))
     ctx = _ctx(tmp_path, FakeClient(reply="ردي"), bot=bot)
-    _run_txt(ctx, CQ("txt:A"))
+    _run_txt(ctx, CQ(_txt(ctx)))
     assert bot.documents == []  # ما ادّعيناش نجاح
     assert bot.messages  # رسالة خطأ عربي
 
@@ -317,7 +467,7 @@ def test_txt_upload_failure_reports_error_not_success(tmp_path):
 def test_txt_upload_generic_exception_reports_error(tmp_path):
     bot = TxtRecBot(fail_document=RuntimeError("boom"))
     ctx = _ctx(tmp_path, FakeClient(reply="ردي"), bot=bot)
-    _run_txt(ctx, CQ("txt:A"))
+    _run_txt(ctx, CQ(_txt(ctx)))
     assert bot.documents == []
     assert bot.messages
 
@@ -325,21 +475,21 @@ def test_txt_upload_generic_exception_reports_error(tmp_path):
 # ---------------------------------------- 15. رد فاضي / مستند أكبر من الحد
 def test_txt_empty_reply_no_document(tmp_path):
     ctx = _ctx(tmp_path, FakeClient(reply=""))
-    _run_txt(ctx, CQ("txt:A"))
+    _run_txt(ctx, CQ(_txt(ctx)))
     assert ctx.bot.documents == []
     assert [m[0] for m in ctx.bot.messages] == ["لسه مفيش رد للشات ده."]
 
 
 def test_txt_none_reply_no_document(tmp_path):
     ctx = _ctx(tmp_path, FakeClient(reply=None))
-    _run_txt(ctx, CQ("txt:A"))
+    _run_txt(ctx, CQ(_txt(ctx)))
     assert ctx.bot.documents == []
 
 
 def test_txt_oversized_document_refused_not_truncated(tmp_path, monkeypatch):
     monkeypatch.setattr(sender, "TELEGRAM_DOCUMENT_MAX_BYTES", 10)
     ctx = _ctx(tmp_path, FakeClient(reply="ب" * 100))
-    _run_txt(ctx, CQ("txt:A"))
+    _run_txt(ctx, CQ(_txt(ctx)))
     assert ctx.bot.documents == []  # مفيش ملف مقصوص
     assert ctx.bot.messages and "كبير" in ctx.bot.messages[0][0]
 
@@ -365,7 +515,8 @@ def test_send_text_document_uploads_in_memory_utf8():
 # ---------------------------------- 16/17. النسخ والأزرار القائمة ما اتغيرتش
 def test_copy_reply_behavior_unchanged(tmp_path):
     ctx = _ctx(tmp_path, FakeClient(reply="رد <b> & </b>"))
-    asyncio.run(h.copy_reply(_update(CQ("copy:A")), ctx))
+    payload = cb_refs.copy_payload(ctx.bot_data["db"], "A", 1)
+    asyncio.run(h.copy_reply(_update(CQ(payload)), ctx))
     text = ctx.bot.messages[0][0]
     assert text.startswith("<pre>") and text.endswith("</pre>")
     assert "&lt;b&gt;" in text and "&amp;" in text
@@ -374,15 +525,17 @@ def test_copy_reply_behavior_unchanged(tmp_path):
 
 def test_full_reply_behavior_unchanged(tmp_path):
     ctx = _ctx(tmp_path, FakeClient(reply="ب" * 5000))
-    asyncio.run(h.full_reply(_update(CQ("full:A")), ctx))
+    payload = cb_refs.full_payload(ctx.bot_data["db"], "A", 1)
+    asyncio.run(h.full_reply(_update(CQ(payload)), ctx))
     assert len(ctx.bot.messages) == 2  # send_long يقسّم لقطعتين
     assert ctx.bot.documents == []
 
 
 def test_existing_keyboard_buttons_preserved():
     cbs = [b.callback_data for row in kb.conversation_actions("A", has_reply=True, reply_cut=True).inline_keyboard for b in row]
-    for expected in ("copy:A", "full:A", "status:A", "list:0", "delete:A"):
+    for expected in ("copy:A", "full:A", "list:0", "delete:A"):
         assert expected in cbs
+    assert any(cb.startswith("status:") for cb in cbs)
     assert "open:A" not in cbs
     assert "cancelroute" not in cbs
 
@@ -407,6 +560,6 @@ def test_txt_callback_answer_failure_still_delivers(tmp_path):
             raise BadRequest("Query is too old")
 
     ctx = _ctx(tmp_path, FakeClient(reply="ردي الكامل"))
-    _run_txt(ctx, FailingAnswerCQ("txt:A"))
+    _run_txt(ctx, FailingAnswerCQ(_txt(ctx)))
     assert len(ctx.bot.documents) == 1
     assert ctx.bot.documents[0].input_file_content.decode("utf-8") == "ردي الكامل"

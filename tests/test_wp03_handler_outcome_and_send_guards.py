@@ -29,6 +29,7 @@ from bot import update_outcomes as uo
 from bot.errors import ApiError, OperationalApiFailure
 from bot.sender import TextDocumentTooLargeError
 
+from tests import cb_refs
 from tests.test_handlers import (
     CONV55,
     CQ,
@@ -90,6 +91,18 @@ def _cb(tmp_path, client, data, update_id, bot=None):
     ctx = _ctx_with(tmp_path, client)
     if bot is not None:
         ctx.bot = bot
+    if data.startswith("copy:"):
+        data = cb_refs.copy_payload(
+            ctx.bot_data["db"], data.split(":", 1)[1], OWNER_ID
+        )
+    if data.startswith("full:"):
+        data = cb_refs.full_payload(
+            ctx.bot_data["db"], data.split(":", 1)[1], OWNER_ID
+        )
+    if data.startswith("txt:"):
+        data = cb_refs.txt_payload(
+            ctx.bot_data["db"], data.split(":", 1)[1], OWNER_ID
+        )
     update = _t55_cb_update(CQ(data))
     update.update_id = update_id
     return update, ctx
@@ -471,6 +484,18 @@ def _run_reply_handler(handler, tmp_path, client, data, update_id, *, fail_displ
     ctx = _ctx_with(tmp_path, client)
     if fail_display:
         ctx.bot = FailSendBot(fail_message=TimedOut())
+    if data.startswith("copy:"):
+        data = cb_refs.copy_payload(
+            ctx.bot_data["db"], data.split(":", 1)[1], OWNER_ID
+        )
+    if data.startswith("full:"):
+        data = cb_refs.full_payload(
+            ctx.bot_data["db"], data.split(":", 1)[1], OWNER_ID
+        )
+    if data.startswith("txt:"):
+        data = cb_refs.txt_payload(
+            ctx.bot_data["db"], data.split(":", 1)[1], OWNER_ID
+        )
     update = _t55_cb_update(CQ(data))
     update.update_id = update_id
     asyncio.run(handler(update, ctx))
