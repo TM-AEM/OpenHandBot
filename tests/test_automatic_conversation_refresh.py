@@ -1,10 +1,12 @@
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 from telegram.error import BadRequest, RetryAfter, TelegramError
 
 import bot.handlers as h
+from bot import callback_refs
 from bot import keyboards as kb
 from bot import outbox
 from bot.db import Database, Watched
@@ -14,6 +16,7 @@ from bot.refresh import (
     ConversationRefreshService,
     ConversationRefreshWorker,
     REFRESH_INTERVAL_SECONDS,
+    _preview_ref,
     view_fingerprint,
 )
 
@@ -558,3 +561,225 @@ def test_refresh_issues_full_ref_for_cut_reply(tmp_path):
         assert cb != f"{family}:{CID}"
         assert len(cb.encode()) <= 64
         assert db.lookup_callback_ref(cb.split(":", 1)[1]) is not None
+
+
+REF_FAMILIES = ("status", "cost", "copy", "full", "txt")
+
+
+def _ref_callbacks(markup):
+    return [
+        button.callback_data
+        for row in markup.inline_keyboard
+        for button in row
+        if isinstance(button.callback_data, str)
+        and button.callback_data.split(":", 1)[0] in REF_FAMILIES
+    ]
+
+
+def _ref_families(markup):
+    return [callback.split(":", 1)[0] for callback in _ref_callbacks(markup)]
+
+
+def test_unchanged_refresh_issues_no_new_refs(tmp_path):
+    client = FakeClient(exchange=("برومت", "رد"))
+    bot = FakeBot()
+    db, service = make_service(tmp_path, client=client, bot=bot)
+    target = record(service)
+
+    asyncio.run(service.refresh(target))
+    first = _ref_callbacks(bot.edits[0]["reply_markup"])
+    assert len(first) == 4
+    assert db.count_callback_refs() == 4
+
+    for _ in range(4):
+        current = db.get_conversation_view(OWNER_ID, CID)
+        asyncio.run(service.refresh(current))
+
+    assert db.count_callback_refs() == 4
+    assert len(bot.edits) == 1
+    assert _ref_callbacks(bot.edits[0]["reply_markup"]) == first
+
+
+def test_unchanged_cut_reply_refresh_keeps_full_and_ref_count(tmp_path):
+    client = FakeClient(exchange=("برومت", "رد" * 900))
+    bot = FakeBot()
+    db, service = make_service(tmp_path, client=client, bot=bot)
+    target = record(service)
+
+    asyncio.run(service.refresh(target))
+    first = _ref_callbacks(bot.edits[0]["reply_markup"])
+    assert len(first) == 5
+    assert "full" in _ref_families(bot.edits[0]["reply_markup"])
+
+    for _ in range(2):
+        current = db.get_conversation_view(OWNER_ID, CID)
+        asyncio.run(service.refresh(current))
+
+    assert db.count_callback_refs() == 5
+    assert len(bot.edits) == 1
+    assert _ref_callbacks(bot.edits[0]["reply_markup"]) == first
+    assert "full" in _ref_families(bot.edits[0]["reply_markup"])
+
+
+def test_unchanged_no_reply_refresh_keeps_status_cost_refs(tmp_path):
+    client = FakeClient(exchange=(None, None))
+    bot = FakeBot()
+    db, service = make_service(tmp_path, client=client, bot=bot)
+    target = record(service)
+
+    asyncio.run(service.refresh(target))
+    first = _ref_callbacks(bot.edits[0]["reply_markup"])
+    assert len(first) == 2
+    assert set(_ref_families(bot.edits[0]["reply_markup"])) == {"status", "cost"}
+
+    for _ in range(2):
+        current = db.get_conversation_view(OWNER_ID, CID)
+        asyncio.run(service.refresh(current))
+
+    assert db.count_callback_refs() == 2
+    assert len(bot.edits) == 1
+    assert _ref_callbacks(bot.edits[0]["reply_markup"]) == first
+
+
+def test_changed_refresh_issues_and_delivers_fresh_refs(tmp_path):
+    client = FakeClient(exchange=("برومت", "رد"))
+    bot = FakeBot()
+    db, service = make_service(tmp_path, client=client, bot=bot)
+    target = record(service)
+
+    asyncio.run(service.refresh(target))
+    first = set(_ref_callbacks(bot.edits[0]["reply_markup"]))
+    assert len(first) == 4
+
+    client.exchange = ("برومت", "رد جديد")
+    current = db.get_conversation_view(OWNER_ID, CID)
+    asyncio.run(service.refresh(current))
+
+    assert db.count_callback_refs() == 8
+    assert len(bot.edits) == 2
+    second = set(_ref_callbacks(bot.edits[1]["reply_markup"]))
+    assert len(second) == 4
+    assert second.isdisjoint(first)
+
+    current = db.get_conversation_view(OWNER_ID, CID)
+    asyncio.run(service.refresh(current))
+    assert db.count_callback_refs() == 8
+    assert len(bot.edits) == 2
+    assert set(_ref_callbacks(bot.edits[1]["reply_markup"])) == second
+
+
+def test_noop_refresh_at_capacity_preserves_existing_keyboard(tmp_path, monkeypatch):
+    client = FakeClient(exchange=("برومت", "رد"))
+    bot = FakeBot()
+    db, service = make_service(tmp_path, client=client, bot=bot)
+    target = record(service)
+
+    asyncio.run(service.refresh(target))
+    first = _ref_callbacks(bot.edits[0]["reply_markup"])
+    assert len(first) == 4
+    assert db.count_callback_refs() == 4
+
+    monkeypatch.setattr(callback_refs, "MAX_ROWS", 8)
+    for _ in range(4):
+        db.issue_callback_ref(CID, OWNER_ID, "status")
+    assert db.count_callback_refs() == 8
+
+    current = db.get_conversation_view(OWNER_ID, CID)
+    asyncio.run(service.refresh(current))
+
+    assert db.count_callback_refs() == 8
+    assert len(bot.edits) == 1
+    assert _ref_callbacks(bot.edits[0]["reply_markup"]) == first
+
+
+def test_changed_refresh_at_capacity_omits_refs_and_edits(tmp_path, monkeypatch):
+    client = FakeClient(exchange=("برومت", "رد"))
+    bot = FakeBot()
+    db, service = make_service(tmp_path, client=client, bot=bot)
+    target = record(service)
+
+    asyncio.run(service.refresh(target))
+    assert db.count_callback_refs() == 4
+
+    monkeypatch.setattr(callback_refs, "MAX_ROWS", 8)
+    for _ in range(4):
+        db.issue_callback_ref(CID, OWNER_ID, "status")
+    assert db.count_callback_refs() == 8
+
+    client.exchange = ("برومت", "رد جديد")
+    current = db.get_conversation_view(OWNER_ID, CID)
+    asyncio.run(service.refresh(current))
+
+    assert db.count_callback_refs() == 8
+    assert len(bot.edits) == 2
+    assert _ref_families(bot.edits[1]["reply_markup"]) == []
+
+
+def test_preview_fingerprint_matches_real_refs_for_all_families():
+    cases = (
+        ({"has_reply": False}, {"status", "cost"}),
+        ({"has_reply": True}, {"status", "cost", "copy", "txt"}),
+        ({"has_reply": True, "reply_cut": True}, {"status", "cost", "copy", "full", "txt"}),
+    )
+    for kwargs, expected in cases:
+        preview = kb.conversation_actions(CID, refs=_preview_ref, **kwargs)
+        real = kb.conversation_actions(CID, refs=lambda scope: "refaaaaaaaaa", **kwargs)
+        assert view_fingerprint("نفس النص", preview) == view_fingerprint("نفس النص", real)
+        assert set(_ref_families(real)) == expected
+
+
+def test_stale_target_issues_no_persistent_refs(tmp_path):
+    client = FakeClient(exchange=("برومت", "رد"))
+    bot = FakeBot()
+    clock = Clock()
+    db = Database(str(tmp_path / "stale.sqlite3"))
+
+    class SupersedingCoordinator:
+        def __init__(self, db):
+            self.db = db
+
+        @asynccontextmanager
+        async def lock(self, chat_id, message_id):
+            self.db.invalidate_conversation_views_for_message(
+                telegram_id=OWNER_ID,
+                chat_id=chat_id,
+                message_id=message_id,
+                now=datetime.now(timezone.utc).isoformat(),
+            )
+            yield
+
+    service = ConversationRefreshService(
+        client,
+        db,
+        bot,
+        clock=clock,
+        edit_coordinator=SupersedingCoordinator(db),
+    )
+    target = record(service)
+
+    asyncio.run(service.refresh(target))
+
+    assert db.count_callback_refs() == 0
+    assert len(bot.edits) == 0
+
+
+def test_non_refresh_keyboard_helper_still_issues_refs(tmp_path):
+    db = Database(str(tmp_path / "nonrefresh.sqlite3"))
+    context = SimpleNamespace(bot_data={"db": db})
+
+    markup = h._conversation_actions_or_files(
+        context,
+        CID,
+        files_cb="fbo:test",
+        telegram_id=OWNER_ID,
+        has_reply=True,
+    )
+
+    callbacks = _ref_callbacks(markup)
+    assert len(callbacks) == 4
+    assert db.count_callback_refs() == 4
+    for callback in callbacks:
+        row = db.lookup_callback_ref(callback.split(":", 1)[1])
+        assert row is not None
+        assert row["telegram_id"] == OWNER_ID
+        assert row["conversation_id"] == CID
