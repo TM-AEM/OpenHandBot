@@ -66,6 +66,18 @@ _PERMANENT_EDIT_MARKERS = (
 )
 
 
+_REF_FAMILIES = ("status", "cost", "copy", "full", "txt")
+
+
+def _preview_ref(scope: str) -> str:
+    """Deterministic non-persistent placeholder used only for fingerprinting.
+
+    ``view_fingerprint`` normalises real references to ``family:*``; returning
+    ``*`` here lets refresh compare the rendered shape without issuing rows.
+    """
+    return "*"
+
+
 def _fingerprint_keyboard(markup):
     try:
         keyboard = markup.to_dict() if markup is not None else None
@@ -82,7 +94,7 @@ def _fingerprint_keyboard(markup):
                 callback_data = button.get("callback_data")
                 if not isinstance(callback_data, str):
                     continue
-                for family in ("status", "cost", "copy", "full", "txt"):
+                for family in _REF_FAMILIES:
                     if callback_data.startswith(f"{family}:"):
                         button["callback_data"] = f"{family}:*"
                         break
@@ -381,23 +393,27 @@ class ConversationRefreshService:
                 if self._files_cb_factory is not None
                 else None
             )
-            try:
-                markup = kb.conversation_actions(
+            terminal = is_terminal(get_status(conv))
+
+            def render(refs):
+                return kb.conversation_actions(
                     target.conversation_id,
                     watched,
                     has_reply=reply is not None,
                     reply_cut=reply_cut,
                     mini_app_url=self._mini_app_url,
                     files_cb=files_cb,
-                    refs=self._ref_issuer(target),
+                    refs=refs,
                 )
+
+            try:
+                preview_markup = render(_preview_ref)
             except ValueError:
                 # A conversation id that cannot fit Telegram callback limits is a
                 # permanent rendering failure, not a transient upstream failure.
                 self._deactivate(target, superseded=True)
                 return
-            fingerprint = view_fingerprint(text, markup)
-            terminal = is_terminal(get_status(conv))
+            fingerprint = view_fingerprint(text, preview_markup)
 
             if fingerprint != target.last_fingerprint:
                 # The edit right is acquired before the final ownership check. A
@@ -408,23 +424,42 @@ class ConversationRefreshService:
                     if not self._is_current(target):
                         self._release(target)
                         return
-                    outcome, retry_after = await self._edit(target, text, markup)
-                    if outcome == "retry":
-                        self._defer(target, "Telegram RetryAfter", retry_after=retry_after)
+                    current = self.db.get_conversation_view_by_id(target.view_id)
+                    if current is None:
+                        self._release(target)
                         return
-                    if outcome == "oversized":
-                        log.warning(
-                            "عرض الشات %s تجاوز حد رسالة تيليجرام؛ إيقاف التحديث التلقائي",
-                            target.conversation_id,
-                        )
-                        self._deactivate(target, superseded=True)
-                        return
-                    if outcome == "permanent":
-                        self._deactivate(target, superseded=True)
-                        return
-                    if outcome == "transient":
-                        self._defer(target, "فشل مؤقت في تعديل رسالة تيليجرام")
-                        return
+                    if current.last_fingerprint == fingerprint:
+                        # A concurrent render already recorded this exact content;
+                        # no persistent refs or Telegram edit are needed.
+                        fingerprint = current.last_fingerprint
+                    else:
+                        # P-2: issue real refs only after ownership is confirmed and
+                        # while holding the edit lock. A stale target never persists
+                        # refs that cannot be delivered.
+                        try:
+                            markup = render(self._ref_issuer(target))
+                        except ValueError:
+                            self._deactivate(target, superseded=True)
+                            return
+                        fingerprint = view_fingerprint(text, markup)
+                        if fingerprint != current.last_fingerprint:
+                            outcome, retry_after = await self._edit(target, text, markup)
+                            if outcome == "retry":
+                                self._defer(target, "Telegram RetryAfter", retry_after=retry_after)
+                                return
+                            if outcome == "oversized":
+                                log.warning(
+                                    "عرض الشات %s تجاوز حد رسالة تيليجرام؛ إيقاف التحديث التلقائي",
+                                    target.conversation_id,
+                                )
+                                self._deactivate(target, superseded=True)
+                                return
+                            if outcome == "permanent":
+                                self._deactivate(target, superseded=True)
+                                return
+                            if outcome == "transient":
+                                self._defer(target, "فشل مؤقت في تعديل رسالة تيليجرام")
+                                return
 
             # Re-check again before committing the result/cache. A superseded target
             # must never write its old fingerprint or exchange into the new target.
