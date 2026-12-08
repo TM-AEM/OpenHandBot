@@ -7,9 +7,24 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from . import features
 from .callback_refs import CallbackRefCapacityExhausted
-from .messages import get_status, state_label
+from .messages import format_conversation_view, get_status, state_label
 
 CALLBACK_DATA_LIMIT = 64  # حد تيليجرام بالبايت
+
+# OHB2-DEF-010/WP-2: العائلات الخمسة الوحيدة اللي بتحمل مراجع callback في لوحة
+# الشات. ده **المصدر الوحيد للحقيقة**: `bot.refresh` بيستخدم نفس الـtuple وقت
+# تطبيع البصمة، واختبار ثابت بيتأكد إن الباني فعلاً بيصدر العائلات دي بالظبط.
+REF_FAMILIES: tuple[str, ...] = ("status", "cost", "copy", "full", "txt")
+
+
+def preview_ref(_scope: str) -> str:
+    """مرجع وهمي ثابت لبناء «لوحة معاينة» تُستخدم في حساب البصمة فقط.
+
+    البصمة بتطبّع أي `family:<token>` إلى `family:*`، فالقيمة `*` بتخلّي بصمة
+    المعاينة مطابقة لبصمة اللوحة الحقيقية **بدون** أي كتابة في قاعدة البيانات
+    وبدون أي احتمال لسعة المراجع. اللوحة الناتجة عمرها ما بتُرسل لتيليجرام.
+    """
+    return "*"
 
 
 # OHB2-F05/D2: معرّف الشات بيُحطّ جوّه الـcallback، وأقصى طول مسموح لمعرّف شات صالح هو
@@ -97,6 +112,35 @@ def long_id_fallback_menu() -> InlineKeyboardMarkup:
             [_btn(BACK, callback_data="menu")],
         ]
     )
+
+
+def conversation_view_text(
+    conv: dict,
+    user_text: str | None,
+    reply: str | None,
+    *,
+    conversation_id: str,
+    mini_app_available: bool = False,
+) -> tuple[str, bool]:
+    """نص عرض الشات — **المصدر الوحيد** للفتح الصريح والتحديث التلقائي (R-01).
+
+    قبل كده كان `handlers._open_conversation_view` بيضيف ملاحظة المعرّف الطويل
+    (`_long_id_note`) على النص، بينما `refresh` كان بيبني النص من غيرها. النتيجة:
+    بصمة المحتوى للفتح كانت بتشمل الملاحظة وبصمة التحديث لأ — فأول تحديث تلقائي
+    لشات بمعرّف ≥ 55 حرفًا كان بيعدّل الرسالة ويحذف الملاحظة (تعديل بلا داعي +
+    فقدان تفسير F-05 للمستخدم).
+
+    الدالة دي بتضمن إن المسارين بيبنوا **نفس** النص بالظبط، وبالتالي نفس البصمة.
+
+    ترجّع `(text, reply_cut)` — نفس عقد `messages.format_conversation_view`.
+    """
+    text, reply_cut = format_conversation_view(conv, user_text, reply)
+    if not conversation_callbacks_fit(conversation_id):
+        # نفس الصياغة اللي كانت في `handlers._long_id_note` (سطرين فاصلين + النص البديل).
+        text += "\n\n" + long_id_fallback_text(
+            conversation_id, mini_app_available=mini_app_available
+        )
+    return text, reply_cut
 
 
 def _btn(text: str, callback_data: str) -> InlineKeyboardButton:

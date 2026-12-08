@@ -7,6 +7,7 @@ copy/full)، مش نص رسالة تيليجرام واحدة. كل نداءات
 from __future__ import annotations
 
 import asyncio
+import string
 from types import SimpleNamespace
 
 import pytest
@@ -14,6 +15,7 @@ from telegram.error import BadRequest
 
 import bot.handlers as h
 import bot.sender as sender
+from bot import callback_refs
 from bot import keyboards as kb
 from bot.db import Database
 from bot.sender import TXT_FILENAME, TextDocumentTooLargeError, send_text_document
@@ -309,22 +311,165 @@ def test_txt_callback_data_cannot_cross_conversations(tmp_path):
     assert ctx.bot.documents == []
 
 
-def test_txt_ref_for_missing_conversation_cannot_fall_back(tmp_path):
-    class BMissingClient(FakeClient):
-        async def get_conversations(self, ids):
-            self.conv_calls += 1
-            return [] if "B" in ids else await super().get_conversations(ids)
+class _MissingConvClient(FakeClient):
+    """يرجّع `A` عادي لكن `B` مش موجودة؛ ويسجّل **كل** طلب بحث فعلي.
 
-    client = BMissingClient()
+    `returned_ids` مش زينة: هو الدليل الحتمي على غياب الـfallback. لو المعالج حاول
+    يقرأ `A` بعد فشل `B`، الطلب التاني هيظهر في القايمة دي والاختبار هيفشل.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.returned_ids = []
+
+    async def get_conversations(self, ids):
+        self.conv_calls += 1
+        ids = list(ids)
+        self.returned_ids.append(ids)
+        if "B" in ids:
+            return []
+        return await super().get_conversations(ids)
+
+
+# الأبجدية المعلَنة للرمز: `secrets.token_urlsafe` ⇒ base64url بلا حشو.
+_TOKEN_ALPHABET = frozenset(
+    string.ascii_letters + string.digits + "-_"
+)
+# بادئة النطاق `txt` — مقيسة فى `test_txt_payload_prefix_is_declared_scope` ومستخدمة هنا.
+_TXT_PREFIX = "txt:"
+
+
+def test_txt_ref_for_missing_conversation_cannot_fall_back(tmp_path):
+    """مرجع `txt` لمحادثة غير موجودة ⇒ fail-closed بلا fallback وبلا تسليم ملف.
+
+    **لماذا أُعيدت كتابة هذا الاختبار:** النسخة السابقة كانت تؤكّد `"B" not in payload`.
+    وهو شرط **غير صالح احتماليًا**: الرمز `secrets.token_urlsafe(9)` = 12 حرفًا من
+    `[A-Za-z0-9_-]` (64 رمزًا)، فاحتمال وجود الحرف `B` في رمز واحد = `1-(63/64)**12
+    ≈ 17.22%` (نظريًا؛ والقياس الفعلي على 200,000 رمز: 17.27%). أي أن الاختبار كان يفشل
+    عشوائيًا في ~17% من التشغيلات **مع أن العقد سليم**. عيّنة فشل حقيقية من هذه الجلسة:
+    `'txt:ugB1GrEvCIlc'`.
+
+    كان أيضًا يخلط بين **خصوصية المعرّف** (ألا يظهر `cid` في الحمولة) و**العقد الأمني**
+    (ألا يُتاح وصول لبيانات محادثة أخرى). الأسئلة تحوّلت إلى تأكيدات حتمية على البنية
+    والربط والسلوك، وخصوصية المعرّف صارت مقيسة في
+    `test_txt_payload_length_independent_of_conversation_id_length`.
+    """
+    client = _MissingConvClient()
     ctx = _ctx(tmp_path, client)
     payload = _txt(ctx, "B")
-    assert payload.startswith("txt:")
-    assert "B" not in payload
+
+    # 1) البادئة والنطاق: `txt:` واحد فقط، والرمز 12 حرفًا من الأبجدية المعلَنة.
+    assert payload.startswith(_TXT_PREFIX)
+    assert payload.count(":") == 1
+    token = payload.removeprefix(_TXT_PREFIX)
+    assert len(token) == callback_refs.TOKEN_LENGTH == 12
+    assert len(token.encode("utf-8")) == 12  # ASCII ⇒ البايتات = الحروف (حد تيليجرام)
+    assert all(ch in _TOKEN_ALPHABET for ch in token), f"token outside alphabet: {token!r}"
+
+    # 2) الربط الصحيح في القاعدة: المالك + المحادثة B (لا A) + النطاق txt.
+    row = ctx.bot_data["db"].lookup_callback_ref(token)
+    assert row is not None
+    assert row["conversation_id"] == "B"
+    assert row["action_scope"] == "txt"
+    assert int(row["telegram_id"]) == 1
+    assert row["consumed_at"] is None  # لم يُستهلك قبل الضغط
+
+    # 3) المحادثة المفقودة مرفوضة، بلا أي وصول upstream وبلا ملف.
     q = CQ(payload)
     _run_txt(ctx, q)
+    assert ctx.bot.documents == []     # لا تسليم ملف
+    assert ctx.bot.doc_chat_ids == []
+    assert ctx.bot.messages            # رسالة رفض/فشل آمنة
+    assert q.answered == 1
+    assert client.conv_calls == 1      # محاولة بحث واحدة فقط (على B)
+    assert client.exchange_calls == 0  # لا قراءة رد إطلاقًا
+
+    # 4) **لا fallback**: الطلبات الفعلية على upstream هي `[["B"]]` فقط.
+    assert client.returned_ids == [["B"]]
+
+    # 5) fail-closed: رفض ظاهر للمستخدم، بلا أي تعديل رسالة يدّعي نجاحًا.
+    #    مسار الرفض هنا يمرّ عبر `_safe_send_html` (رسالة جديدة) لا `_safe_edit`،
+    #    فالتأكيد على الرسالة المُسلَّمة نفسها هو ما يراه المستخدم فعلًا.
+    assert q.edits == []
+    rejection_texts = [text for text, _pm in ctx.bot.messages]
+    assert rejection_texts, "no user-visible rejection was delivered"
+    assert any(t and ("مش موجود" in t or "تعذّر" in t or "جرّب" in t) for t in rejection_texts), rejection_texts
+
+
+def test_txt_payload_prefix_is_declared_scope():
+    """النطاق معلَن حرفيًا `txt` ومستخدم في بناء الكيبورد وفكّ الحمولة — نفس المصدر."""
+    assert _TXT_PREFIX == "txt:"
+    cbs = [
+        b.callback_data
+        for row in kb.conversation_actions("A", has_reply=True).inline_keyboard
+        for b in row
+    ]
+    assert any(c and c.startswith(_TXT_PREFIX) for c in cbs)
+    assert h._callback_token("txt:" + "a" * 12, "txt") == "a" * 12
+    assert h._callback_token("txt:", "txt") is None
+
+
+def test_txt_missing_conversation_ref_is_consumed_once(tmp_path):
+    """المرجع يُستهلك حتى عند الفشل ⇒ لا إعادة استخدام ولا نداء upstream ثانٍ."""
+    client = _MissingConvClient()
+    ctx = _ctx(tmp_path, client)
+    payload = _txt(ctx, "B")
+    token = payload.removeprefix(_TXT_PREFIX)
+
+    _run_txt(ctx, CQ(payload))
+    row = ctx.bot_data["db"].lookup_callback_ref(token)
+    assert row is not None and row["consumed_at"] is not None
+
+    before = (client.conv_calls, client.exchange_calls)
+    second = CQ(payload)
+    _run_txt(ctx, second)
+    assert second.edits[-1] == h._STATUS_REF_EXPIRED
+    assert (client.conv_calls, client.exchange_calls) == before  # صفر نداءات إضافية
     assert ctx.bot.documents == []
-    assert ctx.bot.messages
+
+
+@pytest.mark.parametrize(
+    "raw_payload",
+    ["txt:B", "txt:A", "txt:", "txt", "txt:" + "x" * 11, "txt:" + "x" * 13, "status:" + "x" * 12],
+)
+def test_txt_malformed_payload_never_reaches_upstream(tmp_path, raw_payload):
+    """معرّف خام/حمولة فارغة/طول غير 12/نطاق مختلف ⇒ رفض محلي بلا أي نداء upstream."""
+    client = FakeClient()
+    ctx = _ctx(tmp_path, client)
+    q = CQ(raw_payload)
+    _run_txt(ctx, q)
+    assert ctx.bot.documents == []
+    assert client.conv_calls == 0
     assert client.exchange_calls == 0
+    assert q.edits[-1] == h._STATUS_REF_EXPIRED
+
+
+def test_txt_payload_length_independent_of_conversation_id_length(tmp_path):
+    """خصوصية المعرّف مقيسة حتميًا: طول الحمولة ثابت (16 حرفًا) لأي `cid` من 1 إلى 64
+    حرفًا، وبادئتها ثابتة، وباقيها رمز 12 حرفًا من الأبجدية المعلَنة ⇒ **لا يوجد موضع**
+    في الحمولة يمكن أن يحمل الـ`cid`، لأن البادئة والطول معروفان مسبقًا.
+
+    هذا هو البديل الحتمي الصحيح للشرط الاحتمالي `"B" not in payload`. المقياس هنا على
+    **بنية** الحمولة، لا على احتمال ظهور حرف معيّن داخل رمز عشوائي.
+
+    **تحذير مسجَّل من هذه المهمة:** النسخة الأولى من إعادة الكتابة استخدمت
+    `assert cid not in token` — وهو **نفس الخطأ الاحتمالي القديم** (الحرف `"A"` ظهر داخل
+    رمز عشوائي في تشغيل السويت الواسع). أُزيل عمدًا؛ لا يوجد أي تأكيد في هذا الملف يعتمد
+    على غياب محتوى عشوائي. البديل الحتمي الوحيد الصحيح هو التحقق من **المعنى**: الرمز
+    يربط بالـ`cid` عبر صف القاعدة (`lookup_callback_ref`)، لا عبر تضمينه نصًّا.
+    """
+    db = _ctx(tmp_path, FakeClient()).bot_data["db"]
+    lengths = set()
+    for cid in ("A", "B", "conv-1234", "x" * 64, "شات-عربي-طويل"):
+        payload = cb_refs.txt_payload(db, cid, 1)
+        lengths.add(len(payload))
+        assert payload.startswith(_TXT_PREFIX)
+        token = payload.removeprefix(_TXT_PREFIX)
+        assert len(token) == 12
+        assert all(ch in _TOKEN_ALPHABET for ch in token)
+    # `txt:` (4) + رمز (12) = 16 حرفًا دائمًا، مستقلاً عن cid (و ≤ 64 بايت لتيليجرام).
+    assert lengths == {16}
+    assert 16 <= 64
 
 
 def test_txt_missing_ref_fails_closed_without_upstream(tmp_path):

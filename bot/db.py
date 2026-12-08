@@ -782,6 +782,12 @@ class ConversationView:
     conversation_id: str
     chat_id: int
     message_id: int
+    # N-04: **محتوى** الشاشة، مش دليل تسليم. دي بصمة النص + شكل اللوحة بكامل
+    # السعة (مراجع الـcallback بتتطبّع لـ`family:*`)، عشان التحديث يتخطّى نفسه لو
+    # المحتوى ماتغيّرش. القيمة دي **لا** تثبت إن المستخدم شاف كل الأزرار: لو
+    # التسليم حصل والسعة مقفولة، الأزرار الناقصة مش بترجع بمجرد إن السعة تفضى —
+    # بترجع لما **المحتوى** يتغيّر أو لما المستخدم يعيد الفتح صراحةً. ممنوع
+    # استخدامها كسجل لما تم تسليمه فعلًا.
     last_fingerprint: str | None = None
     failures: int = 0
     next_check_at: str | None = None
@@ -10658,3 +10664,36 @@ class Database:
 
     def count_callback_refs(self) -> int:
         return self._count_callback_refs_nocommit()
+
+    def discard_callback_ref(
+        self,
+        token: str,
+        *,
+        telegram_id: int,
+        conversation_id: str,
+        action_scope: str,
+    ) -> bool:
+        """يحذف مرجعًا **أصدرته العملية الحالية وتحقّق أنها لم تُسلَّم** (WP-2/N-05).
+
+        ده **ليس** مسار صنع مساحة: `A4-a` بيمنع حذف مرجع حيّ عشان نفضّي السعة،
+        وده محفوظ — النداء هنا مش من `issue_callback_ref` ولا من التنظيف، ومعندوش
+        أي علاقة بالسعة. الغرض الوحيد: مرجع اتعمل `commit` وبعدين **ثبت** إن
+        التنفيذ ما وصلش لتيليجرام، فمنسيبهوش معلّقًا لحد انتهاء الـTTL.
+
+        الأمان: الحذف **مشروط** بالرمز نفسه + المالك + المحادثة + النطاق، فمستحيل
+        يمسح مرجعًا بتاع عملية تانية. ولو الرمز اتستهلك خلاص (`consumed_at` مش NULL)
+        يبقى اتحلّ لمستخدم ⇒ نرجّع False وبنسيبه (ماينفعش نبطل أثرًا اتنفّذ).
+
+        يرجّع True فقط لما صف واحد بالظبط اتحذف.
+        """
+        try:
+            with self._conn:
+                cur = self._conn.execute(
+                    "DELETE FROM callback_refs WHERE token = ? AND telegram_id = ? "
+                    "AND conversation_id = ? AND action_scope = ? AND consumed_at IS NULL",
+                    (str(token), int(telegram_id), str(conversation_id), str(action_scope)),
+                )
+                return cur.rowcount == 1
+        except sqlite3.Error as exc:  # تنظيف غير حرج: أفضل من رفع استثناء يخفي الأصل
+            log.warning("تعذّر إبطال مرجع callback غير مُسلَّم (%s)", type(exc).__name__)
+            return False

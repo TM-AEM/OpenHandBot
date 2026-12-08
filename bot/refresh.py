@@ -39,7 +39,7 @@ from .db import (
 from .errors import ApiError
 from .files import FileStatus, IdentityCache, authorize_conversation_detailed
 from .message_edit import MessageEditCoordinator, get_message_edit_coordinator
-from .messages import escape_html, format_conversation_view, get_status, is_terminal, split_message
+from .messages import escape_html, get_status, is_terminal, split_message
 from .notifier import _retry_after_seconds
 from .outbox import _BaseWorker, is_permanent
 
@@ -47,6 +47,10 @@ log = logging.getLogger(__name__)
 
 REFRESH_INTERVAL_SECONDS = 35
 MAX_REFRESH_BACKOFF_SECONDS = 15 * 60
+
+# R-03: مرجع callback صادر من عملية تسليم واحدة — `(scope, token)`.
+# يُستخدم لتجميع ما أصدرته العملية بالظبط ثم سحب **غير المُسلَّم** منه فقط (N-05).
+IssuedRef = tuple[str, str]
 REFRESH_LEASE_SECONDS = 120
 # One worker processes one due row at a time. This is the explicit bound on
 # concurrent OpenHands/Telegram work; it is intentionally not a second worker pool.
@@ -66,18 +70,6 @@ _PERMANENT_EDIT_MARKERS = (
 )
 
 
-_REF_FAMILIES = ("status", "cost", "copy", "full", "txt")
-
-
-def _preview_ref(scope: str) -> str:
-    """Deterministic non-persistent placeholder used only for fingerprinting.
-
-    ``view_fingerprint`` normalises real references to ``family:*``; returning
-    ``*`` here lets refresh compare the rendered shape without issuing rows.
-    """
-    return "*"
-
-
 def _fingerprint_keyboard(markup):
     try:
         keyboard = markup.to_dict() if markup is not None else None
@@ -94,7 +86,7 @@ def _fingerprint_keyboard(markup):
                 callback_data = button.get("callback_data")
                 if not isinstance(callback_data, str):
                     continue
-                for family in _REF_FAMILIES:
+                for family in kb.REF_FAMILIES:
                     if callback_data.startswith(f"{family}:"):
                         button["callback_data"] = f"{family}:*"
                         break
@@ -185,8 +177,30 @@ class ConversationRefreshService:
         text: str,
         markup,
         terminal: bool,
+        fingerprint: str | None = None,
     ) -> int | None:
         """Record the actual Telegram message just rendered by an explicit open.
+
+        ``fingerprint`` is the canonical (capacity-independent) digest of the
+        screen: text plus the keyboard shape a full-capacity render would have.
+        Callers that can render a preview pass it explicitly so a screen opened
+        while callback-ref capacity was short is not mistaken for changed content
+        on the next refresh. When omitted, the digest of ``markup`` is used.
+
+        What the stored digest does and does not mean (N-04):
+
+        * It identifies **content**. It is the guard that stops the refresh worker
+          from re-editing an identical screen, so it must not vary with the number
+          of callback refs that happened to be available.
+        * It is **not** a delivery receipt. ``markup`` may have been rendered while
+          capacity was short, in which case some action buttons were omitted
+          fail-closed. The stored digest still describes the full-capacity screen.
+        * Consequently, capacity becoming available does **not** by itself restore
+          omitted buttons. An unchanged refresh remains a no-op by design: editing
+          would replace a keyboard the user is already using (M-01). The omitted
+          buttons return when the content actually changes — which yields a new
+          digest and a real edit — or when the user reopens the conversation
+          explicitly, which re-renders and records a fresh view.
 
         The open itself already fetched fresh data, so the next periodic check is one
         full interval away. A terminal view is stored inactive but not superseded, so a
@@ -217,7 +231,8 @@ class ConversationRefreshService:
                 conversation_id,
             )
             return None
-        fingerprint = view_fingerprint(text, markup)
+        if fingerprint is None:
+            fingerprint = view_fingerprint(text, markup)
         next_check = None if terminal else self.deadline(REFRESH_INTERVAL_SECONDS)
         try:
             view_id = self.db.upsert_conversation_view(
@@ -324,13 +339,64 @@ class ConversationRefreshService:
         if changed:
             self.wake()
 
-    def _ref_issuer(self, target: ConversationView):
+    def _ref_issuer(self, target: ConversationView, issued: list[IssuedRef] | None = None):
+        """Ref issuer for a real delivery.
+
+        ``issued`` collects ``(family, token)`` pairs in emission order. The caller
+        uses it to retract *only* the refs this operation created, and only when it
+        can prove the edit never reached Telegram (WP-2/N-05).
+        """
+
         def issue(scope: str) -> str:
-            return self.db.issue_callback_ref(
+            token = self.db.issue_callback_ref(
                 target.conversation_id, target.telegram_id, scope
             )
+            if issued is not None:
+                issued.append((scope, token))
+            return token
 
         return issue
+
+    def _retract_undelivered_refs(
+        self, target: ConversationView, issued: list[IssuedRef]
+    ) -> int:
+        """Delete refs this operation issued but provably never delivered.
+
+        Safety rules, in order of importance:
+
+        1. Only tokens recorded in ``issued`` are touched — never a ref belonging to
+           another operation, another target, or an earlier delivery.
+        2. Deletion is additionally conditioned on owner + conversation + scope +
+           unconsumed in the database, so a token that somehow already resolved is
+           left alone.
+        3. Callers must only invoke this when non-delivery is *proven*. That holds for
+           failures raised before the Telegram call is awaited, and for **explicit
+           error responses** from Telegram that reject the request outright
+           (`oversized`, `permanent`, and `retry`/429 — the API answered instead of
+           applying the edit). It does **not** hold for an ambiguous outcome
+           (timeout, connection drop, cancellation), where the edit may already have
+           been applied; those refs are deliberately left to expire at their TTL.
+        """
+        removed = 0
+        for scope, token in issued:
+            try:
+                if self.db.discard_callback_ref(
+                    token,
+                    telegram_id=target.telegram_id,
+                    conversation_id=target.conversation_id,
+                    action_scope=scope,
+                ):
+                    removed += 1
+            except Exception as exc:  # noqa: BLE001 — cleanup must not mask the cause
+                log.warning(
+                    "تعذّر سحب مرجع callback غير مُسلَّم (%s)", type(exc).__name__
+                )
+        if removed:
+            log.info(
+                "سُحبت %d مراجع callback لم تُسلَّم للشات %s",
+                removed, target.conversation_id,
+            )
+        return removed
 
     async def refresh(self, target: ConversationView) -> None:
         """Run one refresh while guaranteeing cleanup of the lease it owns.
@@ -387,7 +453,16 @@ class ConversationRefreshService:
                 return
 
             watched = self.db.is_watched(target.conversation_id)
-            text, reply_cut = format_conversation_view(conv, user_text, reply)
+            # R-01: نفس باني النص المشترك اللي الفتح الصريح بيستخدمه — فالملاحظة
+            # بتاعة المعرّف الطويل جزء من المحتوى في المسارين، وبصمة التحديث ما
+            # تختلفش عن بصمة الفتح لمجرد اختلاف المسار.
+            text, reply_cut = kb.conversation_view_text(
+                conv,
+                user_text,
+                reply,
+                conversation_id=target.conversation_id,
+                mini_app_available=bool(self._mini_app_url),
+            )
             files_cb = (
                 self._files_cb_factory(target.conversation_id)
                 if self._files_cb_factory is not None
@@ -407,12 +482,23 @@ class ConversationRefreshService:
                 )
 
             try:
-                preview_markup = render(_preview_ref)
+                preview_markup = render(kb.preview_ref)
             except ValueError:
                 # A conversation id that cannot fit Telegram callback limits is a
                 # permanent rendering failure, not a transient upstream failure.
                 self._deactivate(target, superseded=True)
                 return
+            # Canonical digest: the text plus the keyboard shape a full-capacity
+            # render would produce. It is deliberately independent of which families
+            # could obtain a reference right now, so a capacity-degraded delivery is
+            # never mistaken for changed content on the next refresh.
+            #
+            # N-04: this is *content identity*, not delivery state. It never proves
+            # that the keyboard a user is currently looking at carried every button,
+            # and it is not repaired merely by capacity becoming available — an
+            # unchanged refresh stays a no-op. The digest also covers the payload
+            # that is actually sent (the raw text; ``_edit`` only HTML-escapes it),
+            # so it cannot drift from the delivered message body.
             fingerprint = view_fingerprint(text, preview_markup)
 
             if fingerprint != target.last_fingerprint:
@@ -436,30 +522,70 @@ class ConversationRefreshService:
                         # P-2: issue real refs only after ownership is confirmed and
                         # while holding the edit lock. A stale target never persists
                         # refs that cannot be delivered.
+                        #
+                        # N-05: everything fallible *before* delivery is done first —
+                        # the preview render above, the ownership checks, and the
+                        # text split — so a failure there cannot strand a reference.
+                        # After issuance, non-delivery is proven in two situations:
+                        # (a) a failure raised while rendering the real markup (nothing
+                        # has been awaited yet); (b) an **explicit error response** from
+                        # Telegram (`oversized`, `permanent`, and — since N-04 — `retry`,
+                        # i.e. 429), which means the edit was rejected and not applied.
+                        # Only a genuinely ambiguous outcome (a timeout, connection drop
+                        # or cancellation, where the request may already have been
+                        # accepted) leaves the refs alone to expire at their TTL.
+                        issued: list[IssuedRef] = []
                         try:
-                            markup = render(self._ref_issuer(target))
+                            markup = render(self._ref_issuer(target, issued))
                         except ValueError:
+                            # Contract violation (unknown scope / bad id): provably
+                            # nothing reached Telegram, so retract what we created.
+                            self._retract_undelivered_refs(target, issued)
                             self._deactivate(target, superseded=True)
                             return
-                        fingerprint = view_fingerprint(text, markup)
-                        if fingerprint != current.last_fingerprint:
-                            outcome, retry_after = await self._edit(target, text, markup)
-                            if outcome == "retry":
-                                self._defer(target, "Telegram RetryAfter", retry_after=retry_after)
-                                return
-                            if outcome == "oversized":
-                                log.warning(
-                                    "عرض الشات %s تجاوز حد رسالة تيليجرام؛ إيقاف التحديث التلقائي",
-                                    target.conversation_id,
-                                )
-                                self._deactivate(target, superseded=True)
-                                return
-                            if outcome == "permanent":
-                                self._deactivate(target, superseded=True)
-                                return
-                            if outcome == "transient":
-                                self._defer(target, "فشل مؤقت في تعديل رسالة تيليجرام")
-                                return
+                        except BaseException:
+                            # Any other failure here, including cancellation, happens
+                            # before the Telegram call is awaited — no delivery can
+                            # have occurred, so retract and re-raise/return.
+                            self._retract_undelivered_refs(target, issued)
+                            raise
+                        outcome, retry_after = await self._edit(target, text, markup)
+                        if outcome == "retry":
+                            # N-04: `RetryAfter` (429) ردّ **صريح** من تيليجرام على
+                            # الطلب: اترفض بسبب flood limits ومااتنفّذش — مش مهلة ولا
+                            # انقطاع اتصال. يعني عدم التسليم **مُبرهَن** بنفس المنطق
+                            # اللي بيخلّي `oversized`/`permanent` قابلين للسحب.
+                            #
+                            # السحب **قبل** الجدولة: المحاولة الجاية بتبني لوحة جديدة
+                            # بـ`_ref_issuer` وبتصدر مراجع جديدة، فالمراجع بتاعة المحاولة
+                            # المرفوضة كانت هتفضل حيّة لحد الـTTL وتاكل من السعة بلا أي
+                            # فايدة (تكرار 429 كان بيجمّع صفوف ميتة).
+                            self._retract_undelivered_refs(target, issued)
+                            self._defer(target, "Telegram RetryAfter", retry_after=retry_after)
+                            return
+                        if outcome == "oversized":
+                            # R-07: تيليجرام **رفض** التعديل صراحةً (الرسالة أطول من
+                            # الحدّ) ⇒ التعديل **مااتطبّقش**، فعدم التسليم مُبرهَن
+                            # (ردّ صريح من الخدمة، مش مهلة/انقطاع). نسحب المراجع
+                            # الصادرة قبل الإيقاف بدل ما تفضل لحد الـTTL.
+                            self._retract_undelivered_refs(target, issued)
+                            log.warning(
+                                "عرض الشات %s تجاوز حد رسالة تيليجرام؛ إيقاف التحديث التلقائي",
+                                target.conversation_id,
+                            )
+                            self._deactivate(target, superseded=True)
+                            return
+                        if outcome == "permanent":
+                            # R-07: رفض دائم (محظور/بلا صلاحية/رسالة قديمة) ⇒ ردّ صريح
+                            # يعني التعديل مااتطبّقش ⇒ سحب المراجع الصادرة.
+                            self._retract_undelivered_refs(target, issued)
+                            self._deactivate(target, superseded=True)
+                            return
+                        if outcome == "transient":
+                            # غامض (مهلة/انقطاع/خطأ شبكة): ممكن تيليجرام يكون طبّق
+                            # التعديل ⇒ ممنوع السحب، المراجع تنتهي بالـTTL.
+                            self._defer(target, "فشل مؤقت في تعديل رسالة تيليجرام")
+                            return
 
             # Re-check again before committing the result/cache. A superseded target
             # must never write its old fingerprint or exchange into the new target.

@@ -10,6 +10,7 @@ import os
 import re
 import sqlite3
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Callable
 from urllib.parse import urlsplit
@@ -33,6 +34,7 @@ from . import outbox
 from . import deletion
 from . import update_outcomes
 from .attachment_text import validate_accompanying_text
+from .refresh import IssuedRef, view_fingerprint
 # OHB2-SW03: سياسة إعادة المحاولة **المشتركة** معرّفة في طبقة القاعدة (مصدر واحد)، وبنعيد
 # تصديرها بأسماء الوحدة دي عشان التوافق الخلفي مع الاستدعاءات/الاختبارات القائمة.
 from .db import (
@@ -63,7 +65,6 @@ from .files import (
 from .message_edit import get_message_edit_coordinator
 from .messages import (
     escape_html,
-    format_conversation_view,
     format_cost,
     get_status,
     is_terminal,
@@ -325,6 +326,83 @@ def _ref_issuer(
     return issue
 
 
+class _IssuedRefs:
+    """مراجع callback صادرة لعملية تسليم **واحدة**، مع سحب مُقيَّد (N-05 / R-02).
+
+    بيجمع `(scope, token)` وقت الإصدار، و`retract()` بيمسح **الصفوف دي بس** وبشرط
+    إنها لسه غير مستهلكة. الحذف مشروط في القاعدة بـ(token, owner, conversation,
+    scope, consumed_at IS NULL) عبر `Database.discard_callback_ref` — فمستحيل يمس
+    مرجعًا بتاع عملية تانية (تسليم سابق، محادثة تانية، نطاق تاني) أو مرجعًا اتحلّ
+    لمستخدم. اللي بيفرّق «مرجع العملية دي» عن «مرجع تسليم سابق» هو قائمة `issued`
+    نفسها؛ مفيش عمود في المخطط بيميّزهم.
+
+    **إمتى بيتسحب (مسارات الـhandlers):** `retract()` بيتنادى من `_issued_refs` لما
+    كتلة **بناء** اللوحة ترمي — وده دايمًا **قبل** أي `await` لتيليجرام، فالتسليم
+    مستحيل يكون حصل. أي فشل بعد ما نداء العرض/التعديل يتعمله `await` — **بما فيه
+    رفض صريح من تيليجرام** — بيتعامل هنا على إنه غامض/عابر، والمراجع بتفضل لحد
+    الـTTL. (تصنيف `_is_transient_telegram_error` الموجود في الملف ده بيخصّ إعادة
+    محاولة دفعات الـoutbox — OHB2-WP-04 — ومش مستخدم هنا ولا بيوصل لـ`retract()`.)
+
+    **مش نفس عقد `bot.refresh._retract_undelivered_refs` بالظبط:** الدالة دي بتسحب
+    كمان **بعد** الـ`await` لما `_edit` تصنّف رد تيليجرام كرفض صريح — `oversized`،
+    `permanent`، أو `RetryAfter` (429 مصحوب بـ`parameters.retry_after`) — لأن الرد
+    الصريح معناه إن التعديل **مااتطبّقش**. مسارات الـhandlers ماعندهاش الوصل ده
+    (الـ`retract()` مش موصول بأي تصنيف لاستثناءات التسليم)، فبتفضل على السياسة
+    الأكثر تحفّظًا: سحب قبل الـ`await` بس، وإبقاء بعدها.
+
+    في الحالتين ده **مش** تسليم «مرة واحدة بالظبط»: مرجع اتسلم فعلًا بيفضل صالح لحد
+    ما يستهلك أو تنتهي مدة الـTTL.
+    """
+
+    def __init__(self, context: ContextTypes.DEFAULT_TYPE, conversation_id: str, telegram_id: int):
+        self._db = context.bot_data["db"]
+        self._conversation_id = conversation_id
+        self._telegram_id = telegram_id
+        self.issued: list[IssuedRef] = []
+
+    def issue(self, scope: str) -> str:
+        token = self._db.issue_callback_ref(
+            self._conversation_id, self._telegram_id, scope
+        )
+        self.issued.append((scope, token))
+        return token
+
+    def retract(self) -> int:
+        removed = 0
+        for scope, token in self.issued:
+            try:
+                if self._db.discard_callback_ref(
+                    token,
+                    telegram_id=self._telegram_id,
+                    conversation_id=self._conversation_id,
+                    action_scope=scope,
+                ):
+                    removed += 1
+            except Exception as exc:  # noqa: BLE001 — تنظيف ما يحجبش سبب الفشل الأصلي
+                log.warning(
+                    "تعذّر سحب مرجع callback غير مُسلَّم (%s)", type(exc).__name__
+                )
+        return removed
+
+
+@contextmanager
+def _issued_refs(
+    context: ContextTypes.DEFAULT_TYPE, conversation_id: str, telegram_id: int
+):
+    """يسحب المراجع الصادرة لو الكتلة رمَت **قبل** أي `await` لتيليجرام.
+
+    الاستخدام: لفّ بناء اللوحة (وباقي العمل المحلي) فقط، واقفل الكتلة **قبل**
+    استدعاء العرض/التعديل. أي استثناء جوه الكتلة (بما فيه `CancelledError`) معناه إن
+    التسليم ما حصلش ⇒ سحب. أي فشل بعد الكتلة غامض ⇒ إبقاء.
+    """
+    batch = _IssuedRefs(context, conversation_id, telegram_id)
+    try:
+        yield batch
+    except BaseException:
+        batch.retract()
+        raise
+
+
 def _callback_token(data: object, scope: str) -> str | None:
     prefix = f"{scope}:"
     if not isinstance(data, str) or not data.startswith(prefix):
@@ -390,12 +468,14 @@ def _conversation_actions_or_files(
     if not kb.conversation_callbacks_fit(conversation_id):
         return kb.files_only_menu(files_cb)
     try:
-        return kb.conversation_actions(
-            conversation_id,
-            files_cb=files_cb,
-            refs=_ref_issuer(context, conversation_id, telegram_id),
-            **kwargs,
-        )
+        # R-02: أي فشل في البناء قبل التسليم ⇒ سحب المراجع الصادرة (مفيش await هنا).
+        with _issued_refs(context, conversation_id, telegram_id) as refs:
+            return kb.conversation_actions(
+                conversation_id,
+                files_cb=files_cb,
+                refs=refs.issue,
+                **kwargs,
+            )
     except ValueError:
         return kb.files_only_menu(files_cb)
 
@@ -494,6 +574,33 @@ async def _invalidate_refresh_target(update: Update, context: ContextTypes.DEFAU
     return True
 
 
+def _conversation_preview_fingerprint(
+    text: str,
+    conversation_id: str,
+    watched: bool,
+    *,
+    has_reply: bool,
+    reply_cut: bool,
+    mini_app_url: str,
+    files_cb: str,
+) -> str:
+    """بصمة الشاشة الثابتة: النص + شكل اللوحة لو السعة كانت متاحة بالكامل.
+
+    بتُحسب من لوحة معاينة (`kb.preview_ref`) بدون أي كتابة في قاعدة البيانات، عشان
+    تسجيل الفتح ما يعتمدش على أزرار نجحت أو فشلت في الحصول على مرجع (M-01).
+    """
+    preview = kb.conversation_actions(
+        conversation_id,
+        watched,
+        has_reply=has_reply,
+        reply_cut=reply_cut,
+        mini_app_url=mini_app_url,
+        files_cb=files_cb,
+        refs=kb.preview_ref,
+    )
+    return view_fingerprint(text, preview)
+
+
 def _register_conversation_view(
     context,
     *,
@@ -503,6 +610,7 @@ def _register_conversation_view(
     text: str,
     markup,
     conv: dict,
+    fingerprint: str | None = None,
 ) -> None:
     """يسجّل رسالة العرض الحالية للتحديث التلقائي (لو الخدمة مربوطة).
 
@@ -522,6 +630,7 @@ def _register_conversation_view(
         text=text,
         markup=markup,
         terminal=is_terminal(get_status(conv)),
+        fingerprint=fingerprint,
     )
 
 
@@ -1535,17 +1644,42 @@ async def _open_conversation_view(
     _store_exchange(context, conversation_id, user_text, reply)
     db = context.bot_data["db"]
     watched = db.is_watched(conversation_id)
-    text, reply_cut = format_conversation_view(conv, user_text, reply)
-    text += _long_id_note(conversation_id, mini_app_available=bool(_mini_app_url(context)))
-    markup = kb.conversation_actions(
-        conversation_id,
-        watched,
-        has_reply=reply is not None,
-        reply_cut=reply_cut,
-        mini_app_url=_mini_app_url(context),
-        files_cb=_files_open_cb(context, conversation_id),
-        refs=_ref_issuer(context, conversation_id, update.effective_user.id),
+    mini_app_url = _mini_app_url(context)
+    # R-01: النص من **نفس** الباني المشترك اللي `refresh` بيستخدمه، فالملاحظة بتاعة
+    # المعرّف الطويل (F-05) موجودة في المسارين وبصمة المحتوى متطابقة.
+    text, reply_cut = kb.conversation_view_text(
+        conv,
+        user_text,
+        reply,
+        conversation_id=conversation_id,
+        mini_app_available=bool(mini_app_url),
     )
+    files_cb = _files_open_cb(context, conversation_id)
+    # R-02: البناء + حساب البصمة عمل محلي بالكامل (مفيش `await` لتيليجرام)، فأي فشل
+    # هنا — بما فيه الإلغاء — يعني إن التسليم ما حصلش ⇒ المراجع الصادرة تتسحب. الكتلة
+    # تُقفل **قبل** `_display_conversation_view`، لأن أي فشل بعد الـawait غامض.
+    with _issued_refs(context, conversation_id, update.effective_user.id) as refs:
+        markup = kb.conversation_actions(
+            conversation_id,
+            watched,
+            has_reply=reply is not None,
+            reply_cut=reply_cut,
+            mini_app_url=mini_app_url,
+            files_cb=files_cb,
+            refs=refs.issue,
+        )
+        # البصمة المسجّلة لازم تكون **مستقلة عن سعة المراجع**: لو السعة كانت ضيقة وقت
+        # الفتح، اللوحة المسلّمة بتكون ناقصة أزرار، وبصمة اللوحة دي كانت هتخلّي أول
+        # تحديث تلقائي يفتكر إن المحتوى اتغيّر ويعمل تعديل بلا داعي (M-01).
+        preview_fingerprint = _conversation_preview_fingerprint(
+            text,
+            conversation_id,
+            watched,
+            has_reply=reply is not None,
+            reply_cut=reply_cut,
+            mini_app_url=mini_app_url,
+            files_cb=files_cb,
+        )
     # نحفظ آخر شات مفتوح/مختار بعد ما العرض يظهر فعلاً، عشان فشل العرض ما يغيّرش الهدف.
     # لا نُنشئ حالة `route` (توجيه تلقائي خاص بالشات) بعد إزالة هذه الميزة؛ نمسح أي
     # حالة انتظار مؤقتة ونحفظ `last_accessed` والنتيجة في معاملة واحدة.
@@ -1566,6 +1700,7 @@ async def _open_conversation_view(
             text=text,
             markup=markup,
             conv=conv,
+            fingerprint=preview_fingerprint,
         )
         return True
     # OHB2-STAGE2-HIGH-ACK-BLOCKING-FIX: العرض هو المحتوى اللي المستخدم طلبه؛ فشل تسليمه
@@ -1967,15 +2102,18 @@ async def watch_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE)
         update_outcomes.DURABLE_COMPLETED,
         new_lifecycle=False, reengage=True,
     )
-    await _safe_edit(
-        q,
-        "تمام، الشات اتضاف للمتابعة ✅",
-        reply_markup=kb.conversation_actions(
+    # R-02: بناء اللوحة عمل محلي — لو فشل، المراجع الصادرة تتسحب قبل أي تسليم.
+    with _issued_refs(context, conversation_id, update.effective_user.id) as refs:
+        markup = kb.conversation_actions(
             conversation_id,
             True,
             files_cb=_files_open_cb(context, conversation_id),
-            refs=_ref_issuer(context, conversation_id, update.effective_user.id),
-        ),
+            refs=refs.issue,
+        )
+    await _safe_edit(
+        q,
+        "تمام، الشات اتضاف للمتابعة ✅",
+        reply_markup=markup,
     )
 
 
@@ -2162,15 +2300,18 @@ async def show_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     link = pr_url(conv)
     if link:
         lines.append(f"الـ PR: {link}")
+    # R-02: البناء محلي ⇒ فشله يعني عدم تسليم مؤكَّد، فالمراجع الصادرة تتسحب.
+    with _issued_refs(context, conversation_id, update.effective_user.id) as refs:
+        markup = kb.conversation_actions(
+            conversation_id,
+            files_cb=_files_open_cb(context, conversation_id),
+            refs=refs.issue,
+        )
     # OHB2-SW-05: لازم ناخد بالنا من القيمة الراجعة — العرض ده هو المحتوى الوحيد اللي
     # المستخدم طلبه، ففشل عرضه (False) لازم يتسجّل صريح بدل ما نرجّع وكأننا نجحنا.
     if not await _edit_or_send(
         q, "\n".join(lines), q.message.chat_id, context.bot,
-        reply_markup=kb.conversation_actions(
-            conversation_id,
-            files_cb=_files_open_cb(context, conversation_id),
-            refs=_ref_issuer(context, conversation_id, update.effective_user.id),
-        ),
+        reply_markup=markup,
     ):
         log.warning("تعذّر عرض حالة الشات %s (فشل تعديل/إرسال تيليجرام).", conversation_id)
         mark_display_failed(update, context, "show_status_display_failed")
@@ -2211,14 +2352,17 @@ async def show_cost(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
         mark_explicitly_ignored(update, context)
         return
+    # R-02: البناء محلي ⇒ فشله يعني عدم تسليم مؤكَّد، فالمراجع الصادرة تتسحب.
+    with _issued_refs(context, conversation_id, update.effective_user.id) as refs:
+        markup = kb.conversation_actions(
+            conversation_id,
+            files_cb=_files_open_cb(context, conversation_id),
+            refs=refs.issue,
+        )
     # OHB2-SW-05: نفس منطق show_status — فشل عرض التكلفة يتسجّل بدل ما يتجاهله الكود.
     if not await _edit_or_send(
         q, format_cost(conv.get("metrics")), q.message.chat_id, context.bot,
-        reply_markup=kb.conversation_actions(
-            conversation_id,
-            files_cb=_files_open_cb(context, conversation_id),
-            refs=_ref_issuer(context, conversation_id, update.effective_user.id),
-        ),
+        reply_markup=markup,
     ):
         log.warning("تعذّر عرض تكلفة الشات %s (فشل تعديل/إرسال تيليجرام).", conversation_id)
         mark_display_failed(update, context, "show_cost_display_failed")
