@@ -474,7 +474,7 @@ R-01/R-05/R-07 and N-04 additions).
 > AST-identical apart from docstrings, so **no runtime change**) and
 > `tests/test_automatic_conversation_refresh.py` (P-03 — one added regression test, now
 > **72** unique `def test_`). The authoritative current hashes are in
-> `docs/reviews/OHB2-PHASE2-WP2-P01-P02-P03-REMEDIATION-20261208.md` §8. The table is
+> `docs/reviews/OHB2-PHASE2-WP2-P01-P02-P03-REMEDIATION-20261208.md` §7. The table is
 > left unmodified as the record of the earlier task, following the same convention this
 > section already sets for §1.1 and §7.1.
 
@@ -512,7 +512,7 @@ R-01/R-05/R-07 and N-04 additions).
    >
    > What actually changed in `tests/test_reply_txt_file_button.py` (same test name,
    > `test_txt_ref_for_missing_conversation_cannot_fall_back`, docstring at lines
-   > 343–354): the probabilistic assertion `assert "B" not in payload` was **removed**
+   > 343–356): the probabilistic assertion `assert "B" not in payload` was **removed**
    > and replaced with deterministic checks — the `txt:` prefix and single separator,
    > the 12-character token drawn from the declared alphabet, the DB row bound to
    > owner + conversation `B` + scope `txt` and still unconsumed, fail-closed

@@ -81,7 +81,7 @@ was stale.
 | That site is the `_issued_refs` context manager's `except BaseException` | `handlers.py:384-389` |
 | The manager wraps **only** keyboard construction; the block closes before delivery | `handlers.py:1647-1656` (and the other four sites at `:458, :2092, :2290, :2342`) |
 | No handler path retracts after a delivery `await` | only one `.retract()` call site exists, inside the pre-await block |
-| `RetryAfter` is never wired to ref retraction in handlers | the file's `RetryAfter` usage (`:25, :923`) belongs to `_is_transient_telegram_error`, which governs **outbox batch retry** (OHB2-WP-04), not the ref lifecycle |
+| `RetryAfter` is never wired to ref retraction in handlers | the file's `RetryAfter` usage (`:25, :923`) belongs to `_is_transient_operational_error`, which governs **outbox batch retry** (OHB2-WP-04), not the ref lifecycle |
 
 ### 2.3 What was changed
 
@@ -175,7 +175,7 @@ Two documentation edits in
    (`bot/handlers.py`, `tests/test_automatic_conversation_refresh.py`). Without it, P-02
    would have been re-created in the same file by the P-01/P-03 edits. The pointer records
    the new facts (P-01 = docstring only, no runtime change; P-03 = one added test, now 72
-   unique `def test_`) and directs the reader to §8 of this report for authoritative
+   unique `def test_`) and directs the reader to §7 of this report for authoritative
    hashes. **The §7.2 table itself was left unmodified**, following the convention §7.2
    already sets for §1.1 and §7.1.
 
