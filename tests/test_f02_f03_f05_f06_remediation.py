@@ -231,9 +231,8 @@ def test_f05_skipped_items_are_reported_not_hidden():
 
 def test_f05_fallback_text_contains_full_id_without_truncation():
     long_id = "a" * 64
-    for available in (True, False):
-        text = kb.long_id_fallback_text(long_id, mini_app_available=available)
-        assert long_id in text
+    text = kb.long_id_fallback_text(long_id)
+    assert long_id in text
 
 
 def test_f05_btn_still_rejects_oversized_static_callback():
@@ -342,19 +341,8 @@ def test_f03_review_authorization_transient_read_is_retryable():
 # ------------------------------------- F-05: fallback works with Mini App disabled
 
 
-def test_f05_fallback_text_mini_app_enabled_points_to_app():
-    text = kb.long_id_fallback_text("a" * 64, mini_app_available=True)
-    assert "/app" in text
-    assert "/chat" not in text
-    assert "a" * 64 in text
 
 
-def test_f05_fallback_text_mini_app_disabled_is_honest_and_supported():
-    text = kb.long_id_fallback_text("a" * 64, mini_app_available=False)
-    assert "/app" not in text, "ممنوع إحالة لمسار متعطّل"
-    assert "متعطّل" in text
-    assert "/chat" in text
-    assert "a" * 64 in text
 
 
 def test_f05_disabled_text_only_references_registered_commands():
@@ -362,20 +350,17 @@ def test_f05_disabled_text_only_references_registered_commands():
     from bot.app import BOT_COMMANDS
 
     names = {name for name, _ in BOT_COMMANDS}
-    text = kb.long_id_fallback_text("a" * 64, mini_app_available=False)
+    text = kb.long_id_fallback_text("a" * 64)
     assert "/chat" in text and "chat" in names
+    # OHB2-REMOVE-MINI-APP: `/app` اتشال من البوت ⇒ ممنوع يظهر في أي نص بديل.
+    assert "/app" not in text
 
 
-def test_f05_note_passes_availability_through():
+def test_f05_note_has_no_reference_to_removed_app_command():
+    """النص البديل (المفرد والقايمة) مايشاورش على أمر متشال من البوت."""
     long_id = "a" * 64
-    enabled = h._long_id_note(long_id, mini_app_available=True)
-    disabled = h._long_id_note(long_id, mini_app_available=False)
-    assert "/app" in enabled and "/app" not in disabled
-    assert long_id in enabled and long_id in disabled
-
-
-def test_f05_items_note_uses_availability():
-    long_ids = ["a" * 64, "b" * 64]
-    note = h._long_id_note_for_items([{"id": x} for x in long_ids], mini_app_available=False)
-    assert "/app" not in note
-    assert all(x in note for x in long_ids)
+    single = h._long_id_note(long_id)
+    many = h._long_id_note_for_items([{"id": long_id}])
+    for note in (single, many):
+        assert long_id in note
+        assert "/app" not in note

@@ -129,27 +129,6 @@ def test_rejection_message_does_not_leak_url_credentials():
 
 
 # =====================================================================
-# OHB2-03: MINI_APP_URL (اختياري، لازم https عام)
+# OHB2-REMOVE-MINI-APP: قسم اختبارات `MINI_APP_URL` اتشال مع الميزة نفسها
+# (الحقل مش موجود في `Config` خلاص، فمفيش عقد يتختبر).
 # =====================================================================
-def test_mini_app_url_defaults_empty():
-    assert load_config(_base()).mini_app_url == ""
-
-
-def test_mini_app_url_valid_https_accepted():
-    cfg = load_config(_base(MINI_APP_URL="https://app.example.com/mini"))
-    assert cfg.mini_app_url == "https://app.example.com/mini"
-
-
-def test_mini_app_url_http_rejected():
-    with pytest.raises(ConfigError):
-        load_config(_base(MINI_APP_URL="http://app.example.com/mini"))
-
-
-def test_mini_app_url_loopback_rejected():
-    with pytest.raises(ConfigError):
-        load_config(_base(MINI_APP_URL="https://localhost:8000/mini"))
-
-
-def test_mini_app_url_garbage_rejected():
-    with pytest.raises(ConfigError):
-        load_config(_base(MINI_APP_URL="not a url"))

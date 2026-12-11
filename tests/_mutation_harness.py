@@ -37,52 +37,37 @@ MUTATIONS: list[dict] = [
             "        return None, FileStatus.UNAUTHORIZED, None"
         ),
         "detect": ["pytest",
-                   "tests/test_files_service.py::test_list_files_denies_other_owner",
-                   "tests/test_a2_conversation_authz.py::test_read_route_other_owner_forbidden"],
+                   "tests/test_files_service.py::test_list_files_denies_other_owner"],
     },
     {
         "id": "M2",
-        "target": "Skip conversation-ID validation",
-        "file": "bot/web/services.py",
+        "target": "Weaken conversation-ID shape validation (bot layer)",
+        "file": "bot/files.py",
         "old": (
-            '    text = (value or "").strip()\n'
-            "    if not is_valid_conversation_id(text):\n"
-            '        raise ValidationError("معرّف غير صالح")\n'
-            "    return text"
+            "def is_valid_conversation_id(value: str | None) -> bool:\n"
+            '    """هل المعرّف آمن للاستخدام في مسار الـ URL؟ (بدون مسافات/سلاش/اجتياز)."""\n'
+            "    return isinstance(value, str) and bool(_ID_RE.match(value))"
         ),
         "new": (
-            '    text = (value or "").strip()\n'
-            "    # M2 mutation: id-shape validation skipped (weak space/length check only)\n"
-            '    if not text or len(text) > 200 or " " in text:\n'
-            '        raise ValidationError("معرّف غير صالح")\n'
-            "    return text"
+            "def is_valid_conversation_id(value: str | None) -> bool:\n"
+            '    """M2 mutation: weak shape check (no spaces, bounded length only)."""\n'
+            "    return isinstance(value, str) and bool(value) and len(value) <= 200 and ' ' not in value"
         ),
         "detect": ["pytest",
-                   "tests/test_a2_conversation_authz.py::test_space_free_invalid_id_is_400_and_no_upstream_across_all_read_routes"],
+                   "tests/test_files_service.py::test_invalid_conversation_ids",
+                   "tests/test_files_service.py::test_valid_conversation_ids"],
     },
     {
         "id": "M3",
-        "target": "Allow NaN or Infinity (Mini App cost)",
-        "file": "bot/web/services.py",
+        "target": "Allow NaN or Infinity in cost numbers (bot layer)",
+        "file": "bot/messages.py",
         "old": ("    if isinstance(value, float) and not math.isfinite(value):\n"
                 "        return None"),
         "new": ("    if False:  # M3 mutation: NaN/Infinity allowed\n"
                 "        return None"),
         "detect": ["pytest",
-                   "tests/test_a2_cost_numeric.py::test_as_number_rejects_non_finite_and_non_numbers",
-                   "tests/test_a2_cost_numeric.py::test_route_nan_infinity_never_reach_frontend"],
-    },
-    {
-        "id": "M4",
-        "target": "Allow boolean cost values (Mini App cost)",
-        "file": "bot/web/services.py",
-        "old": ("    if isinstance(value, bool) or not isinstance(value, (int, float)):\n"
-                "        return None"),
-        "new": ("    if not isinstance(value, (int, float)):  # M4 mutation: bool allowed\n"
-                "        return None"),
-        "detect": ["pytest",
-                   "tests/test_a2_cost_numeric.py::test_as_number_rejects_non_finite_and_non_numbers",
-                   "tests/test_miniapp_cost.py::test_cost_bool_is_not_a_number"],
+                   "tests/test_a2_cost_numeric.py::test_finite_number_rejects_non_finite_and_non_numbers",
+                   "tests/test_a2_cost_numeric.py::test_format_cost_bad_cost_prints_no_number"],
     },
     {
         "id": "M5",
@@ -94,34 +79,6 @@ MUTATIONS: list[dict] = [
                 "        return None"),
         "detect": ["pytest",
                    "tests/test_messages.py::test_format_cost_no_currency_and_rejects_non_finite"],
-    },
-    {
-        "id": "M7-A",
-        "target": "Remove only the sequence guard",
-        "file": "bot/web/static/app.js",
-        "old": "    function current() { return state.detailSeq === seq && state.currentChat === id; }",
-        "new": "    function current() { return state.currentChat === id; }",
-        "detect": ["node", "tests/frontend/detail_stale.test.js",
-                   "tests/frontend/detail_stale_extra.test.js"],
-    },
-    {
-        "id": "M7-B",
-        "target": "Remove only the current-chat identity guard",
-        "file": "bot/web/static/app.js",
-        "old": "    function current() { return state.detailSeq === seq && state.currentChat === id; }",
-        "new": "    function current() { return state.detailSeq === seq; }",
-        "detect": ["node", "tests/frontend/detail_stale.test.js",
-                   "tests/frontend/detail_stale_extra.test.js"],
-    },
-    {
-        "id": "M9",
-        "target": "Bypass Mini App /prompt authorization",
-        "file": "bot/web/services.py",
-        "old": "        await self._authorize_conversation(cid)",
-        "new": "        pass  # M9 mutation: prompt authorization bypassed",
-        "detect": ["pytest",
-                   "tests/test_a2_conversation_authz.py::test_prompt_other_owner_forbidden_no_outbox",
-                   "tests/test_batch_c_integration.py::test_prompt_cross_owner_denied_creates_no_row_and_no_protected_fetch"],
     },
     {
         "id": "M11",
@@ -173,8 +130,8 @@ MUTATIONS: list[dict] = [
             "            (new_status, error, now, outbox_id),"
         ),
         "detect": ["pytest",
-                   "tests/test_miniapp_reconcile.py::test_reconcile_discard_uses_atomic_cas_under_concurrency",
-                   "tests/test_miniapp_reconcile.py::test_set_outbox_status_if_in_is_compare_and_set"],
+                   "tests/test_outbox_concurrency_28c.py::test_set_outbox_status_if_in_cannot_resurrect_discarded",
+                   "tests/test_outbox_concurrency_28c.py::test_two_outbox_workers_cannot_send_same_record_twice"],
     },
     {
         "id": "M13",

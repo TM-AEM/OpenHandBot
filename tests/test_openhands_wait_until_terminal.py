@@ -34,7 +34,6 @@ from bot.messages import (
     task_state_label,
 )
 from bot.watcher import MAX_POLL_BACKOFF_SECONDS, Watcher
-from bot.web.services import _conversation_dto
 from telegram.error import TelegramError
 
 T0 = datetime(2026, 11, 27, 10, 0, 0, tzinfo=timezone.utc)
@@ -539,39 +538,3 @@ def _add_terminal_event(db, watcher, *, delivered):
 
 
 # ---------------------------------------------------------------- P2-3
-def test_mini_app_dto_separates_provider_and_task_state():
-    base = {"id": "c1", "execution_status": "finished"}
-    pending = _conversation_dto(base, True, REPORT_STATE_PENDING)
-    assert pending["status"] == "finished"
-    assert pending["state_label"] == "منتهي"
-    assert pending["task_state"] == TASK_REPORT_PENDING
-    assert pending["task_state_label"] == "التقرير قيد الانتظار"
-
-    delivered = _conversation_dto(base, True, REPORT_STATE_DELIVERED)
-    assert delivered["task_state"] == TASK_COMPLETED
-    assert delivered["task_state_label"] == "مكتمل"
-
-    available = _conversation_dto(base, True, REPORT_STATE_SENDING)
-    assert available["task_state"] == TASK_REPORT_AVAILABLE
-
-    uncertain = _conversation_dto(base, True, REPORT_STATE_UNCERTAIN)
-    assert uncertain["task_state"] == TASK_REPORT_UNCERTAIN
-
-    timeout = _conversation_dto(base, True, REPORT_STATE_TIMED_OUT)
-    assert timeout["task_state"] == TASK_TIMED_OUT
-    assert timeout["task_state_label"] == "انتهت المهلة"
-
-    provider_only = _conversation_dto(base, False)
-    assert provider_only["task_state"] == TASK_PROVIDER_FINISHED
-
-    running = _conversation_dto({"id": "c5", "execution_status": "running"}, True, REPORT_STATE_PENDING)
-    assert running["task_state"] == TASK_RUNNING
-    assert running["status"] == "running"
-    assert running["state_label"] == "شغال"
-
-    failed = _conversation_dto({"id": "c2", "execution_status": "error"}, True, REPORT_STATE_PENDING)
-    assert failed["task_state"] == TASK_FAILED
-    cancelled = _conversation_dto({"id": "c3", "execution_status": "cancelled"}, True, REPORT_STATE_PENDING)
-    assert cancelled["task_state"] == TASK_CANCELLED
-    unknown = _conversation_dto({"id": "c4", "execution_status": "mystery"}, True, REPORT_STATE_PENDING)
-    assert unknown["task_state"] == TASK_UNKNOWN

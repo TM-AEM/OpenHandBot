@@ -163,27 +163,10 @@ def test_repositories_menu_has_search_and_pick():
 # =====================================================================
 # OHB2-03: زر الـ Mini App (web_app) في القائمة
 # =====================================================================
-def test_main_menu_without_url_has_no_web_app_button():
-    markup = kb.main_menu()
-    assert all(b.web_app is None for row in markup.inline_keyboard for b in row)
 
 
-def test_main_menu_with_url_has_web_app_button_first():
-    markup = kb.main_menu("https://app.example.com/mini")
-    first = markup.inline_keyboard[0][0]
-    assert first.web_app is not None
-    assert first.web_app["url"] == "https://app.example.com/mini"
-    # باقي الأزرار الأساسية لسه موجودة.
-    cbs = _callbacks(markup)
-    assert "list:0" in cbs and "newchat" in cbs and kb.NOTIF_MENU in cbs
 
 
-def test_mini_app_launch_is_web_app_only():
-    markup = kb.mini_app_launch("https://app.example.com/mini")
-    row = markup.inline_keyboard[0]
-    assert len(row) == 1
-    assert row[0].web_app is not None
-    assert row[0].callback_data is None
 
 
 def test_copy_reply_label_clarifies_manual_copy():
@@ -192,15 +175,6 @@ def test_copy_reply_label_clarifies_manual_copy():
     assert markup.inline_keyboard[0][0].text == "📄 عرض للنسخ اليدوي"
 
 
-def test_conversation_actions_with_mini_app_url_adds_web_app_when_has_reply():
-    markup = kb.conversation_actions("c1", has_reply=True, mini_app_url="https://app.example.com/mini")
-    web_btns = [b for row in markup.inline_keyboard for b in row if b.web_app is not None]
-    assert len(web_btns) == 1
-    assert web_btns[0].text == kb.COPY_MINI_APP
-    assert web_btns[0].web_app["url"] == "https://app.example.com/mini"
-    # بدون رد، ما يظهرش زر النسخ من التطبيق
-    markup_no_reply = kb.conversation_actions("c1", has_reply=False, mini_app_url="https://app.example.com/mini")
-    assert all(b.web_app is None for row in markup_no_reply.inline_keyboard for b in row)
 
 
 def test_conversation_actions_status_uses_issued_ref_only():
@@ -366,26 +340,6 @@ def test_conversation_actions_omits_only_txt_when_txt_capacity_exhausted():
     assert all(row for row in markup.inline_keyboard)
 
 
-def test_conversation_actions_txt_capacity_keeps_mini_app_button():
-    def refs(scope):
-        if scope == "txt":
-            raise kb.CallbackRefCapacityExhausted(5000, 5000, scope)
-        return f"{scope}ref12345"
-
-    markup = kb.conversation_actions(
-        "c1",
-        has_reply=True,
-        mini_app_url="https://app.example.com/mini",
-        refs=refs,
-    )
-    cbs = _callbacks(markup)
-    assert not any(cb and cb.startswith("txt:") for cb in cbs)
-    assert any(
-        button.web_app and button.web_app["url"] == "https://app.example.com/mini"
-        for row in markup.inline_keyboard
-        for button in row
-    )
-    assert all(row for row in markup.inline_keyboard)
 
 
 def test_conversation_actions_omits_status_when_capacity_exhausted():

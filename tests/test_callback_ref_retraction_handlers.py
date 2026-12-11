@@ -39,8 +39,6 @@ class Cfg:
     def __init__(self, allowed=OWNER_ID):
         self.allowed_telegram_ids = frozenset({allowed})
         self.owner_id = allowed
-        self.mini_app_enabled = False
-        self.mini_app_url = ""
 
     def is_allowed(self, user_id):
         return user_id in self.allowed_telegram_ids

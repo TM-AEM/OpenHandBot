@@ -51,9 +51,6 @@ class FakeConfig:
         self.allowed_telegram_ids = frozenset({allowed_id})
         self.owner_id = allowed_id
         self.openhands_base_url = "https://app.all-hands.dev"
-        # OHB2-MINIAPP: زر web_app بيتعرض بس لما الميزة مفعّلة والرابط مهيّأ.
-        self.mini_app_enabled = False
-        self.mini_app_url = ""
 
     def is_allowed(self, user_id):
         return user_id in self.allowed_telegram_ids
@@ -830,6 +827,34 @@ def test_watch_conversation_adds_to_db(tmp_path):
     assert ctx.bot_data["db"].list_watched()[0].chat_id == 99
 
 
+def test_watch_foreign_conversation_is_not_added(tmp_path):
+    """OHB2-REMOVE-MINI-APP (نقل من `test_a2_conversation_authz`): عقد الملكية قبل
+    أي إضافة — شات مملوك لمستخدم تاني مايتضافش للمتابعة، والمستخدم يشوف رسالة رفض."""
+    ctx = _ctx_with(
+        tmp_path,
+        DetailClient({"id": "c1", "title": "شات", "execution_status": "running",
+                      "created_by_user_id": "someone-else"}),
+    )
+    update = _cb_update(1, "watch:c1")
+    asyncio.run(h.watch_conversation(update, ctx))
+    assert not ctx.bot_data["db"].is_watched("c1")
+    assert ctx.bot_data["db"].list_watched() == []
+    assert update.callback_query.edits  # رفض مرئي، مفيش نجاح كاذب
+
+
+def test_watch_null_owner_conversation_fails_closed(tmp_path):
+    """`created_by_user_id` ناقص ⇒ فشل مغلق: مفيش متابعة (مش اعتماد على غياب البيانات)."""
+    ctx = _ctx_with(
+        tmp_path,
+        DetailClient({"id": "c1", "title": "شات", "execution_status": "running",
+                      "created_by_user_id": None}),
+    )
+    update = _cb_update(1, "watch:c1")
+    asyncio.run(h.watch_conversation(update, ctx))
+    assert not ctx.bot_data["db"].is_watched("c1")
+    assert ctx.bot_data["db"].list_watched() == []
+
+
 def test_unwatch_conversation_removes(tmp_path):
     ctx = _ctx_with(tmp_path, DetailClient(None))
     ctx.bot_data["db"].add_watched("c1")
@@ -1339,20 +1364,6 @@ def test_open_no_reply_has_no_copy_button(tmp_path):
     assert not any(cb.startswith("copy:") for cb in _markup_callbacks(q.markups[-1]))
 
 
-def test_open_with_reply_has_manual_copy_without_explanatory_text(tmp_path):
-    ctx = make_context(1, tmp_path, client=ExchangeClient(CONV55, "ب", "رد مفيد"))
-    ctx.bot_data["config"].mini_app_enabled = True
-    ctx.bot_data["config"].mini_app_url = "https://app.example.com/mini"
-    ctx.bot = RecBot()
-    q = CQ("open:A")
-    asyncio.run(h.open_conversation(_t55_cb_update(q), ctx))
-    assert "عرض للنسخ اليدوي" not in q.edits[0]
-    assert "code block" not in q.edits[0]
-    assert "Mini App" not in q.edits[0]
-    assert any(cb.startswith("copy:") for cb in _markup_callbacks(q.markups[-1]))
-    web_btns = [b for row in q.markups[-1].inline_keyboard for b in row if b.web_app is not None]
-    assert len(web_btns) == 1
-    assert web_btns[0].web_app["url"] == "https://app.example.com/mini"
 
 
 def test_open_missing_chat_message(tmp_path):
@@ -1625,7 +1636,8 @@ def test_help_owner_gets_commands_list(tmp_path):
     update = make_update(1)
     asyncio.run(h.help_command(update, ctx))
     assert len(update.message.replies) == 1
-    assert "/app" in update.message.replies[0] and "/help" in update.message.replies[0]
+    assert "/help" in update.message.replies[0]
+    assert "/app" not in update.message.replies[0]
 
 
 def test_help_ignores_non_owner(tmp_path):
@@ -1635,48 +1647,14 @@ def test_help_ignores_non_owner(tmp_path):
     assert update.message.replies == []
 
 
-def test_app_command_without_url_is_graceful(tmp_path):
-    ctx = make_context(1, tmp_path)  # FakeConfig.mini_app_url فاضي
-    update = make_update(1)
-    asyncio.run(h.app_command(update, ctx))
-    assert len(update.message.replies) == 1
-    assert "مش متاح" in update.message.replies[0]
 
 
-def test_app_command_with_url_sends_web_app_button(tmp_path):
-    ctx = make_context(1, tmp_path)
-    ctx.bot_data["config"].mini_app_enabled = True
-    ctx.bot_data["config"].mini_app_url = "https://app.example.com/mini"
-    update = make_update(1)
-    asyncio.run(h.app_command(update, ctx))
-    assert len(update.message.replies) == 1
 
 
-def test_app_open_callback_without_url_shows_unavailable(tmp_path):
-    ctx = make_context(1, tmp_path)
-    update = _cb_update(1, "app:open")
-    asyncio.run(h.app_open(update, ctx))
-    assert update.callback_query.edits  # رسالة "مش متاح"
-    assert "مش متاح" in update.callback_query.edits[0]
 
 
-def test_app_open_callback_with_url_edits_to_web_app_button(tmp_path):
-    ctx = make_context(1, tmp_path)
-    ctx.bot_data["config"].mini_app_enabled = True
-    ctx.bot_data["config"].mini_app_url = "https://app.example.com/mini"
-    update = _cb_update(1, "app:open")
-    asyncio.run(h.app_open(update, ctx))
-    markup = update.callback_query.edits_markup[0]
-    assert _web_app_urls(markup) == ["https://app.example.com/mini"]
 
 
-def test_start_menu_includes_web_app_button_when_configured(tmp_path):
-    ctx = make_context(1, tmp_path)
-    ctx.bot_data["config"].mini_app_enabled = True
-    ctx.bot_data["config"].mini_app_url = "https://app.example.com/mini"
-    update = make_update(1)
-    asyncio.run(h.start(update, ctx))
-    assert len(update.message.replies) == 1
 
 
 # =====================================================================

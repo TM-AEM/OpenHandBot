@@ -14,7 +14,10 @@
 - فحص الملكية لسه سارٍ (403 لمالك تاني).
 - إعادة التفاعل الصريح (`watch`) وإعادة محاولة الحذف لسه شغّالين على شات متشاهد.
 
-الاختبارات بتضرب المسار الحقيقي (Starlette route + معالج البوت) مش الدالة المساعدة بس.
+**OHB2-REMOVE-MINI-APP:** بعد إزالة الـ Mini App مابقاش فيه `Starlette route` ولا رد
+`404` HTTP. الاختبارات بقت بتضرب **معالج البوت** (ومساعدات طبقة الـ DB) بس. سيناريوهات
+الـ HTTP اتشالت مع الموديولات اللي كانت بتغطّيها، والقاعدة المشتركة (صفر نداءات بعيدة
+قبل فحص الشاهد) لسه متحقّقة على مسارات البوت.
 مفيش أي نداء شبكة/تيليجرام/OpenHands حقيقي.
 """
 from __future__ import annotations
@@ -24,17 +27,12 @@ import json
 
 import httpx
 import pytest
-from starlette.testclient import TestClient
 
 import bot.handlers as h
 from bot import outbox
-from bot.config import Config
 from bot.db import INBOX_KIND_TERMINAL, Database
-from bot.openhands_client import OpenHandsClient
 from bot.watcher import Watcher
-from bot.web import build_web_app
 from tests import cb_refs
-from tests._miniapp_helpers import BOT_TOKEN, make_init_data
 from tests.test_handlers import FakeMessage, _cb_update, _ctx_with
 from tests.test_b06_file_routing import _seed_files
 
@@ -134,30 +132,10 @@ class MockAPI:
         return httpx.Response(404, json={"detail": "no"})
 
 
-def make_config(**over) -> Config:
-    base = dict(
-        telegram_bot_token=BOT_TOKEN,
-        openhands_api_key="k",
-        allowed_telegram_ids=frozenset({OWNER}),
-        owner_id=OWNER,
-        mini_app_cookie_secure=False,
-        mini_app_allowed_origins=frozenset({ORIGIN}),
-    )
-    base.update(over)
-    return Config(**base)
 
 
-def make_client(api: MockAPI, db=None) -> TestClient:
-    client = OpenHandsClient(
-        "https://example.test", "key", transport=httpx.MockTransport(api.handler)
-    )
-    return TestClient(
-        build_web_app(make_config(), db, client=client), raise_server_exceptions=False
-    )
 
 
-def login(tc: TestClient) -> None:
-    assert tc.post("/api/v1/auth", json={"initData": make_init_data(OWNER)}).status_code == 200
 
 
 # مسارات الـ Mini App اللي بتوصل لبيانات محمية (F-1).
@@ -195,116 +173,22 @@ TOMBSTONE_STATES = ["deleted", "deleting", "uncertain", "legacy"]
 # ============================================================ Mini App: enforcement
 @pytest.mark.parametrize("state", TOMBSTONE_STATES)
 @pytest.mark.parametrize("name, path_fn, params", READ_ROUTES, ids=ROUTE_IDS)
-def test_miniapp_read_route_blocked_when_tombstoned(name, path_fn, params, state, tmp_path):
-    """كل مسار قراءة يرفض الشات المتشاهد بـ 404 آمن، من غير أي نداء بعيد."""
-    api = MockAPI()
-    db = Database(str(tmp_path / f"{name}-{state}.sqlite3"))
-    _seed_tombstone(db, state)
-    tc = make_client(api, db=db)
-    login(tc)
-    r = tc.get(path_fn(CID), params=params)
-    assert r.status_code == 404, (name, state, r.status_code, r.text)
-    assert r.json().get("error") == "not_found", (name, state, r.text)
-    assert api.protected_calls == 0, (name, state, "نداء بعيد بعد الرفض")
-    # مفيش أي محتوى حسّاس اتكشف.
-    body = r.text
-    assert SECRET_TITLE not in body and SECRET_REPLY not in body and SECRET_FILE not in body
 
 
 @pytest.mark.parametrize("name, path_fn, params", READ_ROUTES, ids=ROUTE_IDS)
-def test_miniapp_read_route_ok_when_not_deleted(name, path_fn, params):
-    """تحكّم موجب: من غير شاهد، كل مسار قراءة شغّال عادي (مفيش كسر للسلوك)."""
-    api = MockAPI()
-    tc = make_client(api, db=Database(":memory:"))
-    login(tc)
-    r = tc.get(path_fn(CID), params=params)
-    assert r.status_code == 200, (name, r.status_code, r.text)
-    assert api.protected_calls >= 1  # المسار العادي بيوصل فعلًا للمصدر
 
 
-def test_miniapp_unrelated_conversation_unaffected_by_tombstone(tmp_path):
-    """شاهد على شات مايأثّرش على شات تاني (مفيش حجب عرضي)."""
-    api = MockAPI()
-    db = Database(str(tmp_path / "unrelated.sqlite3"))
-    db.delete_conversation(CID, outbox.now_iso(), remote_confirmed=True)
-    tc = make_client(api, db=db)
-    login(tc)
-    r = tc.get(f"/api/v1/conversations/{CID2}")
-    assert r.status_code == 200 and api.convs_calls == 1
-    r2 = tc.get(f"/api/v1/conversations/{CID}")
-    assert r2.status_code == 404
 
 
-def test_miniapp_ownership_still_enforced_when_not_deleted():
-    """من غير شاهد: مالك تاني ⇒ 403 (فحص الملكية لسه سارٍ — الفرض ما ضعفش التفويض)."""
-    api = MockAPI()
-    api.conv_owner = "someone-else"
-    tc = make_client(api, db=Database(":memory:"))
-    login(tc)
-    r = tc.get(f"/api/v1/conversations/{CID}/status")
-    assert r.status_code == 403 and r.json()["error"] == "unauthorized"
 
 
-def test_miniapp_tombstone_wins_over_ownership_no_remote_call(tmp_path):
-    """شات متشاهد + مالك مختلف ⇒ 404 (الشاهد أولًا) و**صفر** نداء بعيد."""
-    api = MockAPI()
-    api.conv_owner = "someone-else"
-    db = Database(str(tmp_path / "owner-vs-tomb.sqlite3"))
-    db.delete_conversation(CID, outbox.now_iso(), remote_confirmed=True)
-    tc = make_client(api, db=db)
-    login(tc)
-    r = tc.get(f"/api/v1/conversations/{CID}")
-    assert r.status_code == 404
-    assert api.protected_calls == 0
 
 
-def test_miniapp_tombstone_check_fails_closed_on_db_error(tmp_path, monkeypatch):
-    """قاعدة غير متاحة أثناء فحص الشاهد ⇒ 404 (فشل مغلق)، مفيش أي نداء بعيد."""
-    api = MockAPI()
-    db = Database(str(tmp_path / "failclosed.sqlite3"))
-
-    def boom(*_a, **_k):
-        raise RuntimeError("database is locked")
-
-    monkeypatch.setattr(db, "is_deleted", boom)
-    tc = make_client(api, db=db)
-    login(tc)
-    r = tc.get(f"/api/v1/conversations/{CID}/files")
-    assert r.status_code == 404 and r.json()["error"] == "not_found"
-    assert api.protected_calls == 0
 
 
 # ---------------------------------------- Mini App: lifecycle ops still allowed
-def test_miniapp_watch_on_tombstoned_reengages(tmp_path):
-    """زر «متابعة» (إعادة تفاعل صريح) لسه شغّال على شات متشاهد ويشيل الشاهد."""
-    api = MockAPI()
-    db = Database(str(tmp_path / "watch.sqlite3"))
-    db.delete_conversation(CID, outbox.now_iso(), remote_confirmed=True)
-    tc = make_client(api, db=db)
-    login(tc)
-    r = tc.post(
-        f"/api/v1/conversations/{CID}/watch", headers={"origin": ORIGIN}, json={}
-    )
-    assert r.status_code == 200 and r.json()["watched"] is True
-    assert api.convs_calls >= 1  # الـ watch بيقرا ميتاداتا الشات فعلًا (مش حجب)
-    assert db.is_deleted(CID) is False  # الشاهد اتشال (إعادة تفاعل صريح)
-    assert db.get_watched(CID) is not None
 
 
-def test_miniapp_delete_retry_on_tombstoned_reaches_remote(tmp_path):
-    """إعادة محاولة الحذف على شات متشاهد (uncertain) بتسوّي الوجود بعيدًا بلا DELETE مكرّر."""
-    api = MockAPI()
-    api.convs_present = False
-    db = Database(str(tmp_path / "delretry.sqlite3"))
-    # شات بحالة 'uncertain' (شاهد قائم) ⇒ التسوية تتحقّق من الوجود أولًا بدون DELETE ثانٍ.
-    _seed_tombstone(db, "uncertain")
-    tc = make_client(api, db=db)
-    login(tc)
-    r = tc.delete(f"/api/v1/conversations/{CID}", headers={"origin": ORIGIN})
-    assert r.status_code == 200 and r.json()["deleted"] is True
-    assert api.convs_calls >= 1
-    assert api.delete_calls == 0  # ممنوع إرسال DELETE ثانٍ على حالة غير محسومة
-    assert db.remote_deletion_state(CID) == db.REMOTE_CONFIRMED
 
 
 # ============================================================ Bot scaffolding

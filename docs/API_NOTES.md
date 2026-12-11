@@ -40,7 +40,7 @@
 - `GET /app-conversations/start-tasks?ids=TASK_ID` → **array عناصرها ممكن `null`**. استنى `status == "READY"` وخد `app_conversation_id`. (المسار ده ماتمرنش live على شات جديد في المرحلة 0، اتأكد شكله فقط.)
 - `selected_repository` اختياري حسب الخطة؛ البوت بيدعم بدونه.
 
-## حذف شات (OHB2-MINIAPP)
+## حذف شات (حذف بعيد فعلي — OHB2-REMOTE-DELETE)
 `DELETE /app-conversations/{id}` — حذف **بعيد** فعلي لشات على OpenHands (مش إخفاء محلي).
 - المصادقة: `Authorization: Bearer <OPENHANDS_API_KEY>` (زي باقي النداءات). موثّق كـ `APIKeyHeader`
   (`X-Access-Token`) في OpenAPI، والواجهة الرسمية بتبعت `Bearer`.

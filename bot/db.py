@@ -18,7 +18,7 @@ from . import callback_refs, update_outcomes
 log = logging.getLogger(__name__)
 
 # OHB2-SW03: سياسة إعادة محاولة **مشتركة** لقراءات SQLite العابرة (busy/locked). معرّفة في
-# طبقة القاعدة عشان البوت والـ Mini App يستخدموا نفس الميزانية بالظبط (مفيش تكرار سياسة).
+# طبقة القاعدة عشان كل المسارات تستخدم نفس الميزانية بالظبط (مفيش تكرار سياسة).
 # ميزانية صغيرة عمدًا: مجموع الانتظار ≈ 0.25+0.5+1 = 1.75 ثانية كحد أقصى، وبعدها بنرفع
 # الاستثناء الأصلي (مفيش فشل مقفول صامت). في وضع WAL القراءة مش بتتحاصر بالكتّاب، فالفشل
 # العابر الحقيقي ضيّق جدًا؛ الفشل الدائم (قاعدة تالفة/مقفولة) **مش** هيتعاد.
@@ -512,7 +512,7 @@ COMPLETION_KIND_OUTBOX = "outbox"
 COMPLETION_KIND_CREATION = "creation"
 
 # OHB2-08-05: صندوق الإشعارات (history) — سجل **تراكمي** للإشعارات اللي اتسلّمت فعلًا
-# على تيليجرام، عشان المستخدم يرجع يشوفها من الـ Mini App بعد ما الرسالة تتوه في الشات.
+# على تيليجرام، عشان المستخدم يرجع يشوفها بعد ما الرسالة تتوه في الشات.
 # ده **مش** مصدر حقيقة جديد للتسليم: `notification_state`/`watched`/`notifier_pending`
 # هما اللي بيحكموا هل الإشعار اتبعت ولا لأ. الصندوق بيسجّل **بعد** نجاح الإرسال بس،
 # فبيبقى متسق مع التسليم الفعلي (مفيش ازدواج ومفيش إشعار وهمي).
@@ -1244,7 +1244,7 @@ class Database:
         # OHB2-08-03: hook اختياري **مكمّل** ينسّق دليل التسليم in-memory (تلميح
         # `_marker_pending` اللي بيتسجّل لما كتابة العلامة الدائمة نفسها تفشل) عند إزالة
         # المتابعة. المراقب بيسجّله (زي `on_new_watch_lifecycle`)، فأي مسار إزالة (الـ
-        # handlers أو الـ Mini App fallback `db.remove_watched` لما المراقب مش متاح) ينسّق
+        # handlers أو fallback `db.remove_watched` لما المراقب مش متاح) ينسّق
         # التلميح بدل ما يسيبه معلّق ⇒ مايحصلش إشعار مكرّر. اختياري: لو None (استخدام
         # مستقل) السلوك زي ما هو. بيرمي لو فشل، فالإزالة ما تتكمّلش (fail-safe).
         self.on_unwatch = None
@@ -1435,19 +1435,6 @@ class Database:
                 witness_attempt_id TEXT,
                 witness_preexisting INTEGER NOT NULL DEFAULT 0
             );
-            -- OHB2-PHASE1A: جلسات الـ Mini App **دائمة** (بدل in-memory). العمود
-            -- `token_hash` هو SHA-256 للتوكن الخام؛ **التوكن الخام ما بيتخزّنش أبدًا**.
-            -- `expires_at` ختم زمني من السيرفر (unix float) بيحكم الانتهاء حتى لو العميل
-            -- فضل يبعت الكوكي. الحذف من نفس الجدول = إلغاء (revoke) دائم ينجو من restart.
-            -- `CREATE TABLE IF NOT EXISTS` ⇒ إضافي وغير مدمّر للقواعد القديمة.
-            CREATE TABLE IF NOT EXISTS web_sessions (
-                token_hash  TEXT PRIMARY KEY,
-                user_id     INTEGER NOT NULL,
-                created_at  REAL NOT NULL,
-                expires_at  REAL NOT NULL,
-                profile     TEXT NOT NULL DEFAULT '{}'
-            );
-            CREATE INDEX IF NOT EXISTS idx_web_sessions_expires ON web_sessions(expires_at);
             -- OHB2-DUPLICATE-TELEGRAM-PROMPT-DISPATCH: سجل **دائم** لمعرّفات تحديثات تيليجرام
             -- اللي اتعالجت، عشان ضمان «تحديث واحد ⇒ قرار معالجة واحد». `update_id` مفتاح
             -- أساسي (فريد على مستوى تيليجرام)، فإعادة تسليم نفس التحديث (شبكة/إعادة تشغيل/
@@ -3882,7 +3869,7 @@ class Database:
     def is_deleted_with_retry(self, conversation_id: str) -> bool:
         """قراءة شاهد الحذف مع إعادة محاولة **محدودة** للفشل العابر بس (OHB2-SW03).
 
-        سياسة مشتركة (البوت + الـ Mini App): محاولة أولى + حتى 3 إعادات بمُدد
+        سياسة واحدة لكل المسارات: محاولة أولى + حتى 3 إعادات بمُدد
         `DEDUPE_RETRY_DELAYS` (0.25/0.5/1.0ث) **للفشل العابر** (SQLite BUSY/LOCKED) بس.
         الفشل الدائم يُرفع فورًا بلا إعادة، وبعد استنفاد الميزانية بنرفع **الاستثناء الأصلي**.
         ممنوع نرجّع `False` (أو أي نتيجة تشبه النجاح) عند فشل القراءة — القراءة الناجحة بس
@@ -4134,7 +4121,7 @@ class Database:
         return [(r["conversation_id"], r["witness_attempt_id"]) for r in rows]
 
     def list_pending_remote_deletions_detail(self) -> list[dict]:
-        """تفاصيل آمنة للحذف البعيد المعلّق ('deleting'/'uncertain') للعرض والتسوية في Mini App."""
+        """تفاصيل آمنة للحذف البعيد المعلّق ('deleting'/'uncertain') للعرض والتسوية."""
         rows = self._conn.execute(
             "SELECT conversation_id, remote_state, remote_updated_at, deleted_at "
             "FROM deleted_conversations "
@@ -4316,57 +4303,12 @@ class Database:
             "views_deleted": int(views_deleted),
         }
 
-    # ------------------------------------------------------ Mini App sessions
-    # OHB2-PHASE1A: جلسات الـ Mini App **دائمة** في نفس قاعدة SQLite (نفس المالك
-    # الواحد للعملية). بنخزّن **هاش** التوكن بس (`token_hash` = SHA-256 hex)؛ التوكن
-    # الخام عمود ما بيتخزّنش. كل عملية صغيرة معاملة واحدة (`with self._conn`) — مفيش
-    # نداء شبكة جوه أي معاملة، و`sqlite3` بيدير commit/rollback تلقائيًا.
-
-    def add_web_session(
-        self, token_hash: str, user_id: int, created_at: float, expires_at: float, profile_json: str
-    ) -> None:
-        with self._conn:
-            self._conn.execute(
-                "INSERT INTO web_sessions (token_hash, user_id, created_at, expires_at, profile) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (token_hash, int(user_id), float(created_at), float(expires_at), profile_json),
-            )
-
-    def get_web_session(self, token_hash: str, now: float) -> tuple[int, float, float, str] | None:
-        """يرجّع (user_id, created_at, expires_at, profile_json) للجلسة **غير المنتهية**.
-
-        المنتهي ما بيرجّعش أبدًا (fail closed): بنفلتر بـ `expires_at > now` في نفس
-        الاستعلام. أي `token_hash` غير موجود/غير صالح ⇒ None."""
-        row = self._conn.execute(
-            "SELECT user_id, created_at, expires_at, profile FROM web_sessions "
-            "WHERE token_hash=? AND expires_at > ?",
-            (token_hash, float(now)),
-        ).fetchone()
-        if row is None:
-            return None
-        return int(row["user_id"]), float(row["created_at"]), float(row["expires_at"]), row["profile"]
-
-    def delete_web_session(self, token_hash: str) -> None:
-        """إلغاء/تسجيل خروج دائم (نجو من restart). غير موجود ⇒ لا شيء (idempotent)."""
-        with self._conn:
-            self._conn.execute("DELETE FROM web_sessions WHERE token_hash=?", (token_hash,))
-
-    def prune_web_sessions(self, now: float) -> int:
-        """يحذف الجلسات المنتهية. يرجّع العدد المحذوف. غير مدمّر للجلسات السارية."""
-        with self._conn:
-            cur = self._conn.execute("DELETE FROM web_sessions WHERE expires_at <= ?", (float(now),))
-            return int(cur.rowcount)
-
-    def count_web_sessions(self) -> int:
-        row = self._conn.execute("SELECT COUNT(*) AS n FROM web_sessions").fetchone()
-        return int(row["n"])
-
     def list_watched(self) -> list[Watched]:
         """كل صفوف المتابعة **غير المتشاهدة حذفًا** (منع إفصاح عنوان شات محذوف).
 
         OHB2-RESIDUAL: بنستبعد أي `conversation_id` عليه شاهد حذف دائم — الحذف المؤكّد
         بيشيل صف المتابعة أصلًا، لكن خلال نافذة `deleting`/`uncertain` الصف بيفضل موجود؛
-        الاستبعاد هنا يمنع ظهور عنوانه في قوايم البوت/الـ Mini App (وبيمنح المراقب نفس
+        الاستبعاد هنا يمنع ظهور عنوانه في قوايم البوت (وبيمنح المراقب نفس
         النتيجة اللي بيفرضها حرسه الخاص). الصفوف نفسها ما بتتحذفش (استرجاع الحذف/الإحياء
         الصريح يفضلوا شغالين)، بنستبعدها من العرض بس.
         """
@@ -5869,7 +5811,7 @@ class Database:
 
         OHB2-AUDIT-FIX-01 (سباق إحياء الحذف): `reengage=True` معناه «المستخدم تفاعل صريح
         **دلوقتي**» — مش «عملية بدأت قبل الحذف وخلصت بعده». العملية اللي بتحمل `client_ref`
-        (مصدرها الـ Mini App: الـ POST ممكن يخلص بعد الحذف بسبب await الشبكة) **عمرها ما
+        (مصدرها طلبات العميل: الـ POST ممكن يخلص بعد الحذف بسبب await الشبكة) **عمرها ما
         تحيي** شات متشاهد: بنرفضها (نرجّع 0، بدون أي كتابة) من غير ما نشيل الشاهد. ده يمنع
         الـ POST المتأخّر (أو إعادة المحاولة/الضغط المزدوج) من إحياء شات اتحذف. العمليات من
         غير `client_ref` (مسار البوت) زي ما هي: الصريح (`reengage=True`) يشيل الشاهد، وغير
@@ -5932,7 +5874,7 @@ class Database:
                     conn.rollback()
                     return 0
             if self.is_deleted(conversation_id):
-                # شات متشاهد: مفيش إحياء. عمليات `client_ref` (Mini App) مرفوضة دايمًا،
+                # شات متشاهد: مفيش إحياء. عمليات `client_ref` (طلبات العميل) مرفوضة دايمًا،
                 # والعمليات من غير `client_ref` (البوت) لازم تكون صريحة (`reengage`).
                 if client_ref or not reengage:
                     conn.rollback()
@@ -6091,7 +6033,7 @@ class Database:
             if consume_awaiting is not None:
                 self._clear_awaiting_nocommit(consume_awaiting[0])
             # P1: تسجيل «معالَج» **في نفس معاملة** كتابة السجل الدائم ⇒ ذرّية حقيقية
-            # (التسجيل والكتابة إما ينجحوا معًا أو يفشلوا معًا). مسارات Mini App:
+            # (التسجيل والكتابة إما ينجحوا معًا أو يفشلوا معًا). مسارات بلا `update_id`:
             # `update_id` None ⇒ no-op (مفيش حاجز تحديث أصلًا).
             # OHB2-MANUAL-POLLING-OUTCOME: النية الدائمة اتكتبت (صف 'pending') ⇒ النتيجة
             # `durable_intent_recorded` (دليل إقرار دائم؛ التسليم الخارجي لسه معلّق).
@@ -6463,8 +6405,8 @@ class Database:
     def get_outbox(self, outbox_id: int, chat_id: int | None = None) -> OutboxItem | None:
         """يجيب سجل صندوق بالمعرّف.
 
-        OHB2-PHASE1D: `chat_id` اختياري لفرض **ملكية** الصف (نطاق المالك). الـ Mini App
-        بيمرّره دايمًا؛ المسارات الداخلية (البوت/الـ workers) بتستدعيها من غير نطاق.
+        OHB2-PHASE1D: `chat_id` اختياري لفرض **ملكية** الصف (نطاق المالك).
+        المسارات الداخلية (البوت/الـ workers) بتستدعيها من غير نطاق.
         """
         if chat_id is None:
             row = self._conn.execute("SELECT * FROM outbox WHERE id=?", (outbox_id,)).fetchone()
@@ -6669,8 +6611,8 @@ class Database:
     def get_creation_job(self, job_id: int, chat_id: int | None = None) -> CreationJob | None:
         """يجيب طلب شات جديد بالمعرّف.
 
-        OHB2-PHASE1D: `chat_id` اختياري لفرض **ملكية** الصف (نطاق المالك). الـ Mini App
-        بيمرّره دايمًا؛ المسارات الداخلية بتستدعيها من غير نطاق.
+        OHB2-PHASE1D: `chat_id` اختياري لفرض **ملكية** الصف (نطاق المالك).
+        المسارات الداخلية بتستدعيها من غير نطاق.
         """
         if chat_id is None:
             row = self._conn.execute(
@@ -6802,7 +6744,7 @@ class Database:
         تغيير. بترجّع True لو الحالة اتغيّرت فعلاً.
 
         OHB2-PHASE1D: `chat_id` اختياري لفرض **ملكية** الصف في الـ UPDATE (دفاع في العمق).
-        المسارات الداخلية (البوت/الـ workers) بتستدعيها من غير نطاق؛ الـ Mini App بيمرّره.
+        المسارات الداخلية (البوت/الـ workers) بتستدعيها من غير نطاق.
         """
         allowed = tuple(allowed_statuses)
         if not allowed:
@@ -6922,7 +6864,7 @@ class Database:
 
         OHB2-PHASE1D: `chat_id` اختياري لفرض **ملكية** الصف في الـ UPDATE والقراءة
         اللاحقة (دفاع في العمق). المسارات الداخلية (البوت/الـ workers) بتستدعيها من غير
-        نطاق؛ الـ Mini App بيمرّره دايمًا بعد فحص الملكية في الخدمة.
+        نطاق.
         """
         if chat_id is None:
             cur = self._conn.execute(
@@ -10496,9 +10438,6 @@ class Database:
         try:
             self.optimize()
             self.checkpoint()
-            # OHB2-PHASE1A: تنظيف جلسات الـ Mini App المنتهية عند الإقلاع (داخل نفس
-            # دورة الصيانة — مفيش worker/مجدول جديد). غير حرج: لو فشل ما نوقفش الإقلاع.
-            self.prune_web_sessions(time.time())
             # OHB2-DEF-010/O-3: مراجع الـcallback المنتهية — دفعة محدودة (200)، ونفس
             # الميزانية للصفوف الزائدة. `prune_callback_refs` ما بترميش على فشل القاعدة.
             self.prune_callback_refs(time.time())

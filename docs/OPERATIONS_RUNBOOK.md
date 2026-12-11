@@ -52,18 +52,6 @@ python -m pytest -q
 | `LOG_LEVEL` | لا | `INFO` | واحد من `DEBUG, INFO, WARNING, ERROR, CRITICAL` |
 | `WATCHER_INTERVAL` | لا | `25` | رقم صحيح بين **5** و**3600** ثانية |
 | `DB_PATH` | لا | `bot_state.sqlite3` | مسار ملف SQLite (انظر §4) |
-| `MINI_APP_URL` | لا | — | لو موجود: `https://` عام صالح، بلا userinfo/fragment/query، ومش loopback |
-| `MINI_APP_ENABLED` | لا | `0` | `1` لتشغيل خلفية الـ Mini App (ASGI)؛ لو مفعّل لازم `MINI_APP_URL` يكون مضبوطًا |
-| `MINI_APP_PORT` | لا | `12000` | رقم منفذ صحيح (1..65535) |
-| `MINI_APP_INITDATA_MAX_AGE` | لا | `300` | رقم صحيح موجب (ثواني) |
-| `MINI_APP_SESSION_TTL` | لا | `3600` | رقم صحيح موجب (ثواني) |
-| `MINI_APP_COOKIE_SECURE` | لا | `1` | `1`/`0` (كوكي Secure) |
-| `MINI_APP_ALLOWED_ORIGINS` | لا | — | أصول (scheme://host[:port]) مفصولة بفواصل؛ فاضية ⇒ بتتشتقّ من `MINI_APP_URL` |
-| `MINI_APP_AUTH_RATE_PER_MINUTE` | لا | `10` | رقم صحيح موجب |
-| `MINI_APP_AUTH_RATE_PER_HOUR` | لا | `30` | رقم صحيح موجب |
-| `MINI_APP_API_RATE_PER_MINUTE` | لا | `60` | رقم صحيح موجب |
-| `MINI_APP_RATE_MAX_KEYS` | لا | `4096` | رقم صحيح موجب |
-| `MINI_APP_TRUSTED_PROXIES` | لا | — | IPs/CIDRs مفصولة بفواصل؛ قيمة غير صالحة ⇒ `ConfigError` |
 | `ATTACHMENT_DOCUMENT_INTAKE_ENABLED` | لا | `0` | `1`/`0` (مفتاح تخزين المستندات؛ `1` تفعيل صريح لمسار التخزين المحلي — راجع `OD-03`) |
 | `REVIEW_ENABLED` | لا | `0` | `1`/`0`. **`1` مرفوض حاليًا بـ`ConfigError`** (OHB2-F02/D1): تنفيذ المراجعة غير مدعوم لأن `ReviewWorker` غير موصول بدورة حياة التطبيق. الافتراضي `0` و`0` الصريح يعملان عادي بلا مفاتيح مراجعة |
 | `REVIEW_REPOS` | عند التفعيل | — | قائمة `owner/repo` مفصولة بفواصل؛ مطلوبة عند `REVIEW_ENABLED=1` |
@@ -93,10 +81,10 @@ python -m pytest -q
   - `PRAGMA journal_mode=WAL` — يسمح بالقراءة أثناء الكتابة (الـ handlers والمراقب
     بيكتبوا في وقت واحد).
   - `PRAGMA busy_timeout=5000` — بدل ما يرمي `database is locked`، بيستنى لحد 5 ثواني.
-  - `CREATE TABLE IF NOT EXISTS` للجداول (المصدر: `bot/db.py::_init_schema`؛ **29** جدول):
+  - `CREATE TABLE IF NOT EXISTS` للجداول (المصدر: `bot/db.py::_init_schema`؛ **28** جدول):
     `watched`, `user_state`, `conversation_views`, `outbox`, `creation_jobs`, `completion_pending`,
     `settings`, `notification_state`, `notifier_pending`, `notifier_retry_not_before`,
-    `notification_inbox`, `deleted_conversations`, `web_sessions`, `processed_updates`,
+    `notification_inbox`, `deleted_conversations`, `processed_updates`,
     `update_failures`, `update_resolutions`, `attachment_batches`, `attachment_items`,
     `attachment_message_identity`,
     `auto_review_provider_snapshots`, `auto_reviews`, `auto_review_memberships`,
@@ -106,6 +94,10 @@ python -m pytest -q
     (+ فهارس `idx_outbox_status`, `idx_creation_jobs_status`,
     `idx_conversation_views_active_message`, `idx_conversation_views_due`).
     اختبار تكافؤ (`NEW-DEF-08`) بيقارن العدد ده مع `bot/db.py` تلقائيًا.
+    **`web_sessions` مابقاش جزء من الـ schema** بعد إزالة الـ Mini App
+    (`OHB2-REMOVE-MINI-APP`): مفيش إنشاء ولا قراءة/كتابة ليه في الكود. قواعد المشغّلين
+    القدامى ممكن يكون فيها الجدول **خامل** — مفيش `DROP TABLE` ولا ترحيل هدّام،
+    والبيانات القديمة مااتلمستش.
   - **`callback_refs` (OHB2-DEF-010 / O-5):** رموز `callback_data` قصيرة العمر — 12 حرفًا
     (72 بت) بدل `conversation_id` الخام (سقف تيليجرام 64 بايت)، TTL 30 دقيقة، بحد أقصى
     5,000 صف، وتنظيف محدود (200/دفعة) عند الإقلاع وعند الإدراج. كل رمز مربوط بالمالك
@@ -268,9 +260,10 @@ python main.py
   (أي إرسال كان شغّال بيتعلّم حالة آمنة — انظر §7).
 - **إعادة التشغيل:** آمنة. التعافي في `post_init` بيحوّل الحالات المتروكة لقيم آمنة
   قبل ما أي worker يشتغل، فمفيش ازدواج إرسال ولا إنشاء مكرّر.
-- **liveness vs readiness:** `/health` = العملية عايشة (200 ثابت، مفيش فحص قاعدة).
-  `/ready` = جاهز فعلاً (200) أو لأ (503): بيتحقق من تكامل القاعدة + بدء الـ workers.
-  `/status` = liveness + readiness + ملخّص الإكمال (عدّادات بس). التفاصيل في §8.
+- **مفيش سطح HTTP:** البوت مابيفتحش منفذًا ولا خادم ويب (اتشال مع الـ Mini App في
+  `OHB2-REMOVE-MINI-APP`). الحالة بتُراقَب من **اللوج** (`bootstrap status: ...`، سطر
+  INFO عند الإقلاع، بلا أسرار) ومن أوامر تيليجرام (`/outbox`، `/outbox_status`،
+  `/updates_status`) ومن استعلامات SQLite المباشرة (§8، §9).
 
 ## 6) بوابة الانحدار والتحقّق
 
@@ -286,13 +279,16 @@ python -m pytest -q                                        # كل الاختبا
 
 - نفس الخطوات بتشتغل تلقائيًا في GitHub Actions:
   - `.github/workflows/ci.yml` — `push`/`pull_request` على `main` فقط، على
-    **Python 3.11 و3.13** (وظيفتان: «Tests & lint» + «Frontend tests (Node)»).
+    **Python 3.11 و3.13** (وظيفتان: «Tests & lint» + «Frontend scaffold (build & typecheck)»).
   - `.github/workflows/verify.yml` — `push` على `agent/**` و`openhands-workspace-*`،
     ويدويًا عبر `workflow_dispatch` بمدخل `head_sha` (SHA كامل 40 حرفًا)؛ نفس فحوص
-    Python/الواجهة، مع وظيفة `validate` تتحقق من الـ SHA المطلوب والمُستخرَج.
-- مفيش مهلة لكل اختبار: `pytest-timeout` مش مثبَّت و`pytest.ini` مافيهوش `timeout`؛
-  أي hang بيتحدّد بس بمهلة وظيفة CI. التحذيرات بتُسجَّل ولا تفشّل البوابة. (تفاصيل في
-  `docs/REGRESSION_GATE.md`.)
+    Python + بناء/فحص أنواع الـ scaffold، مع وظيفة `validate` تتحقق من الـ SHA المطلوب
+    والمُستخرَج.
+- **مهلة لكل اختبار مفعّلة:** `pytest-timeout==2.4.0` في `requirements-dev.txt`،
+  و`pytest.ini` فيه `timeout = 60` و`timeout_method = thread`؛ أي hang بيتقفل عند 60
+  ثانية. سياسة التحذيرات `error`: أي تحذير جديد يفشل الحزمة، والاستثناءات محصورة بنص
+  الرسالة وفئة محدّدة (تفاصيل في `docs/REGRESSION_GATE.md` و
+  `docs/quality/QUALITY-WORKFLOW.md` §11.2).
 - `pyflakes` بقى يغطّي `automation/` كمان (فحص ثابت AST، مش استيراد/تنفيذ ⇒ مفيش تشغيل
   لأتمتة/autopush). `pip-audit` و`bandit` اتضافوا في OHB2-PHASE1E، و`bandit` كمان بقى
   يغطّي `automation/` (AUD-07) — نفس سياسة الفشل عند أي نتيجة عالية الخطورة.
@@ -577,23 +573,26 @@ python -m pytest -q tests/test_watcher.py tests/test_u01_watcher.py
 المتابعة) في **نفس معاملة** الانتقال `sent`/`done` — فمستحيل يبقى فيه نجاح خارجي من غير
 إكمال محلي قابل للتعافي. الإكمال المحلي **ما بيعملش أي POST خارجي** أبدًا.
 
-- **مصادر الرصد:** `/status` (عام، عدّادات بس) و`CompletionWorker.health()`
-  (`pending` / `eligible` / `deferred` / `exhausted` / `oldest_pending_at` / آخر نجاح/فشل).
+- **مصادر الرصد:** `CompletionWorker.health()` في اللوج/الاختبارات
+  (`pending` / `eligible` / `deferred` / `exhausted` / `oldest_pending_at` / آخر نجاح/فشل)،
+  واستعلام مباشر على `completion_pending`:
+  `sqlite3 bot_state.sqlite3 "SELECT ref_kind, COUNT(*) FROM completion_pending WHERE exhausted=1 GROUP BY ref_kind;"`
 - **الاستنفاد (`exhausted`):** لو إشعار تيليجرام فشل `COMPLETION_MAX_ATTEMPTS=5` مرة
   (بـ backoff أسّي محدود: 5، 10، 20، 40 ثانية)، الصف يتعلّم `exhausted=1` و**يتسيب ظاهر**
-  (مايتشالش)، ويُستبعد من المؤهّل ⇒ مايعطّلش باقي الأعمال (fairness). يظهر في `/status`
-  كـ `completion.exhausted` و`checks.completion == "action_required"`.
+  (مايتشالش)، ويُستبعد من المؤهّل ⇒ مايعطّلش باقي الأعمال (fairness). يظهر في
+  `CompletionWorker.health()` كـ `exhausted` وفي الاستعلام أعلاه كصفوف `exhausted=1`.
 - **الحل الآمن (بدون إعادة أي عملية خارجية):** بعد ما تتأكد إن سبب الفشل اتحلّ (مثلًا
   الشات اتفتح تاني)، أعد تأهيل الصف بـ `Database.rearm_completion_pending(kind, ref_id, now)`
   — بيصفّر `exhausted`/`next_attempt_at`/`attempts` من غير أي POST. الـ worker هيحاول تاني.
 - **الصفوف القديمة (`sent`/`done` من غير intent):** **ما تتسوّاش تلقائيًا** — مستحيل
   نفرّق بأمان بين صف اكتمل فعلًا (الإكمال اتشال بعد النجاح) وصف وقع في نافذة الـ crash
   القديمة، فالتسوية التلقائية كانت هتبعت إشعارات مكرّرة. بدل كده تفضل **ظاهرة للمشغّل**
-  كـ `completion.legacy_unresolved` في `/status`، وللمشغّل تسوية **يدوية صريحة** لكل مرجع
+  كصف `sent`/`done` من غير صف مقابل في `completion_pending` (استعلام §8 أعلاه)،
+  وللمشغّل تسوية **يدوية صريحة** لكل مرجع
   بـ `Database.reconcile_legacy_completion(kind, ref_id, now)` — بينشئ intent من الحقول
   الموجودة فعلًا بس، **بدون أي POST خارجي ولا اختلاق نجاح**.
-- **ملاحظة:** عناصر `deferred` (مجدولة) وعناصر `exhausted` **لا** تمنع الجاهزية
-  (`/ready` يفضل 200)، لكنها ظاهرة في `/status` للتدخّل.
+- **ملاحظة:** عناصر `deferred` (مجدولة) وعناصر `exhausted` **لا** تمنع تشغيل الـ worker
+  ولا باقي الأعمال، لكنها ظاهرة في `health()` وفي الاستعلام أعلاه للتدخّل.
 
 ## 9) استكشاف الأعطال
 
@@ -613,8 +612,8 @@ python -m pytest -q tests/test_watcher.py tests/test_u01_watcher.py
 | رسالة إشعار ما وصلتش للشات | فشل تيليجرام متكرّر | البوت يعيد المحاولة حتى `MAX_WATCH_NOTIFY_RETRIES=5` ثم يوقف المتابعة |
 | الشات «لم يعد موجوداً» | اتمسح من OpenHands | المراقب بيلاحظ غيابه `MISSING_LIMIT=3` دورات ثم يبلّغ ويوقف المتابعة |
 | `database is locked` | كتابة متزامنة | WAL + `busy_timeout=5000` بيتعاملوا معاه؛ لو استمر راجع مساحة القرص/الصلاحيات |
-| «إكمال محلي مستنفد» (`/status` ⇒ `completion.exhausted > 0`) | فشل إشعار تيليجرام متكرّر | راجع الشات، وبعد حل السبب `rearm_completion_pending` (§8) — بدون إعادة أي POST |
-| `/ready` بيرجّع 503 | القاعدة مش متحقّقة أو فشل إقلاع أو worker مش شغّال | شوف `/status` ⇒ `readiness.checks`: `database`/`startup`/`*_worker`. القاعدة التالفة: أوقف البوت وخد نسخة (§4) — **مفيش إصلاح تلقائي** |
+| «إكمال محلي مستنفد» (`completion_pending.exhausted=1` — استعلام §8) | فشل إشعار تيليجرام متكرّر | راجع الشات، وبعد حل السبب `rearm_completion_pending` (§8) — بدون إعادة أي POST |
+| `bootstrap status` بيقول فشل تكامل/إقلاع | القاعدة مش متحقّقة أو فشل إقلاع أو worker مش شغّال | شوف اللوج (`startup_failed`) و`Database.is_healthy()`. القاعدة التالفة: أوقف البوت وخد نسخة (§4) — **مفيش إصلاح تلقائي** |
 | القاعدة «فحصها فشل» في اللوج | تلف ملف SQLite | أوقف البوت، خد نسخة من الملفات التلاتة (§4)، وافحص بـ `integrity_check` |
 
 ملاحظات تشخيص عامة:

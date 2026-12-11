@@ -23,22 +23,17 @@ import sys
 
 import httpx
 import pytest
-from starlette.testclient import TestClient
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 import bot.handlers as h  # noqa: E402
-from bot.config import Config  # noqa: E402
 from bot.errors import ApiError  # noqa: E402
 from bot.files import (  # noqa: E402
     FileStatus,
     IdentityCache,
     authorize_conversation_detailed,
 )
-from bot.openhands_client import OpenHandsClient  # noqa: E402
-from bot.web import build_web_app  # noqa: E402
 from tests import cb_refs  # noqa: E402
-from tests._miniapp_helpers import BOT_TOKEN, make_init_data  # noqa: E402
 from tests.test_handlers import (  # noqa: E402
     CONV55,
     CQ,
@@ -274,43 +269,14 @@ class MiniApi:
         return httpx.Response(404, json={"detail": "no"})
 
 
-def _mini_config():
-    return Config(
-        telegram_bot_token=BOT_TOKEN,
-        openhands_api_key="k",
-        allowed_telegram_ids=frozenset({OWNER}),
-        owner_id=OWNER,
-        mini_app_cookie_secure=False,
-    )
 
 
-def _mini_client(api: MiniApi) -> TestClient:
-    client = OpenHandsClient(
-        "https://example.test", "key", transport=httpx.MockTransport(api.handler)
-    )
-    tc = TestClient(build_web_app(_mini_config(), None, client=client))
-    assert tc.post("/api/v1/auth", json={"initData": make_init_data(OWNER)}).status_code == 200
-    return tc
 
 
-def test_miniapp_identity_upstream_is_502_not_403():
-    tc = _mini_client(MiniApi(me_status=500))
-    r = tc.get(f"/api/v1/conversations/{CID}")
-    assert r.status_code == 502, r.text
-    assert r.json()["error"] == "upstream_error"
 
 
-def test_miniapp_identity_missing_still_403_unauthorized():
-    tc = _mini_client(MiniApi(me_status=200, me_uuid=None))
-    r = tc.get(f"/api/v1/conversations/{CID}")
-    assert r.status_code == 403 and r.json()["error"] == "unauthorized"
 
 
-def test_miniapp_files_identity_upstream_is_502_not_403():
-    tc = _mini_client(MiniApi(me_status=503))
-    r = tc.get(f"/api/v1/conversations/{CID}/files")
-    assert r.status_code == 502, r.text
-    assert r.json()["error"] == "upstream_error"
 
 
 # =====================================================================

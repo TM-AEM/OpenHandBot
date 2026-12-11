@@ -244,33 +244,10 @@ def test_safe_edit_success_returns_true():
 
 
 # ================================================================== E: المواقع الخمسة
-def test_app_open_edit_not_modified_keeps_ignored(tmp_path):
-    ctx = make_context(1, tmp_path)
-    q = _Recorder(edit_exc=BadRequest("Message is not modified"))
-    upd = _cb(6001, q)  # mini_app معطّل افتراضيًا ⇒ فرع «مش متاح»
-    asyncio.run(h.app_open(upd, ctx))
-    assert ctx.bot_data["db"].update_outcome(6001) == uo.EXPLICITLY_IGNORED
-    assert ctx.bot_data["db"].is_update_acknowledgment_eligible(6001) is True
 
 
-def test_app_open_edit_timed_out_not_permanent(tmp_path):
-    ctx = make_context(1, tmp_path)
-    q = _Recorder(edit_exc=TimedOut("timed out"))
-    upd = _cb(6002, q)
-    asyncio.run(h.app_open(upd, ctx))  # مايرميش
-    out = ctx.bot_data["db"].update_outcome(6002)
-    assert out == uo.EXPLICITLY_IGNORED
-    assert out != uo.FAILED_PERMANENT and out != uo.FAILED_TRANSIENT
 
 
-def test_app_open_available_branch_edit_failure(tmp_path):
-    ctx = make_context(1, tmp_path)
-    ctx.bot_data["config"].mini_app_enabled = True
-    ctx.bot_data["config"].mini_app_url = "https://app.example.com/mini"
-    q = _Recorder(edit_exc=BadRequest("message to edit not found"))
-    upd = _cb(6003, q)
-    asyncio.run(h.app_open(upd, ctx))
-    assert ctx.bot_data["db"].update_outcome(6003) == uo.EXPLICITLY_IGNORED
 
 
 def test_show_menu_edit_failure_keeps_ignored(tmp_path):

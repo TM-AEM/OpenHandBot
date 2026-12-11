@@ -280,20 +280,6 @@ def test_concurrent_writer_does_not_break_outbox_recording(tmp_path):
 # =====================================================================
 # E. موارد منخفضة: حدود ثابتة (بلا شبكة) — تُثبت عدم النمو غير المحدود
 # =====================================================================
-def test_exchange_and_file_bounds_are_finite():
-    """حدود الذاكرة ثابتة وموجودة (مراجعة موارد منخفضة بلا تشغيل)."""
-    from bot import file_cache, openhands_client
-    from bot.handlers import EXCHANGE_CACHE_MAX
-    from bot.web.ratelimit import Limit, SlidingWindowLimiter
-
-    assert file_cache.MAX_ENTRIES > 0
-    assert file_cache.MAX_TOTAL_CHARS > 0
-    assert EXCHANGE_CACHE_MAX > 0
-    assert openhands_client.MAX_FILE_RESPONSE_BYTES > 0
-    limiter = SlidingWindowLimiter([Limit(max_events=2, window_seconds=60)], max_keys=3)
-    for i in range(50):
-        limiter.allow(f"key-{i}", now=float(i))
-    assert len(limiter._events) <= 3  # المفاتيح محدودة (طرد LRU)
 
 
 def test_file_cache_stays_bounded_under_churn():

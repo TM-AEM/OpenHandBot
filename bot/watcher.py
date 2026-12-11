@@ -119,7 +119,7 @@ class Watcher:
         # (`add_watched(new_lifecycle=True)`)، حتى لو المستدعي مايعرفش المراقب.
         db.on_new_watch_lifecycle = self._on_new_watch_lifecycle
         # OHB2-08-03: ننسّق التلميح in-memory مع أي إزالة متابعة تتم من أي مسار (الـ handlers
-        # أو الـ Mini App fallback `db.remove_watched` لما المراقب مش متاح)، حتى لو المستدعي
+        # أو fallback `db.remove_watched` لما المراقب مش متاح)، حتى لو المستدعي
         # مايعرفش المراقب. كده دليل تسليم in-memory مايتسيّبش معلّق ⇒ مايحصلش إشعار مكرّر.
         db.on_unwatch = self._on_unwatch
 

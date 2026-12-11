@@ -53,7 +53,7 @@ deps_missing() {
     "$PY" - <<'PY'
 import importlib.util as u
 
-mods = ("telegram", "httpx", "dotenv", "starlette", "uvicorn", "anyio")
+mods = ("telegram", "httpx", "dotenv", "anyio")
 missing = []
 for m in mods:
     try:

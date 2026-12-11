@@ -137,13 +137,6 @@ def test_documented_manifest_is_import_sufficient(tmp_path):
     assert proc.returncode == 0, f"استيراد main فشل:\n{proc.stdout}\n{proc.stderr}"
 
 
-def test_static_assets_are_documented():
-    """ملفات الواجهة الثابتة بتتقرأ من القرص وقت التشغيل ⇒ لازم تكون موثّقة."""
-    doc = DEPLOY_DOC.read_text()
-    assert "bot/web/static" in doc or "static/" in doc
-    assert (ROOT / "bot" / "web" / "static" / "index.html").is_file()
-
-
 def test_doc_excludes_dev_only_material():
     """الدليل لازم يستبعد الاختبارات وسكربتات الأتمتة صريحًا."""
     doc = DEPLOY_DOC.read_text()

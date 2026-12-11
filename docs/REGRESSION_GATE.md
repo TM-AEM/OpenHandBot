@@ -38,8 +38,8 @@ node --test tests/frontend/*.test.js                       # اختبارات ا
 ## بوابة التغطية (line coverage ratchet)
 
 - **المقياس:** تغطية **أسطر فقط**؛ مفيش ادّعاء branch coverage.
-- **النطاق:** `bot/` كامل (بما فيه `bot/web/*.py`) + `main.py`. مستبعَد: `tests/`، وواجهة
-  الـ Mini App (JS/أصول ثابتة)، و`automation/`، و`tools/`.
+- **النطاق:** `bot/` كامل + `main.py`. مستبعَد: `tests/`، و`automation/`، و`tools/`.
+  (واجهة الـ Mini App و`bot/web/*.py` اتشالوا مع الميزة — `OHB2-REMOVE-MINI-APP`.)
 - **الاستثناءات:** استثناءات `coverage.py` الافتراضية فقط — مفيش `exclude_lines` مخصّص.
 - **خط الأساس:** `docs/quality/COVERAGE-BASELINE.md` (قياس جديد على الشجرة الحالية،
   مُفتَّح بإصدار Python: 3.11 و3.13).

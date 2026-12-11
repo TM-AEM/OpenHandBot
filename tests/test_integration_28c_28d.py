@@ -116,22 +116,3 @@ def test_malformed_start_response_then_restart_does_not_duplicate(tmp_path):
 
 
 # ================================ تسوية ما بتكرّرش العملية وما بتعملش شطب وهمي
-def test_reconcile_does_not_duplicate_or_false_cancel(tmp_path):
-    from bot.db import Database
-    from tests.test_batch_c_integration import ORIGIN, MockAPI, login, make_app
-
-    api = MockAPI()
-    db = Database(str(tmp_path / "d.sqlite3"))
-    tc = make_app(api, db=db)
-    login(tc)
-
-    # سجل صندوق غامض (ممكن يكون اتبعت).
-    oid = db.add_outbox("c1", 555, "x", "2026-01-01T00:00:00+00:00")
-    db.set_outbox_status(oid, "unknown", "2026-01-01T00:00:01+00:00")
-
-    r = tc.post("/api/v1/operations/outbox/reconcile", json={"id": oid, "action": "discard"},
-                headers={"origin": ORIGIN})
-    # الشطب على سجل ممكن يكون بدأ ⇒ not_confirmed (مفيش شطب وهمي، مفيش تكرار).
-    assert r.status_code == 200 and r.json().get("cancellation") == "not_confirmed"
-    assert db.get_outbox(oid).status == "unknown"  # الحالة محفوظة
-    assert db.count_outbox() == 1  # مفيش سجل جديد

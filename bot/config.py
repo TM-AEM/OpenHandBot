@@ -17,30 +17,11 @@ class Config:
     log_level: str = "INFO"
     watcher_interval: int = 25
     db_path: str = "bot_state.sqlite3"
-    # رابط الـ Mini App (HTTPS). فاضي = الميزة متوقفة (الزر بيقول "غير متاحة").
-    mini_app_url: str = ""
-    # OHB2-05: خلفية الـ Mini App (ASGI). مقفولة افتراضيًا عشان ما تغيّرش سلوك البوت الحالي.
-    mini_app_enabled: bool = False
-    mini_app_port: int = 12000
-    mini_app_initdata_max_age: int = 300
-    mini_app_session_ttl: int = 3600
-    mini_app_cookie_secure: bool = True
-    # OHB2-06: أصول مسموح بيها لطلبات تغيّر الحالة (Origin check). بتتشتق من
-    # MINI_APP_URL لو مش محدّدة صريحة.
-    mini_app_allowed_origins: frozenset[str] = field(default_factory=frozenset)
-    # OHB2-06: حدود المعدّل (نافذة منزلقة، في الذاكرة).
-    mini_app_auth_rate_per_minute: int = 10
-    mini_app_auth_rate_per_hour: int = 30
-    mini_app_api_rate_per_minute: int = 60
-    mini_app_rate_max_keys: int = 4096
-    # OHB2-POST-PUB-01/F07: شبكات البروكسيات الموثوقة (IPs/CIDRs). فاضية افتراضيًا ⇒
-    # ما بنصدّقش أي هيدر تحويل، وبنستخدم IP الاتصال الفعلي (fail closed).
-    mini_app_trusted_proxies: tuple[str, ...] = ()
     # OHB2-LIFE-03: مفتاح إيقاف **مستقلّ** لاستقبال المستندات المحلي (Document intake).
     # OHB2-WP01/OD-03: الافتراضي **False** (opt-in صريح). True عبر
     # `ATTACHMENT_DOCUMENT_INTAKE_ENABLED=1` فقط؛ False ⇒ تعطيل استقبال المستندات فقط:
     # مفيش get_file/تنزيل/صف/ملف/نداء OpenHands/سجل outbox، مع رسالة صادقة. ما بيعطّلش
-    # النصوص/الأزرار/Mini App ولا مسار رفض الوسائط غير المدعومة (اللي يفضل شغّالًا).
+    # النصوص/الأزرار ولا مسار رفض الوسائط غير المدعومة (اللي يفضل شغّالًا).
     attachment_document_intake_enabled: bool = False
     # OHB2-AUTO-REVIEW-R2: إعدادات المراجعة المستقلة (معطّلة افتراضيًا). لا تُطبع أي أسرار.
     review_enabled: bool = False
@@ -148,41 +129,6 @@ def _parse_bool(env, name: str, default: bool) -> bool:
     raise ConfigError(
         f"{name} لازم يكون قيمة منطقية معروفة (1/0, true/false, yes/no, on/off)"
     )
-
-
-def _parse_trusted_proxies(env) -> tuple[str, ...]:
-    """يقرأ MINI_APP_TRUSTED_PROXIES (IPs/CIDRs مفصولة بفواصل). قيمة غير صالحة تُرفض.
-
-    بنستخدم `clientip.parse_trusted_proxies` للتحقق، وبنرجّع النص المطبَّع (كـ tuple) عشان
-    الـ Config يفضل قابل للتمثيل/المقارنة. الرسالة بتذكر اسم المتغيّر بس (بدون القيمة).
-    """
-    from .web.clientip import parse_trusted_proxies
-
-    raw = _clean(env, "MINI_APP_TRUSTED_PROXIES")
-    if not raw:
-        return ()
-    try:
-        networks = parse_trusted_proxies(raw)
-    except ValueError as exc:
-        raise ConfigError(f"MINI_APP_TRUSTED_PROXIES فيه شبكة غير صالحة ({exc})") from exc
-    return tuple(str(net) for net in networks)
-
-
-def _parse_origins(env) -> frozenset[str]:
-    """يقرأ MINI_APP_ALLOWED_ORIGINS (مفصولة بفواصل). كل أصل لازم يكون scheme://host[:port]."""
-    raw = _clean(env, "MINI_APP_ALLOWED_ORIGINS")
-    origins: set[str] = set()
-    for chunk in raw.split(","):
-        value = chunk.strip()
-        if not value:
-            continue
-        parts = urlsplit(value)
-        if parts.scheme not in ("http", "https") or not parts.netloc:
-            raise ConfigError(
-                "MINI_APP_ALLOWED_ORIGINS: كل أصل لازم يكون بالشكل scheme://host[:port]"
-            )
-        origins.add(f"{parts.scheme}://{parts.netloc}")
-    return frozenset(origins)
 
 
 def _parse_ids(raw: str) -> list[int]:
@@ -370,77 +316,6 @@ def load_config(env: dict | None = None) -> Config:
 
     db_path = _clean(env, "DB_PATH") or "bot_state.sqlite3"
 
-    # رابط الـ Mini App (اختياري). لو موجود لازم يكون https:// عام صالح.
-    mini_app_url = _clean(env, "MINI_APP_URL")
-    if mini_app_url:
-        if not _URL_RE.match(mini_app_url) or not mini_app_url.startswith("https://"):
-            raise ConfigError("MINI_APP_URL لازم يكون رابط https:// صالح")
-        parts = urlsplit(mini_app_url)
-        # OHB2-MINIAPP: رابط web_app لازم يكون نضيف: ممنوع userinfo (مستخدم:كلمة سر)،
-        # وممنوع fragment (#...)، وممنوع query (?...) — تيليجرام بيفتح الرابط كما هو
-        # وأي جزء إضافي ممكن يهرّب اعتماد أو يكسّر المصادقة. المسار مسموح (/mini/).
-        if parts.username or parts.password:
-            raise ConfigError("MINI_APP_URL ما يحتويش على اسم مستخدم/كلمة سر")
-        if parts.fragment:
-            raise ConfigError("MINI_APP_URL ما يحتويش على fragment (#...)")
-        if parts.query:
-            raise ConfigError("MINI_APP_URL ما يحتويش على query (?...)")
-        host = parts.hostname or ""
-        if _is_loopback_host(host):
-            raise ConfigError("MINI_APP_URL لازم يكون رابط عام (مش loopback) لأن تيليجرام بيفتحه من جهاز المستخدم")
-
-    # OHB2-05: خلفية الـ Mini App (ASGI). مقفولة افتراضيًا.
-    mini_app_enabled = _parse_bool(env, "MINI_APP_ENABLED", False)
-    # OHB2-N10-22: لو الميزة مفعّلة، الرابط العام بقى إعداد **مطلوب** — نفشل هنا برسالة
-    # واضحة (ConfigError) بدل ما نفشل متأخر عند بناء التطبيق بـ RuntimeError. لو الميزة
-    # مقفولة، الرابط مالوش أي تأثير (مفيش كسر لأي تشغيل مش بيستخدم الـ Mini App).
-    if mini_app_enabled and not mini_app_url:
-        raise ConfigError(
-            "MINI_APP_ENABLED=1 لكن MINI_APP_URL فاضي — لازم رابط https عام للـ Mini App "
-            "(أو اقفل الميزة بـ MINI_APP_ENABLED=0)"
-        )
-    port_raw = _clean(env, "MINI_APP_PORT", "12000")
-    try:
-        mini_app_port = int(port_raw)
-    except ValueError as exc:
-        raise ConfigError("MINI_APP_PORT لازم يكون رقم منفذ صحيح (1..65535)") from exc
-    if not 1 <= mini_app_port <= 65535:
-        raise ConfigError("MINI_APP_PORT لازم يكون بين 1 و 65535")
-
-    def _positive(name: str, default: int) -> int:
-        raw = _clean(env, name, str(default))
-        try:
-            value = int(raw)
-        except ValueError as exc:
-            raise ConfigError(f"{name} لازم يكون رقم صحيح موجب") from exc
-        if value <= 0:
-            raise ConfigError(f"{name} لازم يكون رقم موجب")
-        return value
-
-    # مهلة صلاحية initData (ثواني). افتراضي 300 (5 دقايق) زي توصية تيليجرام.
-    mini_app_initdata_max_age = _positive("MINI_APP_INITDATA_MAX_AGE", 300)
-    # عمر جلسة الـ Mini App (ثواني).
-    mini_app_session_ttl = _positive("MINI_APP_SESSION_TTL", 3600)
-    # كوكي الـ session لازم Secure في الإنتاج؛ ممكن يتقفل للتطوير المحلي على http.
-    mini_app_cookie_secure = _parse_bool(env, "MINI_APP_COOKIE_SECURE", True)
-
-    # OHB2-06: أصول مسموح بيها. افتراضيًا أصل MINI_APP_URL (scheme://host[:port]).
-    # ممكن تتوسّع بـ MINI_APP_ALLOWED_ORIGINS (مفصولة بفواصل) للـ localhost أثناء التطوير.
-    allowed_origins = _parse_origins(env)
-    if mini_app_url and not allowed_origins:
-        parts = urlsplit(mini_app_url)
-        allowed_origins = frozenset({f"{parts.scheme}://{parts.netloc}"})
-
-    # OHB2-06: حدود المعدّل (كلها أرقام موجبة).
-    mini_app_auth_rate_per_minute = _positive("MINI_APP_AUTH_RATE_PER_MINUTE", 10)
-    mini_app_auth_rate_per_hour = _positive("MINI_APP_AUTH_RATE_PER_HOUR", 30)
-    mini_app_api_rate_per_minute = _positive("MINI_APP_API_RATE_PER_MINUTE", 60)
-    mini_app_rate_max_keys = _positive("MINI_APP_RATE_MAX_KEYS", 4096)
-
-    # OHB2-POST-PUB-01/F07: بروكسيات موثوقة صريحة (IPs/CIDRs مفصولة بفواصل). فاضية =
-    # مفيش ثقة في أي هيدر تحويل. قيمة غير صالحة ⇒ ConfigError (نرفض الإعداد الغلط بدل
-    # ما نتجاهله بصمت، وإلا نفتح باب تزوير IP).
-    mini_app_trusted_proxies = _parse_trusted_proxies(env)
 
     # OHB2-WP01/OD-03: افتراضي **False** (opt-in صريح عبر =1)؛ القيمة غير الصالحة ترفض.
     attachment_document_intake_enabled = _parse_bool(
@@ -495,18 +370,6 @@ def load_config(env: dict | None = None) -> Config:
         log_level=log_level,
         watcher_interval=interval,
         db_path=db_path,
-        mini_app_url=mini_app_url,
-        mini_app_enabled=mini_app_enabled,
-        mini_app_port=mini_app_port,
-        mini_app_initdata_max_age=mini_app_initdata_max_age,
-        mini_app_session_ttl=mini_app_session_ttl,
-        mini_app_cookie_secure=mini_app_cookie_secure,
-        mini_app_allowed_origins=allowed_origins,
-        mini_app_auth_rate_per_minute=mini_app_auth_rate_per_minute,
-        mini_app_auth_rate_per_hour=mini_app_auth_rate_per_hour,
-        mini_app_api_rate_per_minute=mini_app_api_rate_per_minute,
-        mini_app_rate_max_keys=mini_app_rate_max_keys,
-        mini_app_trusted_proxies=mini_app_trusted_proxies,
         attachment_document_intake_enabled=attachment_document_intake_enabled,
         review_enabled=review_enabled,
         review_repos=review_repos,

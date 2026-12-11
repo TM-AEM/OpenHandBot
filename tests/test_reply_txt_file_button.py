@@ -32,8 +32,6 @@ class FakeConfig:
         self.allowed_telegram_ids = frozenset({allowed_id})
         self.owner_id = allowed_id
         self.openhands_base_url = "https://app.all-hands.dev"
-        self.mini_app_enabled = False
-        self.mini_app_url = ""
 
     def is_allowed(self, user_id):
         return user_id in self.allowed_telegram_ids

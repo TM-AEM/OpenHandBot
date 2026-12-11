@@ -21,9 +21,12 @@
 
 ## النطاق
 
-- **مُقاس:** `bot/` كامل — بما فيه `bot/web/*.py` (9 ملفات) — زائد `main.py`. الإجمالي **52 ملفًا**.
-- **مستبعَد:** `tests/`، وواجهة الـ Mini App (JS/أصول ثابتة في `bot/web/static` و
-  `tests/frontend` — مش Python أصلًا)، و`automation/` و`tools/` (خارج نطاق البوابة).
+- **مُقاس:** `bot/` كامل (بما فيه `bot/review/*.py`) زائد `main.py`. الإجمالي **44 ملفًا**
+  (`43` تحت `bot/` + `main.py`).
+  **OHB2-REMOVE-MINI-APP:** الـ 9 ملفات `bot/web/*.py` اتشالت مع الميزة، فالنطاق نقص من
+  52 إلى 44 ملفًا.
+- **مستبعَد:** `tests/`، و`automation/` و`tools/` (خارج نطاق البوابة). واجهة الـ Mini App
+  (JS/أصول ثابتة في `bot/web/static` و`tests/frontend`) مابقتش موجودة أصلًا.
 - **استثناءات إضافية:** **لا شيء**. بنعتمد على استثناءات `coverage.py` الافتراضية فقط
   (`pragma: no cover`، `if __name__ == .__main__.:`، `raise NotImplementedError`، ...).
   عدد الأسطر المستبعَدة فعليًا في القياس: **15**.

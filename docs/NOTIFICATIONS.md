@@ -11,7 +11,6 @@ provides. Where the implementation has a known limitation, it is stated explicit
 and is never upgraded to a stronger guarantee than the code supports.
 
 Related docs:
-- `docs/MINI_APP.md` §13b — Mini App inbox surface (Arabic, UI-facing).
 - `docs/OPERATIONS_RUNBOOK.md` — general bot operations and DB inspection commands.
 - `README.md` §الإشعارات — user-facing summary of the two notification types.
 
@@ -60,16 +59,11 @@ delivery is tracked separately on the same row via `delivery_status`.
         │            Shared SQLite Database (bot/db.py, single owner)      │
         │  watched · notification_state · notifier_pending ·               │
         │  notifier_retry_not_before · notification_inbox · settings       │
-        └───────────────────────────────▲─────────────────────────────────┘
-                                        │ reads / narrow writes
-        ┌───────────────────────────────┴─────────────────────────────────┐
-        │  Mini App backend (bot/web/app.py + services.py), ASGI           │
-        │  same process, reads DB directly; never starts a worker          │
-        └───────────────────────────────▲─────────────────────────────────┘
-                                        │ HTTP (session cookie)
-        ┌───────────────────────────────┴─────────────────────────────────┐
-        │  Frontend (bot/web/static/app.js + inbox.js) — Telegram WebApp   │
         └──────────────────────────────────────────────────────────────────┘
+
+**Note (OHB2-REMOVE-MINI-APP):** the Mini App backend (ASGI/`bot/web/`) and its frontend were
+removed. The only notification surfaces today are Telegram messages plus the bot's own inbox
+views/commands; nothing reads the inbox over HTTP.
 ```
 
 ### 2.2 Notification event lifecycle
@@ -94,7 +88,7 @@ delivery is tracked separately on the same row via `delivery_status`.
         └─ crash/unexpected ─► claim released; event stays 'pending' for recovery
         │
         ▼
- read path (Mini App): GET /notifications  (read_at independent of delivery_status)
+ read path (Telegram bot UI): inbox views  (read_at independent of delivery_status)
 ```
 
 Key property: the inbox row survives independent of Telegram. If delivery never
@@ -121,14 +115,12 @@ the same transition again.
 
 ### 2.4 Shared database ownership
 
-- One `Database` instance is created once and passed to the Watcher, the Notifier,
-  and the Mini App service. See `bot/app.py` (`_post_init`) wiring.
-- The Mini App (`bot/web/services.py`) never opens its own connection and never
-  starts a worker; it wakes the existing worker via `application.bot_data` when
-  needed (`_wake`).
+- One `Database` instance is created once and passed to the Watcher and the Notifier.
+  See `bot/app.py` (`_post_init`) wiring.
+- No second component opens its own connection or starts a worker: the Mini App service
+  that used to do so was removed with the feature (OHB2-REMOVE-MINI-APP).
 - All concurrency-sensitive writes use `BEGIN IMMEDIATE` transactions (claim lease,
-  `note_transition`, reconcile) so the single shared connection plus separate
-  connections (Mini App) cannot interleave a read-modify-write.
+  `note_transition`, reconcile) so no two writers can interleave a read-modify-write.
 
 ### 2.5 Inbox persistence and delivery state
 
@@ -150,7 +142,11 @@ the same transition again.
   (§4.2). `TelegramError` is treated as a delivery failure that consumes the attempt
   budget.
 
-### 2.7 Frontend notification lifecycle
+### 2.7 (removed) Frontend notification lifecycle
+
+> The Mini App frontend and its `/notifications` HTTP routes were deleted with the feature
+> (OHB2-REMOVE-MINI-APP). The UI-facing rules below are kept only as a historical record of
+> how the removed surface behaved; nothing in the current code implements them.
 
 - The Mini App fetches `GET /notifications?page=N` for the inbox tab.
 - Items are rendered with an unread style, a kind label, and a delivery pill
@@ -333,13 +329,13 @@ whose `conversation_id` has a deletion witness (`deleted_conversations`):
 - `list_inbox` and `count_inbox` add `NOT EXISTS (SELECT 1 FROM deleted_conversations d
   WHERE d.conversation_id = notification_inbox.conversation_id)` (via
   `_inbox_visibility_clause`), in **both** the active and archived views. So a deleted
-  chat's notification never appears in `GET /api/v1/notifications` and never counts
+  chat's notification never appears in the bot's inbox views and never counts
   toward `unread_count`.
 - The row itself is **not deleted** (retention and the `superseded` trace are intact),
   and the tombstone semantics are unchanged; this is a read-time filter only.
-- The same exclusion applies to `list_watched` (watch lists in the bot and the Mini App
-  never show the title of a tombstoned conversation during the `deleting`/`uncertain`
-  window; after a confirmed delete the watch row is removed anyway).
+- The same exclusion applies to `list_watched` (the bot's watch list never shows the title
+  of a tombstoned conversation during the `deleting`/`uncertain` window; after a confirmed
+  delete the watch row is removed anyway).
 
 Deleting an inbox row permanently is **eligibility-gated on the server** (never on the
 client) and **fail-closed**. `notification_inbox.kind` is the deciding axis: only the
@@ -450,6 +446,11 @@ delivery with bounded retries (`MAX_NOTIFY_RETRIES` / `MAX_WATCH_NOTIFY_RETRIES`
 
 ## 5. API contract
 
+> **HISTORICAL — surface removed (OHB2-REMOVE-MINI-APP).** Every route below belonged to the
+> Mini App backend (`bot/web/`), which was deleted together with the feature. The bot exposes
+> **no HTTP API** today; this table is kept as a record of the removed contract, not as an
+> operational reference.
+
 All routes are under `API_PREFIX` (`/api/v1`). Error responses share the shape
 `{"error": "<code>", "message": "<arabic text>"}` with an appropriate HTTP status.
 Authentication is a session cookie; `state_changing` routes additionally require a
@@ -536,6 +537,10 @@ Pagination and error behavior (as implemented):
 ---
 
 ## 6. Frontend behavior
+
+> **HISTORICAL — surface removed (OHB2-REMOVE-MINI-APP).** `bot/web/static/` and
+> `tests/frontend/` were deleted with the feature. Nothing below is implemented or tested in
+> the current tree; the section is kept only to explain how the removed UI behaved.
 
 Two files, both loaded with `defer` and versioned (`?v=5`):
 `bot/web/static/inbox.js` (pure, DOM-free helpers) and `bot/web/static/app.js`
@@ -670,8 +675,7 @@ re-send** after `failed`; recovery only re-attempts `pending` rows.
   that Telegram already accepted.
 - The Watcher's `on_unwatch` hook (installed on the DB at construction) pins the
   in-memory hint into the durable `watched.pending_delivery_state` before deletion,
-  so the Mini App fallback (`db.remove_watched` when the Watcher is unavailable) also
-  finds the marker.
+  so the Watcher-unavailable fallback (`db.remove_watched`) also finds the marker.
 - `remove_watched_if_seq` is a compare-and-swap on `watch_seq`: a stale snapshot's
   delete is a no-op if a new watch lifecycle started, so a new watch is never removed
   by an old cycle.
@@ -679,7 +683,11 @@ re-send** after `failed`; recovery only re-attempts `pending` rows.
   marker first, so it does not re-send a notification already delivered in the
   previous lifecycle.
 
-### 7.5 Common API / frontend errors
+### 7.5 Common API / frontend errors (HISTORICAL — removed surface)
+
+> These symptoms belong to the removed Mini App HTTP API/frontend. The bot-only equivalents are
+> in `docs/OPERATIONS_RUNBOOK.md` §9.
+
 
 | Symptom | Likely cause | Where to look |
 | --- | --- | --- |
@@ -719,12 +727,14 @@ expect.
 
 ## 8. Verification
 
+> **HISTORICAL counts (OHB2-REMOVE-MINI-APP).** The frontend suite (`tests/frontend/`) and the
+> Mini App Python suites were deleted with the feature. The numbers below are the record of the
+> run that produced this document, not a description of the current suite. For the current
+> gate see `docs/REGRESSION_GATE.md`.
+
 Documentation checks and the regression gate (run from the repository root):
 
 ```bash
-# Frontend (Node built-in test runner; no npm/deps)
-node --test tests/frontend/*.test.js
-
 # Python unit/integration tests
 pytest -q
 
@@ -748,29 +758,18 @@ clean (verified 2026-11-02):
 | **frontend total** | **85 pass / 0 fail** | deterministic |
 | **pytest total** | **884 pass** | includes notification/inbox suites below |
 
-Notification-relevant Python suites:
+Notification-relevant Python suites **still present**:
 `tests/test_notifier.py`, `tests/test_watcher.py`, `tests/test_u01_watcher.py`,
-`tests/test_miniapp_inbox.py`, `tests/test_miniapp_inbox_manage.py`,
-`tests/test_miniapp_api.py`,
-`tests/test_miniapp_features.py`, `tests/test_notifications_controls.py`,
-`tests/test_notifications_pref.py`, `tests/test_batch3r_fix.py`,
-`tests/test_batch3r_fix2.py`, `tests/test_batch3r_fix2_f1.py`,
-`tests/test_batch3r_fix2_n1n2.py`, `tests/test_batch3r_retention.py`,
-plus inbox/index coverage in `tests/test_db.py`.
+`tests/test_notifications_controls.py`, `tests/test_notifications_pref.py`,
+`tests/test_batch3r_fix.py`, `tests/test_batch3r_fix2.py`,
+`tests/test_batch3r_fix2_f1.py`, `tests/test_batch3r_fix2_n1n2.py`,
+`tests/test_batch3r_retention.py`, plus inbox/index coverage in `tests/test_db.py`.
 
-Frontend test sections in `inbox_watch.test.js`:
-- A1–A5b initial load; B1–B6 pagination basics; C1–C7 read/read-all; D1–D10
-  watch/unwatch; E1–E6 refresh/toast; F1–F4 server-page sync;
-  G1–G6 visibility/silent refresh; H1–H10 R5-01 retry-after-failure.
-
-OHB2-PHASE1C suites: `tests/test_miniapp_inbox_manage.py` (45 tests: unread filter,
-archive/unarchive isolation, safe-delete eligibility including unknown/`proactive` kind,
-open-outbox and `notifier_pending` protection, session/expiry/rate-limit/origin guards,
-no false success) and `tests/frontend/inbox_manage.test.js` (F1–F10 filter + filter race,
-A1–A4 archive, D1–D8 delete + conservative `canDelete` fallback).
-
-The H1–H3 tests are non-vacuous: reverting the R5-01 `inbox-next` handler makes them
-fail (verified by a `/tmp`-only mutation; no repository file was modified).
+**Removed with the feature (historical record):** the Mini App suites
+`tests/test_miniapp_inbox.py`, `tests/test_miniapp_inbox_manage.py`, `tests/test_miniapp_api.py`,
+`tests/test_miniapp_features.py`, and every `tests/frontend/*.test.js` file (including the
+A–H sections of `inbox_watch.test.js` and the F/A/D sections of `inbox_manage.test.js`).
+The counts quoted above describe the run that produced this document, not the current suite.
 
 ---
 

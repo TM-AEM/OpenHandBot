@@ -274,7 +274,6 @@ EXPECTED_RUNTIME_OFFLOAD_SITES = frozenset(
         ("bot/attachments.py", "store_async", "external", "_done.wait"),
         ("bot/attachments.py", "sweep_async", "repo", "_sweep_fs_tail"),
         ("bot/handlers.py", "_download_attachment_chunks", "repo", "_read_local_capped"),
-        ("bot/web/download.py", "iter_file_chunks", "repo", "_read_chunk"),
     }
 )
 

@@ -131,7 +131,6 @@ class ConversationRefreshService:
         bot,
         *,
         identity: IdentityCache | None = None,
-        mini_app_url: str = "",
         files_cb_factory=None,
         clock=None,
         exchange_cache: dict | None = None,
@@ -142,7 +141,6 @@ class ConversationRefreshService:
         self.db = db
         self.bot = bot
         self._identity = identity or IdentityCache(client)
-        self._mini_app_url = mini_app_url
         self._files_cb_factory = files_cb_factory
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._worker: ConversationRefreshWorker | None = None
@@ -461,7 +459,6 @@ class ConversationRefreshService:
                 user_text,
                 reply,
                 conversation_id=target.conversation_id,
-                mini_app_available=bool(self._mini_app_url),
             )
             files_cb = (
                 self._files_cb_factory(target.conversation_id)
@@ -476,7 +473,6 @@ class ConversationRefreshService:
                     watched,
                     has_reply=reply is not None,
                     reply_cut=reply_cut,
-                    mini_app_url=self._mini_app_url,
                     files_cb=files_cb,
                     refs=refs,
                 )

@@ -542,7 +542,7 @@ async def _authorized_conversation(
     F-1: بنمرّر قاعدة بيانات البوت (`bot_data["db"]`) عشان فرض شاهد الحذف يحصل **قبل**
     أي نداء بعيد — أي مسار بيمرّ من هنا (فتح/حالة/تكلفة/رد/ملفات/متابعة/حذف)
     يرفض الشات المتشاهد برسالة «مش موجود» من غير أي كشف. `allow_deleted=True` استثناء
-    مقصود لعمليتي watch/حذف بس (زي طبقة الـ Mini App).
+    مقصود لعمليتي watch/حذف بس.
     """
     conv, _status, message, _exc = await _authorized_conversation_status(
         client, context, conversation_id, allow_deleted=allow_deleted
@@ -581,7 +581,6 @@ def _conversation_preview_fingerprint(
     *,
     has_reply: bool,
     reply_cut: bool,
-    mini_app_url: str,
     files_cb: str,
 ) -> str:
     """بصمة الشاشة الثابتة: النص + شكل اللوحة لو السعة كانت متاحة بالكامل.
@@ -594,7 +593,6 @@ def _conversation_preview_fingerprint(
         watched,
         has_reply=has_reply,
         reply_cut=reply_cut,
-        mini_app_url=mini_app_url,
         files_cb=files_cb,
         refs=kb.preview_ref,
     )
@@ -685,7 +683,7 @@ PROCESSED_UPDATES_KEEP = 50_000
 # مش بتتحاصر بالكتّاب، فالفشل العابر الحقيقي ضيّق جدًا؛ الفشل الدائم (قاعدة تالفة/مقفولة) **مش**
 # هيتعاد، فبيرجع فشل مقفول فورًا.
 # OHB2-SW03: `_DEDUPE_RETRY_DELAYS` و`_is_transient_sqlite_error` بقت مستوردة من `bot/db.py`
-# (سياسة واحدة مشتركة مع الـ Mini App). التصدير باسم الوحدة دي محفوظ للتوافق الخلفي.
+# (سياسة واحدة في `bot/db.py`). التصدير باسم الوحدة دي محفوظ للتوافق الخلفي.
 
 
 async def _check_update_processed_with_retry(db, update_id: int) -> bool:
@@ -1222,40 +1220,10 @@ async def handle_processing_error(
     log.error("فشل معالجة تحديث (نوع=%s) — اتسجّل كفشل، مش نجاح.", type(exc).__name__)
 
 
-def _mini_app_url(context: ContextTypes.DEFAULT_TYPE) -> str:
-    """رابط الـ Mini App لو الميزة **مفعّلة** ومهيّأة، وإلا فاضي.
-
-    لازم الاتنين: `MINI_APP_ENABLED=1` **و** رابط `MINI_APP_URL` صالح. كده ما بنعرضش
-    زر web_app لرابط ميت (الميزة مفعّلة بلا سيرفر شغّال، أو رابط بدون تفعيل).
-    """
-    cfg = context.bot_data.get("config")
-    if cfg is None or not getattr(cfg, "mini_app_enabled", False):
-        return ""
-    return getattr(cfg, "mini_app_url", "") or ""
-
-
-def _mini_app_diagnostic(context: ContextTypes.DEFAULT_TYPE) -> str:
-    """سبب عدم إتاحة الـ Mini App — **بدون أي أسرار** (أسماء إعدادات بس)."""
-    cfg = context.bot_data.get("config")
-    if cfg is None:
-        return "الإعداد غير متاح."
-    if not getattr(cfg, "mini_app_enabled", False):
-        return "الميزة مقفولة (MINI_APP_ENABLED=0)."
-    if not (getattr(cfg, "mini_app_url", "") or ""):
-        return "الرابط العام (MINI_APP_URL) غير مهيّأ."
-    return "الإعداد غير مكتمل."
-
-
-MINI_APP_UNAVAILABLE = (
-    "التطبيق المصغّر مش متاح دلوقتي. الأوامر والأزرار العادية شغالة زي ما هي."
-)
-
-
 HELP_TEXT = (
     "أنا بوت تحكمك في OpenHands Cloud. الأوامر المتاحة:\n"
     "/chat — فتح آخر محادثة تم الوصول إليها\n"
     "/start — القائمة الرئيسية\n"
-    "/app — فتح التطبيق المصغّر (Mini App)\n"
     "/help — هذه المساعدة\n"
     "/notifications — ضبط الإشعارات الاستباقية\n"
     "/attachments — حالة دفعات المرفقات\n"
@@ -1285,7 +1253,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "أهلاً 👋\nأنا بوت تحكمك في OpenHands Cloud.\n"
         "اختار من الأزرار تحت، أو افتح شات وابعتله برومت.",
-        reply_markup=kb.main_menu(_mini_app_url(context)),
+        reply_markup=kb.main_menu(),
     )
     # OHB2-WP-07 (NEW-DEF-03 / NAV-01): مسح حالة الانتظار + النتيجة الدائمة في **معاملة
     # واحدة**، و**بعد** الرد عمدًا: `reply_text` الخام ممكن يرفع (شبكة/تيليجرام). لو
@@ -1305,41 +1273,6 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     mark_explicitly_ignored(update, context)
 
 
-async def app_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not await _guard(update, context):
-        return
-    url = _mini_app_url(context)
-    if not url:
-        await update.message.reply_text(
-            f"{MINI_APP_UNAVAILABLE}\nالسبب: {_mini_app_diagnostic(context)}"
-        )
-        mark_explicitly_ignored(update, context)
-        return
-    await update.message.reply_text("افتح التطبيق من الزر:", reply_markup=kb.mini_app_launch(url))
-    mark_explicitly_ignored(update, context)
-
-
-async def app_open(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    q = update.callback_query
-    await _invalidate_refresh_target(update, context)
-    await _safe_answer(q)
-    if not _allowed(update, context.bot_data["config"]):
-        # OHB2-MANUAL-POLLING-HANDLER-OUTCOME: رفض تفويض مقصود ⇒ نتيجة صريحة.
-        _authorization_ignored(update, context)
-        return
-    url = _mini_app_url(context)
-    if not url:
-        await _safe_edit_noop(
-            q,
-            f"{MINI_APP_UNAVAILABLE}\nالسبب: {_mini_app_diagnostic(context)}",
-            reply_markup=kb.main_menu(_mini_app_url(context)),
-        )
-        mark_explicitly_ignored(update, context)
-        return
-    await _safe_edit_noop(q, "افتح التطبيق من الزر:", reply_markup=kb.mini_app_launch(url))
-    mark_explicitly_ignored(update, context)
-
-
 async def show_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     q = update.callback_query
     await _invalidate_refresh_target(update, context)
@@ -1349,7 +1282,7 @@ async def show_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         _authorization_ignored(update, context)
         return
     await _safe_edit_noop(
-        q, "أهلاً 👋 اختار من الأزرار:", reply_markup=kb.main_menu(_mini_app_url(context))
+        q, "أهلاً 👋 اختار من الأزرار:", reply_markup=kb.main_menu()
     )
     # OHB2-WP-07 (NEW-DEF-03 / NAV-02): مسح حالة الانتظار + النتيجة الدائمة في **معاملة
     # واحدة**. الترتيب محفوظ: المسح بيتحفظ مع النتيجة **بعد** العرض بس — لو العرض رمى
@@ -1447,22 +1380,20 @@ def _without_deleted(db, items: list[dict]) -> list[dict]:
     return [c for c in items if (c.get("id") or "") not in deleted]
 
 
-def _long_id_note(conversation_id: str, *, mini_app_available: bool = False) -> str:
+def _long_id_note(conversation_id: str) -> str:
     """نص بديل مرئي (OHB2-F05/D2) لو معرّف الشات أطول من حد الـcallback — وإلا سلسلة فاضية."""
     if kb.conversation_callbacks_fit(conversation_id):
         return ""
-    return "\n\n" + kb.long_id_fallback_text(
-        conversation_id, mini_app_available=mini_app_available
-    )
+    return "\n\n" + kb.long_id_fallback_text(conversation_id)
 
 
-def _long_id_note_for_items(items, *, mini_app_available: bool = False) -> str:
+def _long_id_note_for_items(items) -> str:
     """زي `_long_id_note` لكن لقايمة: بيعلن كل معرّف «طويل» بدل ما يخفيه بصمت."""
     skipped = kb.skipped_long_id_items(items)
     if not skipped:
         return ""
     return "\n\n" + "\n\n".join(
-        kb.long_id_fallback_text(cid, mini_app_available=mini_app_available)
+        kb.long_id_fallback_text(cid)
         for cid in skipped
     )
 
@@ -1518,7 +1449,7 @@ async def list_conversations(update: Update, context: ContextTypes.DEFAULT_TYPE)
         # لازم يتسجّل كفشل ⇒ مايتقبلش كنجاح.
         await _safe_edit(
             q, "تعذّر عرض الشاتات دلوقتي، جرّب تاني.",
-            reply_markup=kb.main_menu(_mini_app_url(context)),
+            reply_markup=kb.main_menu(),
         )
         # OHB2-WP-07 (NEW-DEF-03 / NAV-03): المسح + نتيجة **الفشل نفسها** في معاملة واحدة.
         # قبل كده كان `record_update_failure` بيكتب الفشل (commit) والمسح حصل في أول
@@ -1535,7 +1466,7 @@ async def list_conversations(update: Update, context: ContextTypes.DEFAULT_TYPE)
         )
         return
     if not items:
-        await _safe_edit(q, "ما فيهاش شاتات.", reply_markup=kb.main_menu(_mini_app_url(context)))
+        await _safe_edit(q, "ما فيهاش شاتات.", reply_markup=kb.main_menu())
         context.bot_data["db"].clear_awaiting_and_record_outcome(
             update.effective_user.id, _update_id(update), outbox.now_iso(),
             update_outcomes.EXPLICITLY_IGNORED,
@@ -1551,7 +1482,7 @@ async def list_conversations(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if truncated:
         # OHB2-AUDIT-FIX-05: القايمة أطول من الحد المسموح ⇒ نعلن ده بدل إخفاء صامت.
         header += f"\n(القايمة طويلة — بنعرض أحدث {len(items)} شات.)"
-    header += _long_id_note_for_items(chunk, mini_app_available=bool(_mini_app_url(context)))
+    header += _long_id_note_for_items(chunk)
     await _safe_edit(
         q,
         header,
@@ -1644,7 +1575,6 @@ async def _open_conversation_view(
     _store_exchange(context, conversation_id, user_text, reply)
     db = context.bot_data["db"]
     watched = db.is_watched(conversation_id)
-    mini_app_url = _mini_app_url(context)
     # R-01: النص من **نفس** الباني المشترك اللي `refresh` بيستخدمه، فالملاحظة بتاعة
     # المعرّف الطويل (F-05) موجودة في المسارين وبصمة المحتوى متطابقة.
     text, reply_cut = kb.conversation_view_text(
@@ -1652,7 +1582,6 @@ async def _open_conversation_view(
         user_text,
         reply,
         conversation_id=conversation_id,
-        mini_app_available=bool(mini_app_url),
     )
     files_cb = _files_open_cb(context, conversation_id)
     # R-02: البناء + حساب البصمة عمل محلي بالكامل (مفيش `await` لتيليجرام)، فأي فشل
@@ -1664,7 +1593,6 @@ async def _open_conversation_view(
             watched,
             has_reply=reply is not None,
             reply_cut=reply_cut,
-            mini_app_url=mini_app_url,
             files_cb=files_cb,
             refs=refs.issue,
         )
@@ -1677,7 +1605,6 @@ async def _open_conversation_view(
             watched,
             has_reply=reply is not None,
             reply_cut=reply_cut,
-            mini_app_url=mini_app_url,
             files_cb=files_cb,
         )
     # نحفظ آخر شات مفتوح/مختار بعد ما العرض يظهر فعلاً، عشان فشل العرض ما يغيّرش الهدف.
@@ -2038,7 +1965,7 @@ async def list_watches(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     page = int(q.data.split(":", 1)[1])
     items = context.bot_data["db"].list_watched()
     if not items:
-        await _safe_edit(q, "مفيش شاتات متابَعة.", reply_markup=kb.main_menu(_mini_app_url(context)))
+        await _safe_edit(q, "مفيش شاتات متابَعة.", reply_markup=kb.main_menu())
         # OHB2-WP-07 (NEW-DEF-03 / NAV-04): المسح + النتيجة في **معاملة واحدة**، بعد العرض.
         # قبل كده كان `clear_awaiting` بيـcommit في أول المعالج و`mark_explicitly_ignored`
         # في نهاية كل فرع (commit تانٍ) ⇒ عطل بينهم يسيب حالة ممسوحة بلا نتيجة، وفشل
@@ -2056,7 +1983,7 @@ async def list_watches(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     has_more = len(items) > start + PAGE_SIZE
     await _safe_edit(
         q,
-        f"متابعاتي (صفحة {page + 1}) — {len(items)} شات:" + _long_id_note_for_items(chunk, mini_app_available=bool(_mini_app_url(context))),
+        f"متابعاتي (صفحة {page + 1}) — {len(items)} شات:" + _long_id_note_for_items(chunk),
         reply_markup=kb.watches_menu(chunk, page, has_more),
     )
     context.bot_data["db"].clear_awaiting_and_record_outcome(
@@ -2153,7 +2080,7 @@ async def unwatch_conversation(update: Update, context: ContextTypes.DEFAULT_TYP
         await _safe_edit(
             q,
             "تعذّر إلغاء المتابعة دلوقتي (خطأ مؤقت في قاعدة البيانات). جرّب تاني."
-            + _long_id_note(conversation_id, mini_app_available=bool(_mini_app_url(context))),
+            + _long_id_note(conversation_id),
             reply_markup=markup,
         )
         raise
@@ -2173,7 +2100,7 @@ async def delete_conversation_prompt(update: Update, context: ContextTypes.DEFAU
     # F-1: `allow_deleted=True` — أول ضغطة على 🗑 عملية صريحة على شات ممكن يكون متشاهد
     # (deleting/uncertain). الحذف المحلي بيسيب الشات في `deleted_conversations`، فحجب
     # شاشة التأكيد كان بيقطع إعادة المحاولة الموثّقة (نفس ما اتصلح في زر التأكيد
-    # `deleteok:` والـ Mini App). الحماية الحقيقية في CAS الحذف جوه `delete_conversation`.
+    # `deleteok:`). الحماية الحقيقية في CAS الحذف جوه `delete_conversation`.
     conv, status, message, auth_exc = await _authorized_conversation_status(
         context.bot_data["client"], context, conversation_id, allow_deleted=True
     )
@@ -2191,7 +2118,7 @@ async def delete_conversation_prompt(update: Update, context: ContextTypes.DEFAU
         q,
         f"متأكد إنك عايز تحذف الشات «{title}»؟\n"
         "ده هيحذفه نهائيًا من OpenHands نفسه (مش إخفاء محلي) — العملية مش قابلة للرجوع."
-        + _long_id_note(conversation_id, mini_app_available=bool(_mini_app_url(context))),
+        + _long_id_note(conversation_id),
         reply_markup=kb.delete_confirm_menu(conversation_id),
     )
     mark_explicitly_ignored(update, context)
@@ -2249,7 +2176,7 @@ async def delete_conversation_confirm(update: Update, context: ContextTypes.DEFA
     await _safe_edit(
         q,
         result.message,
-        reply_markup=kb.main_menu(_mini_app_url(context)),
+        reply_markup=kb.main_menu(),
     )
     if result.status == deletion.STATUS_DELETED:
         mark_durable_completed(update, context)
@@ -2406,7 +2333,7 @@ async def list_files(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not files:
         await _safe_edit(
             q,
-            "ما فيهاش ملفات." + _long_id_note(conversation_id, mini_app_available=bool(_mini_app_url(context))),
+            "ما فيهاش ملفات." + _long_id_note(conversation_id),
             reply_markup=_conversation_actions_or_files(
                 context,
                 conversation_id,
@@ -2424,7 +2351,7 @@ async def list_files(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     has_more = len(files) > start + FILES_PAGE_SIZE
     await _safe_edit(
         q,
-        f"ملفات الشات (صفحة {page + 1}):" + _long_id_note(conversation_id, mini_app_available=bool(_mini_app_url(context))),
+        f"ملفات الشات (صفحة {page + 1}):" + _long_id_note(conversation_id),
         reply_markup=kb.files_menu(conversation_id, chunk, start, page, has_more, gen),
     )
     mark_explicitly_ignored(update, context)
@@ -2589,7 +2516,7 @@ async def browse_open(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not listing.files:
         await _safe_edit(
             q,
-            "ما فيهاش ملفات." + _long_id_note(conversation_id, mini_app_available=bool(_mini_app_url(context))),
+            "ما فيهاش ملفات." + _long_id_note(conversation_id),
             reply_markup=_conversation_actions_or_files(
                 context,
                 conversation_id,
@@ -2739,7 +2666,7 @@ async def browse_refresh(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         token = _browser_cache(context).token_for(state.conversation_id)
         await _safe_edit(
             q,
-            "ما فيهاش ملفات." + _long_id_note(state.conversation_id, mini_app_available=bool(_mini_app_url(context))),
+            "ما فيهاش ملفات." + _long_id_note(state.conversation_id),
             reply_markup=_conversation_actions_or_files(
                 context,
                 state.conversation_id,
@@ -2828,7 +2755,7 @@ async def browse_back(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     token = _browser_cache(context).token_for(state.conversation_id)
     await _safe_edit(
         q,
-        "رجعت للشات." + _long_id_note(state.conversation_id, mini_app_available=bool(_mini_app_url(context))),
+        "رجعت للشات." + _long_id_note(state.conversation_id),
         reply_markup=_conversation_actions_or_files(
             context,
             state.conversation_id,
@@ -2853,7 +2780,7 @@ UNSUPPORTED_ATTACHMENT_DOCUMENT_ENABLED_TEXT = (
 
 # OHB2-P0-A2: نصوص رد مسار المرفقات المدعومة (بلا وعد بإرسال — الإرسال مرحلة A3/B).
 # OHB2-WP01/DEF-011-C: لا نقول «مستلم» لمجرد الوصول؛ النص ده يُستخدم فقط بعد نجاح
-# التخزين المحلي الفعلي (AcceptOutcome.STORED)، ولا يوعد بمسار بعيد/Mini App.
+# التخزين المحلي الفعلي (AcceptOutcome.STORED)، ولا يوعد بأي مسار بعيد.
 ATTACHMENT_ACCEPTED_TEXT = (
     "تم استلام الملف وحفظه محليًا بشكل مؤقت ✅ — "
     "مش مرفوع لـ OpenHands. ابعت أوامرك (النص المصاحب) خلال 15 دقيقة من أول ملف."
@@ -2876,7 +2803,7 @@ ATTACHMENT_AUTH_FAILED_TEXT = (
     "مش قادر أتحقّق من صلاحية الشات دلوقتي. جرّب تاني."
 )
 # OHB2-LIFE-03: مفتاح إيقاف استقبال المستندات المحلي (ATTACHMENT_DOCUMENT_INTAKE_ENABLED=0).
-# رسالة صادقة: استقبال الملفات متوقف، وباقي المسارات (نص/أزرار/Mini App) شغّالة.
+# رسالة صادقة: استقبال الملفات متوقف، وباقي المسارات (نص/أزرار) شغّالة.
 ATTACHMENT_INTAKE_DISABLED_TEXT = (
     "استقبال الملفات متوقف حاليًا. مش بيتم حفظ أو إرسال أي ملف. "
     "ابعت رسالتك كنص عادي."
@@ -4001,12 +3928,12 @@ async def repos_page(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         _, gen_raw, page_raw = q.data.split(":", 2)
         gen, page = int(gen_raw), int(page_raw)
     except ValueError:
-        await _safe_edit(q, _NAV_EXPIRED, reply_markup=kb.main_menu(_mini_app_url(context)))
+        await _safe_edit(q, _NAV_EXPIRED, reply_markup=kb.main_menu())
         mark_explicitly_ignored(update, context)
         return
     nav = _repo_nav(context, update.effective_user.id)
     if nav.get("gen") != gen:  # زر من قايمة أقدم
-        await _safe_edit(q, _NAV_EXPIRED, reply_markup=kb.main_menu(_mini_app_url(context)))
+        await _safe_edit(q, _NAV_EXPIRED, reply_markup=kb.main_menu())
         mark_explicitly_ignored(update, context)
         return
     await _show_repos(q, context, page=page, query=nav.get("query", ""), user_id=update.effective_user.id)
@@ -4085,13 +4012,13 @@ async def pick_repo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         _, gen_raw, idx_raw = q.data.split(":", 2)
         gen, idx = int(gen_raw), int(idx_raw)
     except ValueError:
-        await _safe_edit(q, _NAV_EXPIRED, reply_markup=kb.main_menu(_mini_app_url(context)))
+        await _safe_edit(q, _NAV_EXPIRED, reply_markup=kb.main_menu())
         mark_explicitly_ignored(update, context)
         return
     nav = _repo_nav(context, update.effective_user.id)
     names = nav.get("names") or []
     if nav.get("gen") != gen or not 0 <= idx < len(names) or not names[idx]:
-        await _safe_edit(q, _NAV_EXPIRED, reply_markup=kb.main_menu(_mini_app_url(context)))
+        await _safe_edit(q, _NAV_EXPIRED, reply_markup=kb.main_menu())
         mark_explicitly_ignored(update, context)
         return
     repo = names[idx]

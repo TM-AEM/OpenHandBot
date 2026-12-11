@@ -142,7 +142,9 @@ def test_credential_not_written_to_git_config(mod, tmp_path):
     assert CANARY not in config_text
     assert "x-access-token" not in config_text
     helper = subprocess.run(
-        ["git", "config", "--get", "credential.helper"],
+        # `--local` مقصود: الحارس على ما بيكتبه الموديول في **مستودع العمل**، مش على
+        # إعداد git العام للجهاز (بيئات CI/الحاويات بتحقن helper عام بنفسها).
+        ["git", "config", "--local", "--get", "credential.helper"],
         cwd=str(work), capture_output=True, text=True,
     )
     assert helper.stdout.strip() == ""

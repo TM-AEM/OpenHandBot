@@ -447,10 +447,8 @@ PYTEST_INI_REL = "pytest.ini"
 QW_P1_TIMEOUT = "60"
 QW_P1_TIMEOUT_METHOD = "thread"
 QW_P1_ALLOWED_IGNORES: tuple[tuple[str, str], ...] = (
-    (
-        "Using `httpx` with `starlette.testclient` is deprecated",
-        "starlette.exceptions.StarletteDeprecationWarning",
-    ),
+    # OHB2-REMOVE-MINI-APP: استثناء `starlette.testclient` اتشال — starlette مابقيتش
+    # تبعية، والإشارة لفئتها كانت بتفشّل قراءة `pytest.ini` لو الحزمة مش مثبّتة.
     ("The anyio.abc.BlockingPortal alias is deprecated", "DeprecationWarning"),
     ("Deprecated since version v22.2", "DeprecationWarning"),
 )

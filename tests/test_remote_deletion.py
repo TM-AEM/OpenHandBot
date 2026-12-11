@@ -308,34 +308,6 @@ def test_no_local_delete_on_definite_failure(tmp_path):
     assert db.is_deleted(CID) is False
 
 
-def test_service_error_mapping(tmp_path):
-    """MiniAppService يحوّل فشل/مجهول لـ CodedApiError منظّم (مفيش نجاح كاذب)."""
-    from bot.config import Config
-    from bot.web.services import MiniAppService, CodedApiError
-
-    cfg = Config(
-        telegram_bot_token="123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11",
-        openhands_api_key="k",
-        allowed_telegram_ids=frozenset({1}),
-        owner_id=1,
-        db_path=str(tmp_path / "svc.sqlite3"),
-    )
-    db = _db(tmp_path)
-
-    class _OwnerClient(FakeClient):
-        async def get_conversations(self, ids):
-            return [{"id": CID, "title": "شات", "created_by_user_id": "owner-uuid"}]
-
-        async def get_current_user(self):
-            return {"id": "owner-uuid"}
-
-    svc = MiniAppService(cfg, db, _OwnerClient(("status", 403)))
-    try:
-        asyncio.run(svc.delete_conversation(CID))
-        raise AssertionError("كان لازم يرفع CodedApiError")
-    except CodedApiError as exc:
-        assert exc.status_code == 403
-        assert "OpenHands" in str(exc)
 
 
 def test_file_status_enum_untouched():

@@ -119,15 +119,6 @@ def test_single_application_no_second_process(tmp_path, quiet_app):
             assert forbidden not in src, f"{rel} فيه {forbidden}"
 
 
-def test_mini_app_disabled_starts_no_server(tmp_path, quiet_app):
-    app = build_application(_config(tmp_path))
-
-    async def run():
-        await app.post_init(app)
-        assert app.bot_data.get("mini_app_server") is None
-        await app.post_shutdown(app)
-
-    asyncio.run(run())
 
 
 def test_repeated_post_init_does_not_duplicate_workers(tmp_path, quiet_app):

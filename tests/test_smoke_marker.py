@@ -25,7 +25,6 @@ EXPECTED = {
 }
 
 LIVE_OR_NETWORK_SUITES = (
-    "tests/test_miniapp_integration.py",
     "tests/test_autopush_security.py",
     "tests/test_review_canary_linkage.py",
     "tests/_real_http.py",

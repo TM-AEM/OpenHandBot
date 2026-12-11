@@ -44,16 +44,16 @@ Entry point: `main.py::main()` (run as `python main.py`).
 | 3 | **Runtime/dependency validation** — Python ≥ 3.11 | `bot.bootstrap.check_python()` | `BootstrapError` → clear message, exit 1 |
 | 4 | **Config load + validation** (no secret values printed) | `bot.config.load_config()` | `ConfigError` → clear message, exit 1 |
 | 5 | **Runtime dir + DB path preparation** (idempotent) | `bot.bootstrap._check_db_path()` | `BootstrapError` → exit 1 |
-| 6 | **Application build** (one `Application`, DB open, Mini App wire) | `bot.app.build_application()` | `ConfigError` on Mini App misconfig; else fatal only on real programming errors |
+| 6 | **Application build** (one `Application`, DB open, workers wired) | `bot.app.build_application()` | `ConfigError` on invalid config; else fatal only on real programming errors |
 | 7 | **Worker lifecycle start** (outbox, creation, watcher, notifier) | `bot.app._post_init()` | isolated per-worker guards; failures logged |
 | 8 | **Telegram polling start** (single owner) | `main.main()` → `bot.polling.run_bot` (custom `getUpdates` loop; `updater(None)`; `deleteWebhook(drop_pending_updates=False)`) | platform-supervised |
 | 9 | **Graceful shutdown** | `bot.app._post_shutdown()` | closes workers, HTTP client, checkpoints + closes DB |
 
-Health/readiness reporting: the Mini App backend exposes `/health` (liveness, 200, no DB check),
-`/ready` (readiness: DB integrity + worker start ⇒ 200, else 503), and `/status` (liveness +
-readiness + completion counters), matching `docs/OPERATIONS_RUNBOOK.md` §5. Independently, startup
-also logs a bootstrap status line (`bootstrap status: ...`, INFO, no secrets). These Mini App routes
-are unchanged by this document (§2).
+Health/readiness reporting: the bot has **no HTTP surface** (no port, no web server) — the Mini App
+backend that used to expose `/health`, `/ready` and `/status` was removed with the feature
+(`OHB2-REMOVE-MINI-APP`). Readiness is reported by the startup bootstrap status line
+(`bootstrap status: ...`, INFO, no secrets), by `Database.is_healthy()` and by
+`CompletionWorker.health()`, matching `docs/OPERATIONS_RUNBOOK.md` §5 and §8.
 
 ---
 
@@ -82,16 +82,9 @@ Derived from `bot/config.py::load_config`. "Required" = startup fails cleanly if
 
 | Variable | Default | Notes |
 | --- | --- | --- |
-| `MINI_APP_ENABLED` | `0` (off) | When `0`/absent, none of the Mini App settings matter. |
-| `MINI_APP_URL` | (empty) | **Required when `MINI_APP_ENABLED=1`** — must be a public non-loopback `https://` URL (OHB2-N10-22 fix). |
-| `MINI_APP_PORT` | `12000` | 1..65535. |
-| `MINI_APP_INITDATA_MAX_AGE` | `300` | positive int (seconds). |
-| `MINI_APP_SESSION_TTL` | `3600` | positive int (seconds). |
-| `MINI_APP_COOKIE_SECURE` | `1` | bool. |
-| `MINI_APP_ALLOWED_ORIGINS` | (derived) | comma list of `scheme://host[:port]`. |
-| `MINI_APP_AUTH_RATE_PER_MINUTE` / `_PER_HOUR` / `MINI_APP_API_RATE_PER_MINUTE` / `MINI_APP_RATE_MAX_KEYS` | `10` / `30` / `60` / `4096` | positive ints. |
-| `MINI_APP_TRUSTED_PROXIES` | (empty) | Comma-separated IPs/CIDRs used by the Mini App client-IP resolution. Empty means no forwarded header is trusted (fail closed); an invalid entry raises `ConfigError`. |
-| `ATTACHMENT_DOCUMENT_INTAKE_ENABLED` | `0` | `1`/`0`. `1` explicitly enables Telegram document intake and local staging for the supported `MT-2` path; `0` disables it: no `get_file`, download, staging row, or OpenHands call. Text/buttons, Mini App behavior, and unsupported-media rejection remain unchanged. This flag is independent of `MINI_APP_ENABLED`. |
+| `ATTACHMENT_DOCUMENT_INTAKE_ENABLED` | `0` | `1`/`0`. `1` explicitly enables Telegram document intake and local staging for the supported `MT-2` path; `0` disables it: no `get_file`, download, staging row, or OpenHands call. Text/buttons and unsupported-media rejection remain unchanged. |
+| `REVIEW_ENABLED` | `0` | `1`/`0`. `1` is currently rejected with `ConfigError` (OHB2-F02/D1): the review worker is not wired into the application lifecycle. |
+| `REVIEW_REPOS`, `REVIEWER_*`, `REVIEW_GITHUB_TOKEN`, `REVIEW_MAX_INPUT_CHARS`, `REVIEW_CI_TIMEOUT_MIN`, `REVIEW_AUTOFIX_ROUNDS` | — | Required/validated only when `REVIEW_ENABLED=1`; see `docs/OPERATIONS_RUNBOOK.md` §3. |
 
 ### 2.4 No backup configuration
 
@@ -141,10 +134,11 @@ never values. Verified: `tests/test_security_invariants.py::test_bootstrap_statu
 `tests/test_env_precedence.py::test_no_secret_from_dotenv_leaks_into_status`,
 `tests/test_bootstrap_logging.py`.
 
-### 3.6 Mini App stays in-process
-When `MINI_APP_ENABLED=1`, `bot.app._wire_mini_app` runs a Uvicorn task inside the **same** process
-(`bot/web/runner.py`), sharing the same DB; it never starts a second `main.py`. When disabled
-(default), no server task is created. Verified: `tests/test_miniapp_integration.py`.
+### 3.6 No web server in-process (Mini App removed)
+`bot.app.build_application()` wires **only** Telegram polling plus the outbox/creation/watcher/
+notifier workers. There is no Uvicorn/ASGI task, no `bot/web/` package and no `MINI_APP_*` setting;
+nothing in the process opens a listening socket. Verified by source inspection and by
+`tests/test_zero_touch_contract.py` (single application, no second process).
 
 ### 3.7 No backup subsystem in the core
 `main.py`, `bot/bootstrap.py`, and `bot/app.py` import **no** backup module and construct **no**
@@ -173,14 +167,14 @@ so the bot and any operator tooling refer to the same file regardless of cwd.
 > testing. The subsections below preserve the historical Katabump Free readiness notes verbatim.
 
 Historically, the initial documented target was **Katabump Free**, bot-only, Telegram long-polling,
-`MINI_APP_ENABLED=0`, one process. Distinguish carefully:
+one process. Distinguish carefully:
 
 ### 5.1 Repository implementation — VERIFIED
 - One process, one poller, in-process workers (§3.3).
-- No inbound port needed for long-polling; Mini App disabled by default.
+- No inbound port needed for long-polling; nothing listens on a socket (§3.6).
 - Safe DB init + WAL + busy_timeout (§3.2).
 - No reliance on persistent storage for correctness of startup (a fresh DB is initialized if absent).
-- No second process for the Mini App.
+- No second process, and no second server task.
 - Core startup has no backup subsystem (§3.7).
 
 ### 5.2 Hosting configuration — DOCUMENTED (operator-facing)
@@ -190,13 +184,13 @@ Historically, the initial documented target was **Katabump Free**, bot-only, Tel
 ### 5.3 Hosting behavior — REQUIRES AN OPERATOR-SIDE TEST (unverified here)
 - **Dependency installation:** Katabump is *documented* to install from `requirements.txt` on start,
   but this has **not** been verified against a live server. `requirements.txt` pins
-  `python-telegram-bot[all]`, `httpx`, `python-dotenv`, `starlette`, `uvicorn`. **Uploading files alone
+  `python-telegram-bot[all]`, `httpx`, `python-dotenv` and `anyio`. **Uploading files alone
   is NOT sufficient** unless the platform actually installs these.
 - **Process supervision / restart:** that the platform restarts the single process after a crash or
   host renewal is a platform behavior, not verified from the repository.
 - **Filesystem persistence:** the free tier has no documented durable volume — the DB may be lost on
   host deletion.
-- **Port/ingress:** only relevant when `MINI_APP_ENABLED=1`; not used in the bot-only target.
+- **Port/ingress:** none. The bot is long-polling only and never binds a port.
 
 > **Readiness statement:** the *application* is zero-touch-ready. **Production readiness is not
 > claimed** until §5.3 is confirmed by a real operator-side deploy.
@@ -228,15 +222,20 @@ does **not** silently rewrite history — the superseded items are named explici
   `tests/test_db_maintenance.py`, `tests/test_n1005_operational.py`).
 - Nothing here authorises removing unrelated persistence or recovery functionality.
 
-### 5b.3 Conversation deletion in BOTH interfaces (VERIFIED)
+### 5b.3 Conversation deletion in BOTH interfaces (VERIFIED — historical record)
+
+> **Superseded by `OHB2-REMOVE-MINI-APP` (2026-12):** the Mini App / Website interface no longer
+> exists, so the "both interfaces" requirement is satisfied by the Telegram bot alone. The original
+> requirement text is preserved below as the alignment record; the Mini App evidence files
+> (`tests/frontend/delete.test.js`, `docs/MINI_APP.md`) were deleted with the feature.
 
 - Deletion must be available in **both** the Telegram Bot and the Mini App / Website: a visible
   action, an explicit confirmation step, a cancel path, correct loading/success/error states, UI
   refresh after success, and correct Arabic RTL on mobile.
 - Both interfaces call the **same** authoritative backend lifecycle
   (`Database.delete_conversation`), with ownership/authorization enforced **server-side** (never
-  client-side only). Evidence: `tests/test_conversation_deletion.py`,
-  `tests/test_resurrection_fix.py`, `tests/frontend/delete.test.js`; docs in `docs/MINI_APP.md` §10.
+  client-side only). Evidence (bot side, still present): `tests/test_conversation_deletion.py`,
+  `tests/test_resurrection_fix.py`.
 
 ### 5b.4 Deletion lifecycle and resurrection protection (VERIFIED)
 
@@ -296,8 +295,10 @@ Excluded: `.env`, `.venv/`, `*.sqlite3` (+ `-wal`/`-shm`), `.git/`, `tests/`, `a
 
 ## 7. Verification (this task)
 
-- Full pytest, pyflakes, Node tests — see the publication report for exact commands/results.
+- Full pytest, pyflakes — see the publication report for exact commands/results. (Node/frontend
+  tests were removed with the Mini App; the remaining React scaffold is checked by `npm run build`
+  and `npm run lint` in CI.)
 - Key tests: `tests/test_zero_touch_contract.py` (fresh env-only startup, feature-neutral status,
-  core has no backup references, single app/no second process, Mini App off, DB preserved, secrets
+  core has no backup references, single app/no second process, no server task, DB preserved, secrets
   safe), `tests/test_zero_touch_lifecycle.py` (core worker lifecycle + shutdown), and
   `tests/test_deploy_manifest.py` (import closure is sufficient).

@@ -45,8 +45,6 @@ class FakeConfig:
     def __init__(self):
         self.allowed_telegram_ids = frozenset({OWNER_ID})
         self.owner_id = OWNER_ID
-        self.mini_app_enabled = False
-        self.mini_app_url = ""
 
     def is_allowed(self, user_id):
         return user_id in self.allowed_telegram_ids
@@ -399,7 +397,7 @@ def test_not_modified_edit_is_success_and_updates_fingerprint(tmp_path):
     expected_text, reply_cut = format_conversation_view(client.conv, "برومت", "رد")
     expected_markup = kb.conversation_actions(
         CID, False, has_reply=True, reply_cut=reply_cut,
-        mini_app_url="", files_cb=None,
+        files_cb=None,
     )
     after = db.get_conversation_view(OWNER_ID, CID)
     assert after.active is True
@@ -1661,13 +1659,11 @@ LONG_CID = "a" * 64  # >= 55 chars -> long-id fallback path (measured boundary)
 
 
 class _OpenCfg:
-    """Minimal config surface used by `_allowed` and `_mini_app_url`."""
+    """Minimal config surface used by `_allowed`."""
 
     def __init__(self, allowed=OWNER_ID):
         self.allowed_telegram_ids = frozenset({allowed})
         self.owner_id = allowed
-        self.mini_app_enabled = False
-        self.mini_app_url = ""
 
     def is_allowed(self, user_id):
         return user_id in self.allowed_telegram_ids
@@ -1813,7 +1809,7 @@ def test_r01_open_and_refresh_fingerprints_match_for_long_id(tmp_path):
     # Recompute exactly what refresh will compare against, from the same sources.
     conv = client.conv
     text, reply_cut = kb.conversation_view_text(
-        conv, "برومت", "رد", conversation_id=cid, mini_app_available=False
+        conv, "برومت", "رد", conversation_id=cid
     )
     recomputed = view_fingerprint(
         text,
@@ -1845,7 +1841,7 @@ def test_r01_long_id_note_survives_refresh(tmp_path):
     # No edit occurred, so the delivered body is untouched; prove the body the
     # service would render still carries the note.
     text, _ = kb.conversation_view_text(
-        _client.conv, "برومت", "رد", conversation_id=cid, mini_app_available=False
+        _client.conv, "برومت", "رد", conversation_id=cid
     )
     assert note in text
 

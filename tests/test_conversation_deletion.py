@@ -18,15 +18,11 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from starlette.testclient import TestClient
 
 import bot.handlers as h
 from bot import outbox
-from bot.config import Config
 from bot.db import Database
 from bot.openhands_client import OpenHandsClient
-from bot.web import build_web_app
-from tests._miniapp_helpers import BOT_TOKEN, make_init_data
 
 OWNER = 555
 OTHER = 999
@@ -82,184 +78,26 @@ class MockAPI:
         return httpx.Response(404, json={"detail": "no"})
 
 
-def make_config(**over) -> Config:
-    base = dict(
-        telegram_bot_token=BOT_TOKEN,
-        openhands_api_key="k",
-        allowed_telegram_ids=frozenset({OWNER}),
-        owner_id=OWNER,
-        mini_app_cookie_secure=False,
-        mini_app_allowed_origins=frozenset({ORIGIN}),
-    )
-    base.update(over)
-    return Config(**base)
-
-
-def make_client(api: MockAPI, db) -> TestClient:
-    client = OpenHandsClient(
-        "https://example.test", "key", transport=httpx.MockTransport(api.handler)
-    )
-    return TestClient(build_web_app(make_config(), db, client=client), raise_server_exceptions=False)
-
-
-def login(tc: TestClient) -> None:
-    assert tc.post("/api/v1/auth", json={"initData": make_init_data(OWNER)}).status_code == 200
-
-
-def test_miniapp_owner_can_delete(tmp_path):
-    api, db = MockAPI(), _db(tmp_path)
-    db.add_watched(CID, "شات", chat_id=OWNER)
-    tc = make_client(api, db)
-    login(tc)
-    r = tc.delete(f"/api/v1/conversations/{CID}", headers={"origin": ORIGIN})
-    assert r.status_code == 200, r.text
-    body = r.json()
-    assert body["deleted"] is True and body["remote_deleted"] is True
-    assert db.get_watched(CID) is None  # اتشال محليًا
-    assert api.deleted_remote_calls == 1  # اتحذف من OpenHands نفسه
-    assert db.remote_deletion_state(CID) == db.REMOTE_CONFIRMED
-
-
-# ============================ OHB2-REMOTE-DELETE-404: ambiguous 404 via real route
-def _mock_404_then_exists(exists_after, exists_status=200):
-    """MockTransport: التفويض يقرا (قبل DELETE) ⇒ الشات موجود؛ وبعد DELETE (404) نرجّع
-    نتيجة فحص الوجود المطلوبة. `exists_after`: موجود/غايب. `exists_status`: ترميز GET بعد الحذف.
-    """
-    conv = {"id": CID, "title": "شات", "execution_status": "running",
-            "created_by_user_id": OWNER_UUID}
-    state = {"delete_calls": 0, "exists_calls": 0}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        path = request.url.path
-        if request.method == "DELETE":
-            state["delete_calls"] += 1
-            return httpx.Response(404, json={"detail": "Conversation not found"})
-        if path == "/api/v1/users/me":
-            return httpx.Response(200, json={"id": OWNER_UUID, "role": "owner"})
-        if path == "/api/v1/app-conversations":
-            if state["delete_calls"] == 0:
-                return httpx.Response(200, json=[conv])  # قراءة التفويض (قبل الحذف)
-            state["exists_calls"] += 1
-            if exists_status != 200:
-                return httpx.Response(exists_status, json={"detail": "down"})
-            return httpx.Response(200, json=[conv] if exists_after else [])
-        if path.endswith("/events/search"):
-            return httpx.Response(200, json={"items": []})
-        return httpx.Response(404, json={"detail": "no"})
-
-    return state, handler
-
-
 def _client_with(handler) -> OpenHandsClient:
     return OpenHandsClient("https://example.test", "key", transport=httpx.MockTransport(handler))
 
 
-def test_miniapp_404_with_present_conversation_is_failure(tmp_path):
-    """404 مبهم + الشات لسه موجود ⇒ فشل منظّم، الشات ما اتحذفش محليًا (مفيش نجاح كاذب)."""
-    db = _db(tmp_path)
-    db.add_watched(CID, "شات", chat_id=OWNER)
-    state, handler = _mock_404_then_exists(exists_after=True)
-    tc = TestClient(build_web_app(make_config(), db, client=_client_with(handler)),
-                    raise_server_exceptions=False)
-    login(tc)
-    r = tc.delete(f"/api/v1/conversations/{CID}", headers={"origin": ORIGIN})
-    assert r.status_code == 502, r.text
-    assert r.json()["error"] == "remote_delete_failed"
-    assert db.get_watched(CID) is not None  # لسه موجود محليًا
-    assert db.is_deleted(CID) is False
-    assert state["delete_calls"] == 1 and state["exists_calls"] >= 1
 
 
-def test_miniapp_404_with_confirmed_absence_is_success(tmp_path):
-    """404 + غياب مؤكّد (قراءات فاضية) ⇒ نجاح idempotent مؤكّد."""
-    db = _db(tmp_path)
-    db.add_watched(CID, "شات", chat_id=OWNER)
-    state, handler = _mock_404_then_exists(exists_after=False)
-    tc = TestClient(build_web_app(make_config(), db, client=_client_with(handler)),
-                    raise_server_exceptions=False)
-    login(tc)
-    r = tc.delete(f"/api/v1/conversations/{CID}", headers={"origin": ORIGIN})
-    assert r.status_code == 200, r.text
-    assert r.json()["deleted"] is True and r.json()["remote_deleted"] is True
-    assert db.get_watched(CID) is None
-    assert db.remote_deletion_state(CID) == db.REMOTE_CONFIRMED
 
 
-def test_miniapp_404_with_inconclusive_check_is_pending(tmp_path):
-    """404 + تعذّر التحقق (فشل GET) ⇒ '503 remote_delete_pending'، والحالة 'uncertain'."""
-    db = _db(tmp_path)
-    db.add_watched(CID, "شات", chat_id=OWNER)
-    state, handler = _mock_404_then_exists(exists_after=False, exists_status=503)
-    tc = TestClient(build_web_app(make_config(), db, client=_client_with(handler)),
-                    raise_server_exceptions=False)
-    login(tc)
-    r = tc.delete(f"/api/v1/conversations/{CID}", headers={"origin": ORIGIN})
-    assert r.status_code == 503, r.text
-    assert r.json()["error"] == "remote_delete_pending"
-    assert db.remote_deletion_state(CID) == db.REMOTE_UNCERTAIN
 
 
-def test_miniapp_404_non_owner_still_rejected_no_remote_call(tmp_path):
-    """التفويض قبل أي حذف: مالك تاني ⇒ 403 ومفيش نداء DELETE خالص (حتى مع 404)."""
-    api, db = MockAPI(), _db(tmp_path)
-    api.conv_owner = "someone-else"
-    db.add_watched(CID, "شات", chat_id=OWNER)
-    tc = make_client(api, db)
-    login(tc)
-    r = tc.delete(f"/api/v1/conversations/{CID}", headers={"origin": ORIGIN})
-    assert r.status_code == 403 and r.json()["error"] == "unauthorized"
-    assert db.get_watched(CID) is not None
-    assert api.deleted_remote_calls == 0  # مفيش حذف بعيد اتبعت خالص
 
 
-def test_miniapp_non_owner_cannot_delete(tmp_path):
-    api, db = MockAPI(), _db(tmp_path)
-    api.conv_owner = "someone-else"
-    db.add_watched(CID, "شات", chat_id=OWNER)
-    tc = make_client(api, db)
-    login(tc)
-    r = tc.delete(f"/api/v1/conversations/{CID}", headers={"origin": ORIGIN})
-    assert r.status_code == 403 and r.json()["error"] == "unauthorized"
-    assert db.get_watched(CID) is not None  # ما اتشالش
-    assert api.deleted_remote_calls == 0
 
 
-def test_miniapp_unauthenticated_rejected(tmp_path):
-    api, db = MockAPI(), _db(tmp_path)
-    db.add_watched(CID, "شات", chat_id=OWNER)
-    tc = make_client(api, db)
-    r = tc.delete(f"/api/v1/conversations/{CID}", headers={"origin": ORIGIN})
-    assert r.status_code == 401
-    assert db.get_watched(CID) is not None
 
 
-def test_miniapp_requires_origin(tmp_path):
-    api, db = MockAPI(), _db(tmp_path)
-    tc = make_client(api, db)
-    login(tc)
-    r = tc.delete(f"/api/v1/conversations/{CID}", headers={"origin": "https://evil.test"})
-    assert r.status_code == 403
 
 
-def test_miniapp_invalid_id_safe(tmp_path):
-    api, db = MockAPI(), _db(tmp_path)
-    tc = make_client(api, db)
-    login(tc)
-    r = tc.delete("/api/v1/conversations/bad id!", headers={"origin": ORIGIN})
-    assert r.status_code == 400
 
 
-def test_miniapp_repeated_delete_idempotent(tmp_path):
-    api, db = MockAPI(), _db(tmp_path)
-    db.add_watched(CID, "شات", chat_id=OWNER)
-    tc = make_client(api, db)
-    login(tc)
-    r1 = tc.delete(f"/api/v1/conversations/{CID}", headers={"origin": ORIGIN})
-    r2 = tc.delete(f"/api/v1/conversations/{CID}", headers={"origin": ORIGIN})
-    assert r1.status_code == 200 and r2.status_code == 200
-    # الحذف البعيد اتعمل **مرة واحدة** بس (المرة التانية مقفولة على 'confirmed').
-    assert api.deleted_remote_calls == 1
-    assert r2.json()["deleted"] is True  # idempotent
 
 
 # ============================================================ bot handlers
@@ -329,7 +167,6 @@ class _FakeConfig:
     def __init__(self, allowed):
         self.allowed_telegram_ids = frozenset({allowed})
         self.owner_id = allowed
-        self.mini_app_url = ""
 
     def is_allowed(self, user_id):
         return user_id in self.allowed_telegram_ids
@@ -529,148 +366,19 @@ def test_concurrent_delete_and_completion_no_corruption(tmp_path):
 
 
 # ============================================================ invariants kept
-def test_standalone_creation_still_works(tmp_path):
-    """إنشاء شات بدون مستودع لسه شغال (Feature A ما اتكسرش)."""
-    from bot.web.services import MiniAppService
-
-    class _CreateClient:
-        async def search_conversations(self, limit=100, page_id=None):
-            return {"items": [], "next_page_id": None}
-
-        async def start_conversation(self, text, repository):
-            assert repository is None  # بدون مستودع
-            return "task-1"
-
-    db = _db(tmp_path)
-    svc = MiniAppService(make_config(), db, _CreateClient())
-    res = asyncio.run(svc.create_chat("", "ابدأ شات"))
-    assert res["queued"] is True and res["job_id"] > 0
-    # الطلب اتسجّل بلا مستودع (repo=None) ولسه مؤهّل للـ worker.
-    job = db.get_creation_job(res["job_id"])
-    assert job.repo is None and job.status == "pending"
-    # المسار الداخلي: بدون مستودع لازم يقبل (مفيش رفض لفراغ المستودع).
-    from bot.web.services import _optional_repo
-
-    assert _optional_repo("") is None
-    assert _optional_repo("  ") is None
-    assert _optional_repo("owner/repo") == "owner/repo"
 
 
-def test_repository_association_still_works(tmp_path):
-    """ربط المستودع لسه شغال (Feature B ما اتكسرش)."""
-    api, db = MockAPI(), _db(tmp_path)
-
-    class _PatchClient(OpenHandsClient):
-        async def update_conversation_repository(self, conversation_id, repository):
-            return {"id": conversation_id, "selected_repository": repository}
-
-    client = _PatchClient(
-        "https://example.test", "key", transport=httpx.MockTransport(api.handler)
-    )
-    tc = TestClient(build_web_app(make_config(), db, client=client), raise_server_exceptions=False)
-    login(tc)
-    r = tc.patch(
-        f"/api/v1/conversations/{CID}/repository",
-        json={"repository": "owner/repo"},
-        headers={"origin": ORIGIN},
-    )
-    assert r.status_code == 200, r.text
 
 
-def test_unwatch_behavior_unchanged(tmp_path):
-    """unwatch لسه شغال ومابيتحقّقش من ملكية الشات (سلوك مقصود) — الحذف الجديد لا يغيّره."""
-    api, db = MockAPI(), _db(tmp_path)
-    api.convs_present = False  # الشات مش موجود أصلاً (زي اختبار A2-02)
-    db.add_watched(CID, "شات", chat_id=OWNER)
-    tc = make_client(api, db)
-    login(tc)
-    r = tc.delete(f"/api/v1/conversations/{CID}/watch", headers={"origin": ORIGIN})
-    assert r.status_code == 200 and r.json() == {"ok": True, "watched": False}
-    assert db.get_watched(CID) is None
 
 
-def test_delete_calls_remote_api(tmp_path):
-    """تأكيد صريح: مسار الحذف **بيعمل** نداء DELETE بعيد على OpenHands (مش local-only)."""
-    api, db = MockAPI(), _db(tmp_path)
-    db.add_watched(CID, "شات", chat_id=OWNER)
-    tc = make_client(api, db)
-    login(tc)
-    r = tc.delete(f"/api/v1/conversations/{CID}", headers={"origin": ORIGIN})
-    assert r.status_code == 200
-    assert api.deleted_remote_calls == 1
 
 
-def test_bot_and_miniapp_delete_are_consistent(tmp_path):
-    """تكافؤ: الاتنين بيحذفوا من OpenHands **و** بيشيلوا نفس السجل المحلي (watched)."""
-    # Mini App (قاعدة مستقلة)
-    mini_dir = tmp_path / "mini"
-    mini_dir.mkdir()
-    api, mdb = MockAPI(), _db(mini_dir)
-    mdb.add_watched(CID, "شات", chat_id=OWNER)
-    tc = make_client(api, mdb)
-    login(tc)
-    assert tc.delete(f"/api/v1/conversations/{CID}", headers={"origin": ORIGIN}).status_code == 200
-    assert mdb.get_watched(CID) is None
-
-    # البوت (قاعدة مستقلة)
-    bot_dir = tmp_path / "bot"
-    bot_dir.mkdir()
-    client = _BotClient()
-    ctx = _ctx(bot_dir, client)
-    bdb = ctx.bot_data["db"]
-    bdb.add_watched(CID, "شات", chat_id=OWNER)
-    update = _cb_update(OWNER, f"deleteok:{CID}")
-    asyncio.run(h.delete_conversation_confirm(update, ctx))
-    assert bdb.get_watched(CID) is None
-    assert api.deleted_remote_calls == 1 and client.deleted_remote_calls == 1
 
 
 # ===================================================== PHASE6-ALIGN: shared lifecycle
-def test_both_interfaces_share_same_backend_lifecycle(tmp_path, monkeypatch):
-    """PHASE6-ALIGN: الواجهتين لازم يعدّوا من **نفس** الدالة الخلفية (مفيش مسارين).
-
-    نرقّب `Database.delete_conversation` (نفس كائن القاعدة) ونتأكد إن مسار البوت
-    ومسار الـ Mini App بينادوا عليه بنفس المعرّف — دليل ملموس على «دورة حياة واحدة».
-    """
-    from bot.db import Database
-
-    calls: list[str] = []
-    original = Database.delete_conversation
-
-    def _spy(self, conversation_id, now, **kw):
-        calls.append(conversation_id)
-        return original(self, conversation_id, now, **kw)
-
-    monkeypatch.setattr(Database, "delete_conversation", _spy)
-
-    # Mini App
-    api, mdb = MockAPI(), _db(tmp_path)
-    mdb.add_watched(CID, "شات", chat_id=OWNER)
-    tc = make_client(api, mdb)
-    login(tc)
-    assert tc.delete(f"/api/v1/conversations/{CID}", headers={"origin": ORIGIN}).status_code == 200
-
-    # البوت
-    client = _BotClient()
-    ctx = _ctx(tmp_path, client)
-    bctx_db = ctx.bot_data["db"]
-    bctx_db.add_watched(CID, "شات", chat_id=OWNER)
-    asyncio.run(h.delete_conversation_confirm(_cb_update(OWNER, f"deleteok:{CID}"), ctx))
-
-    # نفس الدالة الخلفية اتنادت مرتين (واحدة لكل واجهة) بنفس المعرّف.
-    assert calls.count(CID) == 2
 
 
-def test_delete_route_registered_on_web_app():
-    """PHASE6-ALIGN: مسار الحذف مسجّل فعلًا على تطبيق الـ Mini App بميثود DELETE."""
-    from bot.web.app import API_PREFIX, build_web_app
-
-    app = build_web_app(make_config(), _db(__import__("tempfile").mkdtemp()))
-    target = f"{API_PREFIX}/conversations/{{conversation_id}}"
-    routes = [r for r in app.routes if getattr(r, "path", None) == target]
-    assert routes, f"لازم يكون فيه راوت {target}"
-    methods = {m for r in routes for m in getattr(r, "methods", set()) or set()}
-    assert "DELETE" in methods, "لازم المسار يدعم DELETE"
 
 
 def test_bot_delete_menu_and_callbacks_wired():
@@ -712,57 +420,8 @@ class _FakeApp:
         self.bot_data = {}
 
 
-def test_miniapp_list_hides_locally_deleted(tmp_path):
-    """بعد الحذف المحلي، الشات لازم يختفي من قايمة الـ Mini App (مصدر القايمة بعيد).
-
-    ده يمنع «رجوع الشات بعد refresh» — مفيش حالة عميل قديمة تعرضه تاني.
-    """
-    db = _db(tmp_path)
-    items = [
-        {"id": "c1", "title": "واحد", "execution_status": "running", "created_by_user_id": OWNER_UUID},
-        {"id": "c2", "title": "اتنين", "execution_status": "running", "created_by_user_id": OWNER_UUID},
-    ]
-    app = _FakeApp()
-    client = _ListClient(items)
-    tc = TestClient(
-        build_web_app(make_config(), db, client=client, application=app),
-        raise_server_exceptions=False,
-    )
-    login(tc)
-
-    r = tc.get("/api/v1/conversations?refresh=1")
-    assert r.status_code == 200, r.text
-    assert [i["id"] for i in r.json()["items"]] == ["c1", "c2"]
-
-    # حذف محلي لـ c1 عبر المسار الحقيقي.
-    assert tc.delete("/api/v1/conversations/c1", headers={"origin": ORIGIN}).status_code == 200
-
-    r2 = tc.get("/api/v1/conversations?refresh=1")
-    ids = [i["id"] for i in r2.json()["items"]]
-    assert "c1" not in ids, "الشات المحذوف محليًا لازم يختفي من القايمة"
-    assert ids == ["c2"]
 
 
-def test_miniapp_list_cache_refresh_still_hides_deleted(tmp_path):
-    """حتى مع الكاش القصير المشارك: الشات المحذوف ما يظهرش بعد refresh."""
-    db = _db(tmp_path)
-    items = [
-        {"id": "c1", "title": "واحد", "execution_status": "running", "created_by_user_id": OWNER_UUID},
-        {"id": "c2", "title": "اتنين", "execution_status": "running", "created_by_user_id": OWNER_UUID},
-    ]
-    app = _FakeApp()
-    client = _ListClient(items)
-    tc = TestClient(
-        build_web_app(make_config(), db, client=client, application=app),
-        raise_server_exceptions=False,
-    )
-    login(tc)
-
-    assert tc.get("/api/v1/conversations").status_code == 200  # يملأ الكاش
-    assert tc.delete("/api/v1/conversations/c1", headers={"origin": ORIGIN}).status_code == 200
-    # من غير refresh (من الكاش) برضه لازم يختفي.
-    r = tc.get("/api/v1/conversations")
-    assert "c1" not in [i["id"] for i in r.json()["items"]]
 
 
 # ==================== OHB2-SW03: tombstone read failures propagate (explicit failure)
@@ -801,124 +460,17 @@ def test_bot_without_deleted_empty_input_short_circuits():
     assert db.calls == 0  # مسار سريع: مفيش قراءة
 
 
-def test_miniapp_without_deleted_propagates_db_error(tmp_path):
-    """MiniAppService._without_deleted: خطأ قاعدة ⇒ **يُرفع** (مش 200 فاضي)."""
-    from bot.web.services import MiniAppService
-
-    svc = MiniAppService(make_config(), _RaisingDB())
-    items = [{"id": "c1"}, {"id": "c2"}]
-    with pytest.raises(RuntimeError, match="database unavailable"):
-        svc._without_deleted(items)
 
 
-def test_miniapp_list_returns_500_on_db_error(tmp_path):
-    """تكاملي: قاعدة بتفشل في is_deleted ⇒ الـ API يرجّع **500 server_error** (مش 200 فاضي)."""
-    db = _db(tmp_path)
-    items = [
-        {"id": "c1", "title": "واحد", "execution_status": "running", "created_by_user_id": OWNER_UUID},
-        {"id": "c2", "title": "اتنين", "execution_status": "running", "created_by_user_id": OWNER_UUID},
-    ]
-    app = _FakeApp()
-    client = _ListClient(items)
-    tc = TestClient(
-        build_web_app(make_config(), db, client=client, application=app),
-        raise_server_exceptions=False,
-    )
-    login(tc)
-    assert tc.get("/api/v1/conversations?refresh=1").status_code == 200  # يملأ الكاش
-
-    # نخرّب قراءة الشواهد فقط (بعد ما الكاش اتملى) ⇒ الفلترة تفشل ⇒ 500 عام.
-    def _boom():
-        raise RuntimeError("db down")
-
-    db.deleted_conversation_ids = _boom  # type: ignore[assignment]
-    r = tc.get("/api/v1/conversations?refresh=1")
-    assert r.status_code == 500
-    body = r.json()
-    assert body["error"] == "server_error"
-    # مفيش كشف لأي تفاصيل داخلية (اسم الاستثناء/SQL/مسار).
-    blob = str(body)
-    assert "db down" not in blob and "RuntimeError" not in blob and "Traceback" not in blob
 
 
 # ================= OHB2-SW03: explicit failure then recovery (supersedes P3-02 fail-closed)
-def test_miniapp_list_recovers_after_transient_db_failure(tmp_path):
-    """Mini App: فشل قراءة الشواهد ⇒ **500** (مش 200 فاضي)، وبعد الرجوع ⇒ القايمة ترجع مفلترة."""
-    db = _db(tmp_path)
-    items = [_conv("c1"), _conv("c2")]
-    app = _FakeApp()
-    tc = TestClient(
-        build_web_app(make_config(), db, client=_ListClient(items), application=app),
-        raise_server_exceptions=False,
-    )
-    login(tc)
-    # الكاش بيتملّى الأول عشان القراءة بعد كده توصل لفلتر الشواهد مباشرة.
-    assert tc.get("/api/v1/conversations?refresh=1").status_code == 200
-
-    # فلتر قابل للتحكّم: بيفشل مؤقتًا ثم يتعافى (نفس كائن القاعدة اللي الخدمة ماسكاه).
-    real = db.deleted_conversation_ids
-    state = {"failing": True}
-
-    def flaky():
-        if state["failing"]:
-            raise RuntimeError("database unavailable")
-        return real()
-
-    db.deleted_conversation_ids = flaky  # type: ignore[assignment]
-
-    # 1) الفشل: الفلترة تفشل ⇒ 500 عام (مفيش رد 200 فاضي مضلّل).
-    r1 = tc.get("/api/v1/conversations?refresh=1")
-    assert r1.status_code == 500
-    assert r1.json()["error"] == "server_error"
-
-    # 2) التعافي: القاعدة رجعت ⇒ القايمة ترجع مفلترة (مفيش انقطاع دائم).
-    state["failing"] = False
-    r2 = tc.get("/api/v1/conversations?refresh=1")
-    assert r2.status_code == 200
-    assert [i["id"] for i in r2.json()["items"]] == ["c1", "c2"]
 
 
-def test_miniapp_list_genuine_empty_returns_200_empty(tmp_path):
-    """فراغ حقيقي (البحث رجع مفيش شاتات) ⇒ 200 + `items=[]` (سلوك ناجح مش فشل)."""
-    db = _db(tmp_path)
-    app = _FakeApp()
-    tc = TestClient(
-        build_web_app(make_config(), db, client=_ListClient([]), application=app),
-        raise_server_exceptions=False,
-    )
-    login(tc)
-    r = tc.get("/api/v1/conversations?refresh=1")
-    assert r.status_code == 200
-    assert r.json()["items"] == []
-    assert r.json()["has_more"] is False
 
 
-def test_miniapp_list_all_tombstoned_returns_200_empty(tmp_path):
-    """كل الشاتات متشاهدة ⇒ 200 + `items=[]` (فلترة F-1 ناجحة، مش فشل قاعدة)."""
-    db = _db(tmp_path)
-    items = [_conv("c1"), _conv("c2")]
-    for cid in ("c1", "c2"):
-        db.delete_conversation(cid, outbox.now_iso(), remote_confirmed=True)
-    app = _FakeApp()
-    tc = TestClient(
-        build_web_app(make_config(), db, client=_ListClient(items), application=app),
-        raise_server_exceptions=False,
-    )
-    login(tc)
-    r = tc.get("/api/v1/conversations?refresh=1")
-    assert r.status_code == 200
-    assert r.json()["items"] == []
 
 
-def test_miniapp_without_deleted_filters_and_preserves_order(tmp_path):
-    """فلترة ناجحة: واحد متشاهد يُزال، والباقي بترتيبه (سلوك F-1 ما اتغيّرش)."""
-    from bot.web.services import MiniAppService
-
-    db = _db(tmp_path)
-    db.delete_conversation("c2", outbox.now_iso(), remote_confirmed=True)
-    svc = MiniAppService(make_config(), db)
-    items = [_conv("c1"), _conv("c2"), _conv("c3")]
-    assert [c["id"] for c in svc._without_deleted(items)] == ["c1", "c3"]
 
 
 # ================================== OHB2-AUDIT-FIX-05: Mini App list collects all pages
@@ -942,79 +494,10 @@ def _conv(cid):
             "created_by_user_id": OWNER_UUID}
 
 
-def test_miniapp_list_collects_all_pages(tmp_path):
-    """الـ Mini App لازم يجمع كل الصفحات — الشات الأقدم (صفحة 2) يبقى قابل للوصول."""
-    pages = {
-        None: {"items": [_conv(f"c{i}") for i in range(10)], "next_page_id": "p2"},
-        "p2": {"items": [_conv("c99")], "next_page_id": None},
-    }
-    client = _PagedListClient(pages)
-    tc = TestClient(
-        build_web_app(make_config(), _db(tmp_path), client=client, application=_FakeApp()),
-        raise_server_exceptions=False,
-    )
-    login(tc)
-    r = tc.get("/api/v1/conversations?refresh=1")
-    assert r.status_code == 200, r.text
-    body = r.json()
-    # اتلمّت 11 شات (10 + c99) ⇒ الصفحة الأولى فيها 10 وhas_more=true (c99 على الصفحة 2).
-    assert len(body["items"]) == 10
-    assert body["has_more"] is True
-    assert body["truncated"] is False
-    assert client.calls == [None, "p2"]  # اتلمّت كل الصفحات
-    r2 = tc.get("/api/v1/conversations?page=1")
-    assert r2.status_code == 200, r2.text
-    assert "c99" in [i["id"] for i in r2.json()["items"]]  # مش مخفي بعد أول صفحة
 
 
-def test_miniapp_list_flags_truncation(tmp_path):
-    """لو فيه صفحات أكتر من الحد (مؤشّرات مختلفة) ⇒ `truncated=true` (إعلان صريح)."""
-
-    class AlwaysMore:
-        def __init__(self):
-            self.calls = 0
-
-        async def search_conversations(self, limit=100, page_id=None):
-            self.calls += 1
-            return {"items": [_conv(f"c{self.calls}")], "next_page_id": f"p{self.calls}"}
-
-        async def get_current_user(self):
-            return {"id": OWNER_UUID}
-
-    tc = TestClient(
-        build_web_app(make_config(), _db(tmp_path), client=AlwaysMore(), application=_FakeApp()),
-        raise_server_exceptions=False,
-    )
-    login(tc)
-    r = tc.get("/api/v1/conversations?refresh=1")
-    assert r.status_code == 200, r.text
-    assert r.json()["truncated"] is True
 
 
-def test_miniapp_list_repeated_cursor_no_false_truncation(tmp_path):
-    """OHB2-WP-05 (NEW-DEF-05): مؤشّر مكرّر ⇒ توقّف فورًا بلا `truncated` كاذب (Mini App)."""
-
-    class Repeats:
-        def __init__(self):
-            self.calls = 0
-
-        async def search_conversations(self, limit=100, page_id=None):
-            self.calls += 1
-            return {"items": [_conv("c1")], "next_page_id": "same"}
-
-        async def get_current_user(self):
-            return {"id": OWNER_UUID}
-
-    client = Repeats()
-    tc = TestClient(
-        build_web_app(make_config(), _db(tmp_path), client=client, application=_FakeApp()),
-        raise_server_exceptions=False,
-    )
-    login(tc)
-    r = tc.get("/api/v1/conversations?refresh=1")
-    assert r.status_code == 200, r.text
-    assert client.calls == 2
-    assert r.json()["truncated"] is False
 
 
 # ================================ OHB2-PHASE1E-F1: delete must not 500 after success
@@ -1036,28 +519,6 @@ class _RealEntitiesApp:
         }
 
 
-def test_delete_does_not_500_when_watcher_has_no_wake(tmp_path):
-    """F1: الحذف البعيد بينجح، لكن `_wake` كان بينادي `wake()` على Watcher/Notifier
-    (ملهاش الدالة) ⇒ AttributeError ⇒ 500 بعد نجاح الحذف. دلوقتي لازم يرجّع 200.
-    """
-    api, db = MockAPI(), _db(tmp_path)
-    db.add_watched(CID, "شات", chat_id=OWNER)
-    client = OpenHandsClient(
-        "https://example.test", "key", transport=httpx.MockTransport(api.handler)
-    )
-    app = _RealEntitiesApp(client, db)
-    assert not hasattr(app.bot_data["watcher"], "wake")
-    assert not hasattr(app.bot_data["notifier"], "wake")
-    tc = TestClient(
-        build_web_app(make_config(), db, client=client, application=app),
-        raise_server_exceptions=False,
-    )
-    login(tc)
-    r = tc.delete(f"/api/v1/conversations/{CID}", headers={"origin": ORIGIN})
-    assert r.status_code == 200, r.text
-    assert r.json()["remote_deleted"] is True
-    assert api.deleted_remote_calls == 1  # الحذف البعيد اتعمل فعلًا مرة واحدة
-    assert db.get_watched(CID) is None
 
 
 class _RaisingWorker:
@@ -1082,46 +543,3 @@ class _RaisingWakeApp:
             "watcher": _RaisingWorker(),
             "notifier": _RaisingWorker(),
         }
-
-
-def test_delete_succeeds_even_when_all_wakes_raise(tmp_path):
-    """AUD-01: تنبيه ثانوي بيرمي استثناء مستحيل يقلب حذفًا بعيدًا **نجح** لـ 500."""
-    api, db = MockAPI(), _db(tmp_path)
-    db.add_watched(CID, "شات", chat_id=OWNER)
-    client = OpenHandsClient(
-        "https://example.test", "key", transport=httpx.MockTransport(api.handler)
-    )
-    app = _RaisingWakeApp()
-    tc = TestClient(
-        build_web_app(make_config(), db, client=client, application=app),
-        raise_server_exceptions=False,
-    )
-    login(tc)
-    r = tc.delete(f"/api/v1/conversations/{CID}", headers={"origin": ORIGIN})
-    assert r.status_code == 200, r.text
-    assert r.json()["remote_deleted"] is True
-    assert api.deleted_remote_calls == 1
-    assert db.get_watched(CID) is None
-    # التنبيهات اتنادت فعلًا (مش متجاهلة) لكن فشلها اتّبلع.
-    assert app.outbox_worker.calls == 1
-
-
-def test_failed_remote_delete_is_not_reported_as_success_even_if_wake_raises(tmp_path):
-    """AUD-01: لو الحذف البعيد فشل فشلًا مؤكّدًا، لازم خطأ منظّم — مش نجاح،
-    حتى مع وجود تنبيه بيرمي استثناء (الحالة الحقيقية للعملية هي اللي تتحكم)."""
-    api, db = MockAPI(), _db(tmp_path)
-    api.conv_owner = "another-owner"  # مش مالك ⇒ رفض تفويض (403) قبل أي حذف
-    db.add_watched(CID, "شات", chat_id=OWNER)
-    client = OpenHandsClient(
-        "https://example.test", "key", transport=httpx.MockTransport(api.handler)
-    )
-    tc = TestClient(
-        build_web_app(make_config(), db, client=client, application=_RaisingWakeApp()),
-        raise_server_exceptions=False,
-    )
-    login(tc)
-    r = tc.delete(f"/api/v1/conversations/{CID}", headers={"origin": ORIGIN})
-    assert r.status_code == 403, r.text
-    assert api.deleted_remote_calls == 0  # مفيش حذف بعيد اتبعت خالص
-    assert db.get_watched(CID) is not None  # الشات لسه موجود محليًا
-

@@ -17,7 +17,6 @@ timeout = 60
 timeout_method = thread
 filterwarnings =
     error
-    ignore:Using `httpx` with `starlette.testclient` is deprecated:starlette.exceptions.StarletteDeprecationWarning
     ignore:The anyio.abc.BlockingPortal alias is deprecated:DeprecationWarning
     ignore:Deprecated since version v22.2:DeprecationWarning
 """

@@ -854,7 +854,7 @@ async def _post_claimed(client, db, bot, item, *, review_owner_id=None, on_sent=
     chat_id = item.chat_id
     text = item.text
 
-    # F-1 (إغلاق TOCTOU الحذف): الشات ممكن ياخد شاهد حذف **قبل** ما نوصل هنا. حذف الـ Mini App
+    # F-1 (إغلاق TOCTOU الحذف): الشات ممكن ياخد شاهد حذف **قبل** ما نوصل هنا. مسار الحذف
     # بيكتب الشاهد و'deleting' **قبل** النداء البعيد (`deletion.delete_conversation_remote`
     # عبر `begin_remote_deletion`)، وسجلات الصندوق **ما بتتشطبش** غير في الإنهاء النهائي
     # (`delete_conversation`) — يعني خلال نافذة deleting/uncertain السجل يفضل 'pending'/'claimed'

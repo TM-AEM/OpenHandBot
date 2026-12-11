@@ -11,9 +11,7 @@ import asyncio
 import sqlite3
 
 import pytest
-from starlette.testclient import TestClient
 
-from bot.config import Config
 from bot.db import Database
 from bot.outbox import (
     COMPLETION_KIND_CREATION,
@@ -23,23 +21,8 @@ from bot.outbox import (
     completion_recover,
     now_iso,
 )
-from bot.web import build_web_app
-from bot.web.app import MiniApp
-from tests._miniapp_helpers import BOT_TOKEN
 
 OWNER = 555
-
-
-def _cfg(**over) -> Config:
-    base = dict(
-        telegram_bot_token=BOT_TOKEN,
-        openhands_api_key="k",
-        allowed_telegram_ids=frozenset({OWNER}),
-        owner_id=OWNER,
-        mini_app_cookie_secure=False,
-    )
-    base.update(over)
-    return Config(**base)
 
 
 def _mkdb(tmp_path) -> Database:
@@ -410,109 +393,22 @@ def _app_ctx(db=None, **bot_data):
     return a
 
 
-def test_liveness_healthy_even_when_not_ready(tmp_path):
-    """liveness (/health) بيفضل 200 حتى لو الخدمة مش جاهزة (قاعدة مش متحقّقة)."""
-    db = Database(str(tmp_path / "t.sqlite3"))  # integrity_ok = None ⇒ مش جاهز
-    app = _app_ctx(db)
-    client = TestClient(build_web_app(_cfg(), db, None, app))
-    assert client.get("/health").status_code == 200
-    assert client.get("/health").json()["status"] == "ok"
-    assert client.get("/ready").status_code == 503
 
 
-def test_readiness_false_before_db_verification(tmp_path):
-    db = Database(str(tmp_path / "t.sqlite3"))
-    assert db.integrity_ok is None
-    app = _app_ctx(db, outbox_worker=1, creation_worker=1, completion_worker=1,
-                   watcher=1, notifier=1)
-    client = TestClient(build_web_app(_cfg(), db, None, app))
-    r = client.get("/ready")
-    assert r.status_code == 503
-    body = r.json()
-    assert body["status"] == "not_ready"
-    assert body["checks"]["database"] == "not_ready"
 
 
-def test_readiness_false_after_integrity_failure(tmp_path, monkeypatch):
-    db = Database(str(tmp_path / "t.sqlite3"))
-    monkeypatch.setattr(db, "quick_check", lambda: False)
-    db.run_startup_maintenance()
-    app = _app_ctx(db, startup_failed="database_integrity")
-    client = TestClient(build_web_app(_cfg(), db, None, app))
-    r = client.get("/ready")
-    assert r.status_code == 503
-    assert r.json()["checks"]["startup"] == "failed"
 
 
-def test_readiness_true_only_after_required_startup(tmp_path):
-    db = Database(str(tmp_path / "t.sqlite3"))
-    assert db.run_startup_maintenance() is True
-    app = _app_ctx(db, outbox_worker=1, creation_worker=1, completion_worker=1,
-                   watcher=1, notifier=1)
-    client = TestClient(build_web_app(_cfg(), db, None, app))
-    r = client.get("/ready")
-    assert r.status_code == 200
-    assert r.json()["status"] == "ready"
 
 
-def test_worker_startup_failure_cannot_produce_false_ready(tmp_path):
-    """قاعدة سليمة بس worker مش شغّال ⇒ مش جاهز (مفيش READY وهمي)."""
-    db = Database(str(tmp_path / "t.sqlite3"))
-    db.run_startup_maintenance()
-    app = _app_ctx(db, outbox_worker=1, creation_worker=None, completion_worker=1,
-                   watcher=1, notifier=1)
-    client = TestClient(build_web_app(_cfg(), db, None, app))
-    r = client.get("/ready")
-    assert r.status_code == 503
-    assert r.json()["checks"]["creation_worker"] == "not_started"
 
 
-def test_ready_and_status_responses_have_no_secrets(tmp_path):
-    db = Database(str(tmp_path / "t.sqlite3"))
-    db.run_startup_maintenance()
-    app = _app_ctx(db, outbox_worker=1, creation_worker=1, completion_worker=1,
-                   watcher=1, notifier=1)
-    client = TestClient(build_web_app(_cfg(), db, None, app))
-    for path in ("/health", "/ready", "/status"):
-        text = client.get(path).text
-        assert BOT_TOKEN not in text
-        assert "k" != text  # مفيش مفتاح خام
-        assert "openhands" not in text.lower()
 
 
-def test_status_surface_reports_completion_counts(tmp_path):
-    db = Database(str(tmp_path / "t.sqlite3"))
-    db.run_startup_maintenance()
-    db.add_completion_pending(
-        COMPLETION_KIND_OUTBOX, 1, 99, "c1", now_iso(), title="T", notice_text="نص",
-    )
-    cw = CompletionWorker(None, db, _Bot())
-    app = _app_ctx(db, outbox_worker=1, creation_worker=1, completion_worker=cw,
-                   watcher=1, notifier=1)
-    client = TestClient(build_web_app(_cfg(), db, None, app))
-    body = client.get("/status").json()
-    assert body["liveness"] == "ok"
-    assert body["completion"]["pending"] == 1
 
 
-def test_health_has_no_rate_limit_and_ready_too(tmp_path):
-    cfg = _cfg(mini_app_api_rate_per_minute=1)
-    db = Database(str(tmp_path / "t.sqlite3"))
-    db.run_startup_maintenance()
-    app = _app_ctx(db, outbox_worker=1, creation_worker=1, completion_worker=1,
-                   watcher=1, notifier=1)
-    c = TestClient(build_web_app(cfg, db, None, app))
-    for _ in range(5):
-        assert c.get("/health").status_code == 200
-        assert c.get("/ready").status_code == 200
 
 
-def test_miniapp_without_application_context_is_ready(tmp_path):
-    """استخدام مستقل بدون سياق تطبيق ⇒ مفيش فشل معروف ⇒ جاهز (توافق للخلف)."""
-    db = Database(str(tmp_path / "t.sqlite3"))
-    mini = MiniApp(_cfg(), db, None, None)
-    ready, payload = mini.readiness()
-    assert ready is True and payload["status"] == "ready"
 
 
 # ==================================================== MIGRATION / COMPAT

@@ -1,12 +1,10 @@
 """OHB2-POST-PUBLICATION-AUDIT-REMEDIATION: اختبارات مركّزة للإصلاحات F01–F07.
 
 كل قسم بيغطّي finding واحد على الكود الحقيقي (بدون mocks غير ضرورية):
-- F01: القراءة المحدودة المتدفّقة لجسم طلب الـ Mini App.
 - F02: الإكمال المحلي القابل للتعافي (إشعار/متابعة) بعد نجاح العملية الخارجية.
 - F03: رفض إعادة التوجيه 3xx في مسارات تنزيل الملفات المتدفّقة.
-- F05: رفض قيم الإعداد المنطقية غير الصالحة.
+- F05: رفض قيم الإعداد المنطقية غير الصالحة (على مفتاح استقبال المستندات الحيّ).
 - F06: تكامل SQLite عند الإقلاع + جاهزية صادقة.
-- F07: تحديد IP العميل بأمان خلف البروكسيات.
 """
 from __future__ import annotations
 
@@ -16,10 +14,6 @@ import sqlite3
 
 import httpx
 import pytest
-from starlette.applications import Starlette
-from starlette.responses import JSONResponse
-from starlette.routing import Route
-from starlette.testclient import TestClient
 
 from bot.config import Config, ConfigError, load_config
 from bot.db import Database
@@ -33,11 +27,11 @@ from bot.outbox import (
     deliver_outbox,
     now_iso,
 )
-from bot.web.app import MAX_BODY_BYTES, MiniApp
-from bot.web.clientip import UNKNOWN, parse_trusted_proxies, resolve_client_ip
-from tests._miniapp_helpers import BOT_TOKEN
 
 OWNER = 555
+# توكن بصيغة تيليجرام صحيحة (قيمة اختبار محلية، مش سر) — كان مستوردًا من مساعد
+# الـ Mini App المحذوف، فبقى ثابتًا هنا بدل الاعتماد على وحدة متشالة.
+BOT_TOKEN = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"
 
 
 def _cfg(**over) -> Config:
@@ -46,136 +40,9 @@ def _cfg(**over) -> Config:
         openhands_api_key="k",
         allowed_telegram_ids=frozenset({OWNER}),
         owner_id=OWNER,
-        mini_app_cookie_secure=False,
     )
     base.update(over)
     return Config(**base)
-
-
-# ===================================================================== F01
-def _raw_echo_app():
-    """تطبيق Starlette حقيقي بيستخدم MiniApp._read_body عشان نختبر القراءة المحدودة."""
-
-    captured: dict = {}
-
-    async def echo(request):
-        try:
-            data = await request.app.state.mini._read_body(request)
-        except Exception as exc:  # noqa: BLE001
-            captured["error"] = type(exc).__name__
-            return JSONResponse({"error": type(exc).__name__}, status_code=400)
-        captured["data"] = data
-        return JSONResponse({"ok": True})
-
-    app = Starlette(routes=[Route("/echo", echo, methods=["POST"])])
-    app.state.mini = MiniApp(_cfg(), None)
-    return app, captured
-
-
-class _FakeRequest:
-    """طلب وهمي لاختبار `_read_body` مباشرة (يستهلك قطع ASGI المزوّدة)."""
-
-    def __init__(self, chunks, headers=None):
-        self._chunks = list(chunks)
-        self.headers = headers or {}
-        self.consumed = 0
-
-    async def stream(self):
-        for chunk in self._chunks:
-            self.consumed += 1
-            yield chunk
-
-
-def test_f01_normal_small_request():
-    app, captured = _raw_echo_app()
-    client = TestClient(app)
-    r = client.post("/echo", json={"a": 1, "b": "x"})
-    assert r.status_code == 200
-    assert captured["data"] == {"a": 1, "b": "x"}
-
-
-def test_f01_exact_max_size_accepted():
-    app, captured = _raw_echo_app()
-    client = TestClient(app)
-    base = '{"a":"' + ("x" * (MAX_BODY_BYTES - 8)) + '"}'
-    body = base.encode()
-    assert len(body) == MAX_BODY_BYTES
-    r = client.post("/echo", content=body, headers={"content-type": "application/json"})
-    assert r.status_code == 200
-    assert captured["data"]["a"].startswith("x")
-
-
-def test_f01_max_plus_one_rejected():
-    app, captured = _raw_echo_app()
-    client = TestClient(app)
-    body = b'{"a":"' + b"x" * MAX_BODY_BYTES + b'"}'
-    r = client.post("/echo", content=body, headers={"content-type": "application/json"})
-    assert r.status_code == 400
-    assert captured["error"] == "_BodyTooLarge"
-
-
-def test_f01_chunked_no_content_length_still_bounded():
-    """قطع بدون Content-Length واكبر من الحد ⇒ يُرفض بالعدّ التراكمي."""
-
-    def gen():
-        for _ in range(20):
-            yield b"x" * 4096  # 81920 > 16384
-
-    app, captured = _raw_echo_app()
-    client = TestClient(app)
-    r = client.post("/echo", content=gen())
-    assert r.status_code == 400
-    assert captured["error"] == "_BodyTooLarge"
-
-
-def test_f01_multiple_asgi_chunks_accumulate():
-    payload = {"k": "v" * 100}
-
-    def gen():
-        raw = json.dumps(payload).encode()
-        for i in range(0, len(raw), 7):
-            yield raw[i:i + 7]
-
-    app, captured = _raw_echo_app()
-    client = TestClient(app)
-    r = client.post("/echo", content=gen(), headers={"content-type": "application/json"})
-    assert r.status_code == 200
-    assert captured["data"] == payload
-
-
-def test_f01_oversized_content_length_rejected_before_read():
-    mini = MiniApp(_cfg(), None)
-    req = _FakeRequest([b"{}"], headers={"content-length": str(MAX_BODY_BYTES + 1)})
-    with pytest.raises(Exception) as ei:
-        asyncio.run(mini._read_body(req))
-    assert type(ei.value).__name__ == "_BodyTooLarge"
-    assert req.consumed == 0  # مفيش استهلاك خالص
-
-
-def test_f01_malformed_content_length_rejected():
-    mini = MiniApp(_cfg(), None)
-    req = _FakeRequest([b"{}"], headers={"content-length": "abc"})
-    with pytest.raises(Exception) as ei:
-        asyncio.run(mini._read_body(req))
-    assert type(ei.value).__name__ == "_BadJson"
-
-
-def test_f01_invalid_json_rejected():
-    app, captured = _raw_echo_app()
-    client = TestClient(app)
-    r = client.post("/echo", content=b"{not json")
-    assert r.status_code == 400
-    assert captured["error"] == "_BadJson"
-
-
-def test_f01_stops_consuming_after_limit():
-    """بعد تجاوز الحد، التطبيق يتوقّف عن استهلاك القطع (مفيش تجميع كامل)."""
-    mini = MiniApp(_cfg(), None)
-    req = _FakeRequest([b"x" * 4096 for _ in range(100)])
-    with pytest.raises(Exception) as ei:
-        asyncio.run(mini._read_body(req))
-    assert type(ei.value).__name__ == "_BodyTooLarge"
-    assert req.consumed < 100  # وقفنا بدري
 
 
 # ===================================================================== F02
@@ -419,12 +286,16 @@ def test_f03_non_redirect_still_works():
 
 
 # ===================================================================== F05
+# F05 كان بيختبر محلّل المنطق الصارم عبر `MINI_APP_ENABLED` (اتشال مع الـ Mini App).
+# المحلّل نفسه (`bot/config.py::_parse_bool`) لسه حيّ ومستخدم في مفتاح استقبال
+# المستندات، فالاختبارات بتحرس نفس العقد على المفتاح الباقي: غياب/فراغ ⇒ الافتراضي،
+# قيم معروفة ⇒ مقبولة، أي قيمة تانية ⇒ `ConfigError` باسم المتغيّر بلا قيمته.
 _BASE_ENV = {
     "TELEGRAM_BOT_TOKEN": "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11",
     "OPENHANDS_API_KEY": "secret-key-123456",
     "ALLOWED_TELEGRAM_ID": "555",
 }
-_MINI_URL = "https://example.test/mini/"
+_FLAG = "ATTACHMENT_DOCUMENT_INTAKE_ENABLED"
 
 
 def _env(**over):
@@ -432,31 +303,31 @@ def _env(**over):
 
 
 def test_f05_missing_retains_default():
-    assert load_config(_env()).mini_app_enabled is False
+    assert load_config(_env()).attachment_document_intake_enabled is False
 
 
 def test_f05_empty_retains_default():
-    assert load_config(_env(MINI_APP_ENABLED="")).mini_app_enabled is False
-    assert load_config(_env(MINI_APP_ENABLED="   ")).mini_app_enabled is False
+    assert load_config(_env(**{_FLAG: ""})).attachment_document_intake_enabled is False
+    assert load_config(_env(**{_FLAG: "   "})).attachment_document_intake_enabled is False
 
 
 @pytest.mark.parametrize("val", ["1", "true", "TRUE", "Yes", "on", "y", " true "])
 def test_f05_truthy_accepted(val):
-    cfg = load_config(_env(MINI_APP_ENABLED=val, MINI_APP_URL=_MINI_URL))
-    assert cfg.mini_app_enabled is True
+    cfg = load_config(_env(**{_FLAG: val}))
+    assert cfg.attachment_document_intake_enabled is True
 
 
 @pytest.mark.parametrize("val", ["0", "false", "FALSE", "No", "off", "n", " 0 "])
 def test_f05_falsy_accepted(val):
-    assert load_config(_env(MINI_APP_ENABLED=val)).mini_app_enabled is False
+    assert load_config(_env(**{_FLAG: val})).attachment_document_intake_enabled is False
 
 
 @pytest.mark.parametrize("val", ["garbage", "2", "enabled", "nope", "yesss"])
 def test_f05_invalid_rejected(val):
     with pytest.raises(ConfigError) as ei:
-        load_config(_env(MINI_APP_ENABLED=val))
+        load_config(_env(**{_FLAG: val}))
     # الرسالة بتذكر اسم المتغيّر بس، مش القيمة.
-    assert "MINI_APP_ENABLED" in str(ei.value)
+    assert _FLAG in str(ei.value)
     assert val not in str(ei.value)
 
 
@@ -503,68 +374,3 @@ def test_f06_readiness_not_ready_before_check(tmp_path):
     db = Database(str(tmp_path / "t.sqlite3"))
     assert db.integrity_ok is None
     assert db.is_healthy() is False  # مفيش ادّعاء READY قبل الفحص
-
-
-# ===================================================================== F07
-class _Req:
-    def __init__(self, host, headers=None):
-        self.client = type("C", (), {"host": host})() if host is not None else None
-        self.headers = headers or {}
-
-
-def test_f07_direct_client_uses_peer_ip():
-    assert resolve_client_ip(_Req("8.8.8.8")) == "8.8.8.8"
-
-
-def test_f07_no_trusted_proxies_ignores_forwarded():
-    req = _Req("8.8.8.8", {"x-forwarded-for": "1.2.3.4"})
-    assert resolve_client_ip(req) == "8.8.8.8"  # الهيدر بيتجاهَل تمامًا
-
-
-def test_f07_private_peer_collapses_to_unknown():
-    assert resolve_client_ip(_Req("10.0.0.5")) == UNKNOWN
-
-
-def test_f07_trusted_proxy_uses_forwarded_client():
-    trusted = parse_trusted_proxies("10.0.0.0/8")
-    req = _Req("10.0.0.9", {"x-forwarded-for": "8.8.8.8"})
-    assert resolve_client_ip(req, trusted) == "8.8.8.8"
-
-
-def test_f07_trusted_proxy_skips_trusted_hops():
-    trusted = parse_trusted_proxies("10.0.0.0/8")
-    req = _Req("10.0.0.9", {"x-forwarded-for": "8.8.8.8, 10.0.0.8"})
-    assert resolve_client_ip(req, trusted) == "8.8.8.8"
-
-
-def test_f07_untrusted_peer_ignores_forwarded():
-    trusted = parse_trusted_proxies("10.0.0.0/8")
-    req = _Req("9.9.9.9", {"x-forwarded-for": "1.2.3.4"})
-    assert resolve_client_ip(req, trusted) == "9.9.9.9"
-
-
-def test_f07_spoofed_forwarded_from_untrusted_peer():
-    """عميل مباشر (مش بروكسي موثوق) يحاول يزوّر XFF ⇒ IP الاتصال الفعلي."""
-    trusted = parse_trusted_proxies("10.0.0.0/8")
-    req = _Req("9.9.9.9", {"x-forwarded-for": "1.2.3.4"})
-    assert resolve_client_ip(req, trusted) == "9.9.9.9"
-
-
-def test_f07_malformed_forwarded_is_unknown():
-    trusted = parse_trusted_proxies("10.0.0.0/8")
-    req = _Req("10.0.0.9", {"x-forwarded-for": "not-an-ip"})
-    assert resolve_client_ip(req, trusted) == UNKNOWN
-
-
-def test_f07_parse_trusted_proxies_rejects_invalid():
-    with pytest.raises(ValueError):
-        parse_trusted_proxies("10.0.0.0/8, garbage")
-    assert parse_trusted_proxies("") == ()
-    assert len(parse_trusted_proxies("10.0.0.1, 192.168.0.0/16")) == 2
-
-
-def test_f07_config_trusted_proxies_parsed_and_validated():
-    cfg = load_config(_env(MINI_APP_TRUSTED_PROXIES="10.0.0.0/8, 192.168.1.1"))
-    assert "10.0.0.0/8" in cfg.mini_app_trusted_proxies
-    with pytest.raises(ConfigError):
-        load_config(_env(MINI_APP_TRUSTED_PROXIES="not-a-cidr"))

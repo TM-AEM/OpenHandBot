@@ -162,7 +162,6 @@ def test_chat_help_text_and_existing_commands_intact():
     assert h.HELP_TEXT.index("/chat") < h.HELP_TEXT.index("/start")
     for command in (
         "/start",
-        "/app",
         "/help",
         "/notifications",
         "/attachments",

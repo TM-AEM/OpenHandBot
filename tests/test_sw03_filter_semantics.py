@@ -1,4 +1,4 @@
-"""OHB2-SW03: دلالات فلترة الشواهد (نجاح/فراغ/فشل) متطابقة بين البوت والـ Mini App.
+"""OHB2-SW03: دلالات فلترة الشواهد (نجاح/فراغ/فشل) في البوت.
 
 الفشل **ينتشر** (مفيش قايمة فاضية مضلّلة)، والفراغ الحقيقي/الفلترة الناجحة لسه `[]` مشروعة.
 """
@@ -12,7 +12,6 @@ import bot.handlers as h
 from bot import outbox
 from bot.config import Config
 from bot.db import Database
-from bot.web.services import MiniAppService
 
 OWNER_UUID = "owner-uuid-123"
 BOT_TOKEN = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"
@@ -41,11 +40,9 @@ def _bot_filter(db, items):
     return h._without_deleted(db, items)
 
 
-def _mini_filter(db, items):
-    return MiniAppService(_config(), db)._without_deleted(items)
 
 
-FILTERS = [("bot", _bot_filter), ("miniapp", _mini_filter)]
+FILTERS = [("bot", _bot_filter)]
 
 
 @pytest.mark.parametrize("name,flt", FILTERS)

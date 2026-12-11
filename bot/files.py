@@ -1,4 +1,4 @@
-"""خدمة ملفات آمنة للقراءة فقط، مشتركة بين البوت والـ Mini App (OHB2-09-01).
+"""خدمة ملفات آمنة للقراءة فقط للبوت (OHB2-09-01؛ كانت مشتركة مع الـ Mini App قبل إزالته).
 
 القواعد الأمنية (fail closed):
 - **ملكية الشات** بتتأكّد قبل أي عملية ملفات: لازم الشات موجود و`created_by_user_id`
@@ -102,7 +102,7 @@ def is_listed_path(path: str | None, listed) -> bool:
 
 # --------------------------------------------------------------- shared authz
 # خرائط حالة التفويض ⇒ (رمز ثابت، HTTP، رسالة عربية آمنة). تُستخدم في كل الطبقات
-# (خدمات البوت والـ Mini App) عشان التخطيط يفضل متسق من غير تفاصيل upstream خام.
+# (خدمة البوت) عشان التخطيط يفضل متسق من غير تفاصيل upstream خام.
 CONVERSATION_ERRORS: dict["FileStatus", tuple[str, int, str]] = {
     FileStatus.UNAUTHORIZED: ("unauthorized", 403, "مش مسموح لك بالوصول للشات ده."),
     FileStatus.NOT_FOUND: ("not_found", 404, "الشات مش موجود."),
@@ -115,8 +115,8 @@ CONVERSATION_ERRORS: dict["FileStatus", tuple[str, int, str]] = {
     FileStatus.UPSTREAM_ERROR: ("upstream_error", 502, "تعذّر الوصول للشات دلوقتي، جرّب تاني."),
 }
 
-# OHB2-09-06: خرائط حالة الملفات المشتركة بين الـ Mini App ومسار البوت — مصدر واحد
-# للحقيقة عشان الاتنين يتصرّفوا بنفس الطريقة على نفس الحالة (بدون نسخة مكرّرة).
+# OHB2-09-06: خرائط حالة الملفات لمسار البوت — مصدر واحد للحقيقة (كانت مشتركة مع
+# الـ Mini App قبل إزالته، والخرائط نفسها اتسابت زي ما هي بدون نسخة مكرّرة).
 FILE_STATUS_ERRORS: dict["FileStatus", tuple[str, int]] = {
     FileStatus.UNAUTHORIZED: ("unauthorized", 403),
     FileStatus.NOT_FOUND: ("not_found", 404),
@@ -142,7 +142,7 @@ FILE_CONTENT_STATUSES = frozenset({FileStatus.OK, FileStatus.BINARY, FileStatus.
 
 
 def file_status_message(status: "FileStatus", error: str | None = None) -> str:
-    """رسالة عربي آمنة لحالة ملفات (للـ Mini App والبوت). خطأ upstream المتنقّح بيتفضّل."""
+    """رسالة عربي آمنة لحالة ملفات (للبوت). خطأ upstream المتنقّح بيتفضّل."""
     message = FILE_STATUS_MESSAGES.get(status, "تعذّر الوصول لخدمة الملفات دلوقتي.")
     if status is FileStatus.UPSTREAM_ERROR and error:
         return error  # رسالة ApiError متنقّحة (مفيش تفاصيل خام/أسرار)
@@ -235,8 +235,8 @@ async def authorize_conversation_detailed(
     """نفس تفويض `authorize_conversation` لكن بترجّع كمان رسالة خطأ upstream الآمنة
     **والاستثناء الأصلي** (أو None).
 
-    التنفيذ الوحيد للتفويض (مفيش نسخة تانية). الـ Mini App بيستخدم النسخة المختصرة
-    (حالة ⇒ HTTP)، والبوت بيستخدم المطوّلة عشان يعرض رسالة الخطأ المتنقّحة عند فشل
+    التنفيذ الوحيد للتفويض (مفيش نسخة تانية). البوت بيستخدم المطوّلة عشان يعرض
+    رسالة الخطأ المتنقّحة عند فشل
     upstream (429/503/مهلة) بدل ما يخسّر التفصيل. **فشل upstream لسه رفض مغلق** —
     مفيش بيانات محمية بتتقرا.
 

@@ -426,15 +426,16 @@ def test_orphan_file_counts_toward_limit_and_is_never_deleted(tmp_path):
 
 # ================================================ 9) بلا مخطّط/سجل حجز
 def test_no_schema_migration_or_reservation_ledger():
-    """29 جدولًا: 28 السابقة + `callback_refs` (OHB2-DEF-010/O-5 المعتمد) — ومفيش سجل حجز في وحدة المرفقات."""
+    """28 جدولًا: 29 السابقة − `web_sessions` (OHB2-REMOVE-MINI-APP) — ومفيش سجل حجز في وحدة المرفقات."""
     source = pathlib.Path(attachments_mod.__file__).read_text(encoding="utf-8")
     for banned in ("reserve", "reservation", "release_reservation", "reserved_bytes"):
         assert banned not in source, f"ظهر عنصر سجل حجز ممنوع: {banned}"
 
     db_source = pathlib.Path(db_module.__file__).read_text(encoding="utf-8")
     tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS ([a-z_]+)", db_source))
-    # +1 عن الـ28 السابقة: `callback_refs` فقط (OHB2-DEF-010 / O-5، معتمد 2026-12-01).
-    assert len(tables) == 29, f"عدد الجداول اتغيّر: {sorted(tables)}"
+    # −1 عن الـ29 السابقة: `web_sessions` اتشال مع الـ Mini App (مفيش ترحيل هدّام).
+    assert len(tables) == 28, f"عدد الجداول اتغيّر: {sorted(tables)}"
+    assert "web_sessions" not in tables
     assert "callback_refs" in tables
     assert {
         "auto_reviews",

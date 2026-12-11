@@ -436,14 +436,20 @@ def test_T11b_no_reservation_ledger_introduced():
 
 
 def test_T12_schema_table_count_unchanged():
-    """T-12: عدد الجداول 29 — 28 السابقة + `callback_refs` (OHB2-DEF-010/O-5 المعتمد)."""
+    """T-12: عدد الجداول 28 — 29 السابقة − `web_sessions` (OHB2-REMOVE-MINI-APP).
+
+    `web_sessions` كان جدول جلسات الـ Mini App الوحيد، واتشال مع الميزة. القاعدة
+    الموجودة عند المشغّلين القدامى بتحتفظ بالجدول الخامل (مفيش `DROP TABLE` ولا
+    ترحيل هدّام)، لكن `_init_schema` مابيعملوش تاني.
+    """
     import bot.db as dbmod
 
     src = Path(dbmod.__file__).read_text(encoding="utf-8")
     import re
 
     tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS ([a-z_]+)", src))
-    assert len(tables) == 29, f"عدد الجداول اتغيّر: {sorted(tables)}"
+    assert len(tables) == 28, f"عدد الجداول اتغيّر: {sorted(tables)}"
+    assert "web_sessions" not in tables  # OHB2-REMOVE-MINI-APP
     assert "callback_refs" in tables  # OHB2-DEF-010 / O-5
     assert {"auto_reviews", "auto_review_provider_snapshots", "auto_review_memberships", "auto_review_stages", "auto_review_leases"} <= tables
     assert "update_resolutions" in tables

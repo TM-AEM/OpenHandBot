@@ -115,7 +115,7 @@ def test_dev_requirements_pin_security_tools():
 
 
 def test_runtime_dependencies_are_exactly_pinned():
-    # كل تبعية تشغيل مثبّتة بـ == (قابلية إعادة الإنتاج) — بما فيها starlette بعد إصلاح الثغرات.
+    # كل تبعية تشغيل مثبّتة بـ == (قابلية إعادة الإنتاج).
     for line in REQS.splitlines():
         line = line.strip()
         if not line or line.startswith("#"):

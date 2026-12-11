@@ -118,23 +118,6 @@ def test_cancel_command_callback_button_and_help_are_removed(tmp_path):
     assert "إلغاء التوجيه" not in h.HELP_TEXT
 
 
-def test_manual_copy_buttons_remain(tmp_path):
-    ctx = make_context(OWNER, tmp_path)
-    _open(ctx, "A")
-    markup = kb.conversation_actions(
-        "A", has_reply=True, reply_cut=False, mini_app_url="https://example.test/app"
-    )
-    callbacks = [
-        button.callback_data
-        for row in markup.inline_keyboard
-        for button in row
-        if button.callback_data
-    ]
-    assert "copy:A" in callbacks
-    assert "txt:A" in callbacks
-    assert not any(cb.startswith("reply:") for cb in callbacks)
-    assert "open:A" not in callbacks
-    assert "cancelroute" not in callbacks
 
 
 def test_ordinary_prompt_submission_and_selection_still_work(tmp_path):

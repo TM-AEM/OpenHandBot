@@ -7070,3 +7070,34 @@ L2 ⇒ **صفر nodeid لـL2**. pytest **UNVERIFIED**.
 - Report: `docs/reviews/OHB2-PHASE1-DEF010-WP2E-TXT-REF-ISSUANCE-AND-MIGRATION-20261202.md`.
 
 - Report SHA-256: `ce4f4e5ffe4fd06365a85fe9846ccebff5e8f680592251ef9f95f548527dce1d`
+
+## OHB2-REMOVE-MINI-APP-CLEANUP-AND-TEST-REPAIR (2026-12-11) — FINALIZATION (جاري الإنهاء محليًا، بلا نشر)
+
+**Goal:** إغلاق أعمال `OHB2-REMOVE-MINI-APP-COMPLETELY` (197 اختبار فاشل، توثيق تشغيلي قديم، تبعيتين غير مستخدمتين) بدون إرجاع أي وظيفة Mini App أو كسر مسار البوت.
+
+**Acceptance criteria (قابلة للتحقق):**
+1. كل إخفاقات الـ197 مصنّفة ومُعالجة أو محذوفة مع مبرر (لا skips/xfails عامة).
+2. الحزمة الكاملة تعطي صفر فشل على الشجرة الحالية.
+3. صفر مراجع تنفيذية نشطة لـ Mini App في `bot/`, `main.py`, `tests/`, `automation/`, `tools/`, `.github/`.
+4. التوثيق التشغيلي محدَّث، والتبعيات `starlette`/`uvicorn` مزالة مع الحفاظ على `anyio`.
+5. لا `DROP TABLE`، لا ترحيل هدّام، لا stage/commit/push/CI/deploy، لا لمس `.env`.
+
+**Plan / done:**
+- استُعيد الـbaseline بالضبط: `197 failed, 4096 passed, 1 skipped in 842.73s`.
+- حُذفت 5 موديولات اختبار خاصة بطبقة HTTP فقط؛ أُعيد كتابة `test_a2_cost_numeric.py` (26 حالة) و`test_aud04_pagination_bounds.py` (4 حواجز DB)؛ صُلحت 21 موديولًا و13 fixture.
+- نُقل عقد الملكية (watch owner/null-owner) إلى `tests/test_handlers.py`؛ أُضيفت حماية `/app` في نصوص البديل.
+- تُنظّفت التعليقات/المستندات: 8 مستندات + `QUALITY-WORKFLOW` §11.2 + 4 بقايا اكتشفها التدقيق النهائي.
+- أُزيلت `starlette`/`uvicorn` من `requirements.txt`, `pytest.ini`, `tools/check_quality_gates.py`, `start.sh`, وخطوة `node --test` من `ci.yml`/`verify.yml` (مع الإبقاء على بناء/فحص scaffold الواجهة).
+- تدقيق متبقٍ: ACTIVE=0؛ HISTORICAL = `docs/reviews|audits|decisions|proposals|design`, `docs/OHB2_*`, `.agent/PROGRESS.md`, `.env` (خامل)، `f02-review.yml`؛ FALSE POSITIVE = وسم `OHB2-MINIAPP` (حذف بعيد)، `/app-conversations` (API OpenHands)، سلسلة `run_in_threadpool` داخل fixture نصي.
+- فحوص ثابتة: `pyflakes` rc=0 · `tools/check_quality_gates.py` rc=0 (G1–G7) · `git diff --check` rc=0 · `compileall` rc=0 · collect=4160 · `bandit -lll` rc=0 · `pip-audit` rc=0 ("No known vulnerabilities found") · `npm run build`/`lint` rc=0 · فحص استيراد 25 وحدة `bot.*` = 0 فشل.
+- الحالة النهائية: staged=0 · deleted=69 · modified=69 · untracked=1 (التقرير) · HEAD `e3315814932a32b0746939ea4373f6983d1ac464` على `main` · `138 files changed, 400 insertions(+), 23190 deletions(-)`.
+
+**Next:** انتظار نتيجة الحزمة الكاملة النهائية/كتابة §9–§10 في التقرير/تحديث الحكم النهائي. Notion BLOCKED (لا أداة/توكن/CLI).
+
+**Known issues:** Notion uninstrumented · CI (E5) لم يُشغَّل · Python 3.13 غير متاح محليًا · `web_sessions` ما زال موجودًا في قواعد قديمة (خامل، بلا حذف) · لا مراجعة مستقلة/قبول مالك/نشر.
+
+**Assumptions:** حُذفت موديولات HTTP بدل ترحيلها لأن منتج状态码 لم يعد موجودًا؛ لم يُلمس `.env` (أسرار)؛ لم يُلمس `f02-review.yml` (سجل تاريخي)؛ لم يُسقط `web_sessions`.
+
+**Working commands:** `.venv/bin/python -m pytest -q --tb=line -rf` · `.venv/bin/python -m pyflakes bot/ automation/ tools/ main.py tests/` · `python3 tools/check_quality_gates.py` · `git diff --check` · `.venv/bin/python -m pip_audit -r requirements-dev.txt` · `.venv/bin/python -m bandit -q -r bot/ automation/ tools/ main.py -lll -s B613`.
+
+**Final update (2026-12-11):** الحزمة النهائية على الشجرة الحالية `4159 passed, 1 skipped in 1216.37s`, `EXITCODE=0` (صفر فشل، تغطية 88%) · regression بوتية مركّزة `1082 passed in 302.90s`, `EXITCODE=0` · صفر `skip/xfail` مُضافة. الحكم **`PARTIAL`** محليًا لأن تحديث صفحة Notion «قائمة» ما حصلش (لا أداة/توكن/CLI) وباقي E5–E8. التقرير: `docs/reviews/OHB2-REMOVE-MINI-APP-CLEANUP-AND-TEST-REPAIR-REPORT-20261211.md`.

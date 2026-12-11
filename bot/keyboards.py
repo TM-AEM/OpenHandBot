@@ -50,16 +50,7 @@ _CONVERSATION_CALLBACK_SHAPES: tuple[str, ...] = (
 LONG_ID_FALLBACK_TEXT = (
     "⚠️ معرّف الشات أطول من حد أزرار تيليجرام (64 بايت)، فالأزرار مش متاحة للمحادثة دي.\n"
     "المعرّف: {cid}\n"
-    "تقدر تفتحها من التطبيق المصغّر: /app"
-)
-
-# OHB2-F05/P2: التطبيق المصغّر ممكن يكون متعطّل (`MINI_APP_ENABLED=0` أو رابط ناقص)،
-# وساعتها `/app` مسار ميت. النص البديل لازم يقول الحقيقة والمسارات المدعومة فعلًا:
-# `/chat` (أمر موجود بيفتح آخر محادثة فتحها المالك) + المعرّف الكامل للاستخدام خارج البوت.
-LONG_ID_FALLBACK_TEXT_NO_MINI_APP = (
-    "⚠️ معرّف الشات أطول من حد أزرار تيليجرام (64 بايت)، فالأزرار مش متاحة للمحادثة دي.\n"
-    "المعرّف: {cid}\n"
-    "مفيش مسار بالأزرار لفتحها، والتطبيق المصغّر متعطّل.\n"
+    "مفيش مسار بالأزرار لفتحها.\n"
     "لو دي آخر محادثة فتحتها: /chat هيفتحها. غير كده افتحها من OpenHands Cloud بالمعرّف فوق."
 )
 
@@ -94,14 +85,9 @@ def skipped_long_id_items(items: list) -> list[str]:
     ]
 
 
-def long_id_fallback_text(conversation_id: str, *, mini_app_available: bool = False) -> str:
-    """نص بديل مرئي: المعرّف كامل (للنسخ) + مسار عملي **موجود فعلًا** — بلا اقتطاع.
-
-    `mini_app_available` بيحدّد المسار: `/app` لو التطبيق المصغّر مفعّل، وإلا مسارات
-    البوت المدعومة (`/chat`) + المعرّف للاستخدام خارج البوت.
-    """
-    template = LONG_ID_FALLBACK_TEXT if mini_app_available else LONG_ID_FALLBACK_TEXT_NO_MINI_APP
-    return template.format(cid=conversation_id)
+def long_id_fallback_text(conversation_id: str) -> str:
+    """نص بديل مرئي: المعرّف كامل (للنسخ) + مسار بوت عملي **موجود فعلًا** — بلا اقتطاع."""
+    return LONG_ID_FALLBACK_TEXT.format(cid=conversation_id)
 
 
 def long_id_fallback_menu() -> InlineKeyboardMarkup:
@@ -120,7 +106,6 @@ def conversation_view_text(
     reply: str | None,
     *,
     conversation_id: str,
-    mini_app_available: bool = False,
 ) -> tuple[str, bool]:
     """نص عرض الشات — **المصدر الوحيد** للفتح الصريح والتحديث التلقائي (R-01).
 
@@ -137,9 +122,7 @@ def conversation_view_text(
     text, reply_cut = format_conversation_view(conv, user_text, reply)
     if not conversation_callbacks_fit(conversation_id):
         # نفس الصياغة اللي كانت في `handlers._long_id_note` (سطرين فاصلين + النص البديل).
-        text += "\n\n" + long_id_fallback_text(
-            conversation_id, mini_app_available=mini_app_available
-        )
+        text += "\n\n" + long_id_fallback_text(conversation_id)
     return text, reply_cut
 
 
@@ -148,16 +131,6 @@ def _btn(text: str, callback_data: str) -> InlineKeyboardButton:
     if len(callback_data.encode("utf-8")) > CALLBACK_DATA_LIMIT:
         raise ValueError("callback_data أطول من 64 بايت")
     return InlineKeyboardButton(text, callback_data=callback_data)
-
-
-def mini_app_button(url: str) -> InlineKeyboardButton:
-    """زر inline لفتح الـ Mini App (OHB2-03). لازم https:// عام."""
-    return InlineKeyboardButton(MINI_APP, web_app={"url": url})
-
-
-def mini_app_launch(url: str) -> InlineKeyboardMarkup:
-    """لوحة فتح الـ Mini App: زر web_app وحده."""
-    return InlineKeyboardMarkup([[mini_app_button(url)]])
 
 
 BACK = "رجوع"
@@ -175,7 +148,6 @@ DELETE_CANCEL = "إلغاء"
 WATCH = "تابع"
 UNWATCH = "إلغاء"
 COPY_REPLY = "📄 عرض للنسخ اليدوي"
-COPY_MINI_APP = "📋 نسخ مباشر من التطبيق"
 FULL_REPLY = "عرض كامل"
 # OHB2-BOT-REPLY-TXT-FILE-BUTTON: زر منفصل لتنزيل الرد الكامل كملف .txt (مش نسخ).
 TXT_REPLY = "ملف النص"
@@ -184,16 +156,8 @@ NOTIF_MENU = "notif:menu"
 NOTIF_TOGGLE = "notif:toggle"
 NOTIF_TURN_OFF = "⛔ إيقاف الإشعارات"
 NOTIF_TURN_ON = "✅ تفعيل الإشعارات"
-# OHB2-03: فتح الـ Mini App
-MINI_APP = "🚀 فتح التطبيق"
-MINI_APP_CB = "app:open"
-
-
-def main_menu(mini_app_url: str = "") -> InlineKeyboardMarkup:
+def main_menu() -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
-    # OHB2-03: نقطة دخول الـ Mini App (زر web_app) فوق القائمة لو الرابط متاح.
-    if mini_app_url:
-        rows.append([mini_app_button(mini_app_url)])
     rows.append(
         [
             _btn(MY_CHATS, callback_data="list:0"),
@@ -264,7 +228,6 @@ def conversation_actions(
     *,
     has_reply: bool = False,
     reply_cut: bool = False,
-    mini_app_url: str = "",
     files_cb: str | None = None,
     refs: Callable[[str], str] | None = None,
 ) -> InlineKeyboardMarkup:
@@ -307,7 +270,7 @@ def conversation_actions(
         if copy_row:
             rows.append(copy_row)
         # OHB2-BOT-REPLY-TXT-FILE-BUTTON: زر منفصل تمامًا (callback مختلف) لتنزيل الرد
-        # الكامل كملف .txt. لو الـ Mini App متاح، نضيف رابط النسخ المباشر للحافظة جنبه.
+        # الكامل كملف .txt.
         txt_row: list[InlineKeyboardButton] = []
         if refs is None:
             txt_cb: str | None = f"txt:{conversation_id}"
@@ -318,8 +281,6 @@ def conversation_actions(
                 txt_cb = None
         if txt_cb is not None:
             txt_row.append(_btn(TXT_REPLY, callback_data=txt_cb))
-        if mini_app_url:
-            txt_row.append(InlineKeyboardButton(COPY_MINI_APP, web_app={"url": mini_app_url}))
         if txt_row:
             rows.append(txt_row)
     extra: list[InlineKeyboardButton] = []
