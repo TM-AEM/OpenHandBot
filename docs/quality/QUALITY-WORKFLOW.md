@@ -196,7 +196,6 @@ Absence of a prohibition is not authorization.
 | Production database access, live Telegram/OpenHands/provider calls | explicit authorization |
 | Adding secrets or changing auth/permission behaviour | explicit authorization |
 | Dependency installation, venv creation, environment mutation | explicit authorization |
-| Mini App / frontend scope | explicit authorization |
 | Schema or migration changes | explicit owner decision (e.g. `O-5`..`O-7`) |
 
 Standing constraints: one bot and ASGI process; one authoritative SQLite owner; use the
@@ -318,7 +317,7 @@ is evidence class `E1` only, and never substitutes for `E3`–`E8`.
 | Scope | setup + call + teardown | a fixture hang is a hang |
 | Overrides | `@pytest.mark.timeout(N)` only, with the reason recorded in the task report | raising the global value to hide a hang is forbidden |
 | Warnings | `error` — any new warning fails the suite | preserves the zero-warning baseline achieved by the resource-hygiene work |
-| Allowed exceptions | two `ignore:` entries, each scoped to an exact message prefix plus `DeprecationWarning` | they originate in third-party libraries (`anyio`, `python-telegram-bot`), not in repository code. The former `starlette.testclient` exception was removed with the dependency (OHB2-REMOVE-MINI-APP) |
+| Allowed exceptions | two `ignore:` entries, each scoped to an exact message prefix plus `DeprecationWarning` | they originate in third-party libraries (`anyio`, `python-telegram-bot`), not in repository code. The former web-framework testclient exception was removed with the dependency |
 
 Exception process for a new third-party warning: add an `ignore:` entry only with (a) the
 exact message prefix, (b) the narrowest matching category, (c) a comment naming the library,

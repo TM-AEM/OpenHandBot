@@ -61,9 +61,8 @@ delivery is tracked separately on the same row via `delivery_status`.
         │  notifier_retry_not_before · notification_inbox · settings       │
         └──────────────────────────────────────────────────────────────────┘
 
-**Note (OHB2-REMOVE-MINI-APP):** the Mini App backend (ASGI/`bot/web/`) and its frontend were
-removed. The only notification surfaces today are Telegram messages plus the bot's own inbox
-views/commands; nothing reads the inbox over HTTP.
+The only notification surfaces are Telegram messages plus the bot's own inbox views/commands;
+nothing reads the inbox over HTTP.
 ```
 
 ### 2.2 Notification event lifecycle
@@ -117,8 +116,7 @@ the same transition again.
 
 - One `Database` instance is created once and passed to the Watcher and the Notifier.
   See `bot/app.py` (`_post_init`) wiring.
-- No second component opens its own connection or starts a worker: the Mini App service
-  that used to do so was removed with the feature (OHB2-REMOVE-MINI-APP).
+- No second component opens its own connection or starts a worker.
 - All concurrency-sensitive writes use `BEGIN IMMEDIATE` transactions (claim lease,
   `note_transition`, reconcile) so no two writers can interleave a read-modify-write.
 
@@ -141,29 +139,6 @@ the same transition again.
 - `RetryAfter` (HTTP 429) is treated as a **scheduling** signal, not a failure
   (§4.2). `TelegramError` is treated as a delivery failure that consumes the attempt
   budget.
-
-### 2.7 (removed) Frontend notification lifecycle
-
-> The Mini App frontend and its `/notifications` HTTP routes were deleted with the feature
-> (OHB2-REMOVE-MINI-APP). The UI-facing rules below are kept only as a historical record of
-> how the removed surface behaved; nothing in the current code implements them.
-
-- The Mini App fetches `GET /notifications?page=N` for the inbox tab.
-- Items are rendered with an unread style, a kind label, and a delivery pill
-  (`بيتسلّم…` for `pending`, `فشل التسليم` for `failed`; `delivered` shows no pill).
-- A filter bar switches between **all** / **unread** (`unread=1`) / **archived**
-  (`archived=1`); switching resets to page 0. Filtering never changes read state — only
-  the explicit read action (`…/read`) or read-all does. If the filter changes while a
-  list request is in flight, the stale result (success **or** failure) is discarded and
-  the list reloads for the current filter (no cross-filter race).
-- Each row has an **archive/unarchive** button (reversible). Rows the server marks
-  `deletable` also get a two-step **delete** action (explicit confirmation before any
-  request; the server re-checks eligibility and can still answer `409`).
-- Clicking an unread item POSTs `…/read` and opens the conversation detail.
-- A tab badge shows `unread_count` from `bootstrap` and from each list response.
-- A visibility-aware poll refreshes the list while the tab is visible (§6.3).
-
----
 
 ## 3. Database
 
@@ -444,185 +419,12 @@ delivery with bounded retries (`MAX_NOTIFY_RETRIES` / `MAX_WATCH_NOTIFY_RETRIES`
 
 ---
 
-## 5. API contract
-
-> **HISTORICAL — surface removed (OHB2-REMOVE-MINI-APP).** Every route below belonged to the
-> Mini App backend (`bot/web/`), which was deleted together with the feature. The bot exposes
-> **no HTTP API** today; this table is kept as a record of the removed contract, not as an
-> operational reference.
-
-All routes are under `API_PREFIX` (`/api/v1`). Error responses share the shape
-`{"error": "<code>", "message": "<arabic text>"}` with an appropriate HTTP status.
-Authentication is a session cookie; `state_changing` routes additionally require a
-valid `Origin` header.
-
-| Method & path | Auth | Body / query | Success response |
-| --- | --- | --- | --- |
-| `GET /notifications` | session | `page` (int, default 0), `unread` (`1`/`true`), `archived` (`1`/`true`) | inbox page (below) |
-| `POST /notifications/{item_id}/read` | session + Origin | none | `{"ok": true, "unread_count": n}` |
-| `POST /notifications/read-all` | session + Origin | none | `{"ok": true, "marked": n, "unread_count": n}` |
-| `POST /notifications/{item_id}/archive` | session + Origin | none | `{"ok": true, "archived": true, "unread_count": n}` |
-| `POST /notifications/{item_id}/unarchive` | session + Origin | none | `{"ok": true, "archived": false, "unread_count": n}` |
-| `DELETE /notifications/{item_id}` | session + Origin | none | `{"ok": true, "deleted": true, "unread_count": n}` |
-| `POST /app/notifications` | session + Origin | `{"enabled": bool}` | `{"ok": true, "notifications_enabled": bool}` |
-
-`GET /notifications` response:
-
-```json
-{
-  "page": 0,
-  "has_more": true,
-  "unread_count": 3,
-  "items": [
-    {
-      "id": 42,
-      "conversation_id": "abc",
-      "title": "…",
-      "kind": "terminal",
-      "message": "…",
-      "created_at": "2026-10-13T10:00:00+00:00",
-      "read": false,
-      "archived": false,
-      "deletable": false,
-      "delivery_status": "delivered",
-      "delivery_attempts": 0,
-      "delivered_at": "2026-10-13T10:00:01+00:00"
-    }
-  ]
-}
-```
-
-`archived` reflects `archived_at IS NOT NULL`; `deletable` is the server's current
-delete-eligibility verdict (§3.7) and is the only signal the UI may use to show the
-delete control. The client never derives deletability on its own when the server sends
-`deletable`; its fallback (no `deletable` field) mirrors the server allowlist
-(`terminal`/`timeout`/`missing`/`stale_report` + delivered + read) and is **fail-closed**
-for unknown kinds.
-
-Pagination and error behavior (as implemented):
-
-- Page size is fixed at `INBOX_PAGE_SIZE` = 10; offset = `page * 10`; ordering is
-  `id DESC` (stable, since `id` is monotonic).
-- `page` must be an integer in `[0, MAX_PAGE]` (`MAX_PAGE = 1_000_000`, `bot/db.py`).
-  A negative, non-numeric, or out-of-range value is rejected with
-  `400 {"error":"bad_request"}` **before** any `page * size` arithmetic or SQLite
-  binding — it is never silently clamped (a huge `page` such as `2**62` would otherwise
-  overflow SQLite's 64-bit `OFFSET` and raise an internal error). If a requested page
-  within range is empty because it exceeds the row count, the service falls back to
-  page 0 and reports `page: 0` (mirrors the watches list behavior). This is why the
-  frontend must synchronize its page from the server response (§6.5).
-- `has_more` = `total > offset + len(items)`, where `total` respects `unread_only`
-  and `archived`.
-- `unread_count` is always the unread-only count of the **active** inbox (archived
-  rows excluded).
-- Malformed `page` → `400 {"error":"bad_request"}`.
-- Missing/invalid session → `401`; disallowed user → `403`; missing/foreign Origin on
-  a state-changing route → `403 {"error":"bad_origin"}`.
-- Reading a non-existent item → `404 {"error": "الإشعار مش موجود."}`; invalid id →
-  `400`. Archive/unarchive of a missing item → `404`; invalid id → `400`.
-- Deleting a missing item → `404`; invalid id → `400`; a **protected** item (unknown
-  or `proactive` kind, pending, failed, unread, a reconciliation reference, a
-  conversation with a durable `notifier_pending` marker, or a conversation with an
-  open outbox prompt) → `409 {"error":"الإشعار ده محمي من
-  الحذف النهائي."}` with no change.
-- If the database is unavailable, `GET /notifications` returns an empty page
-  (`page 0, has_more false, items []`) rather than failing; read/read-all/archive/
-  unarchive/delete return `503`.
-- The inbox DTO does **not** expose `event_key`, `claim_token`, or `transition_seq`
-  (internal fields).
-
-`bootstrap` (`GET /app/bootstrap`) includes `inbox.unread_count` for the tab badge and
-`settings.notifications_enabled`.
-
----
-
-## 6. Frontend behavior
-
-> **HISTORICAL — surface removed (OHB2-REMOVE-MINI-APP).** `bot/web/static/` and
-> `tests/frontend/` were deleted with the feature. Nothing below is implemented or tested in
-> the current tree; the section is kept only to explain how the removed UI behaved.
-
-Two files, both loaded with `defer` and versioned (`?v=5`):
-`bot/web/static/inbox.js` (pure, DOM-free helpers) and `bot/web/static/app.js`
-(DOM wiring). Tests run the real files under `tests/frontend/dom_stub.js`.
-
-### 6.1 Deduplication
-
-`state.inboxIds` tracks rendered ids. Offset pagination can overlap when new items
-shift the window; a repeated id is skipped so the same notification is never rendered
-twice. The map is reset when page 0 is loaded.
-
-### 6.2 In-flight request guard
-
-`state.inboxLoading` is set **synchronously** before the request and cleared in both
-the success and failure paths. Every `loadInbox` caller (tab open, refresh button,
-"المزيد", poll, visibility refresh) goes through this guard, so there is never more
-than one notifications request in flight — repeated clicks and a visibility refresh
-cannot create overlapping requests.
-
-### 6.3 Visibility-aware refresh and throttling (OHB2-08-07)
-
-- `refreshInterval(visible)` returns `REFRESH_VISIBLE_MS` = 30000 when visible, and
-  `0` when hidden. A hidden page runs **no** poll (saves network/battery).
-- `setInboxPolling(visible)` clears any existing interval and starts a new one when
-  visible, so repeated visibility changes never create duplicate timers.
-- On becoming visible, `refreshInboxIfVisible()` triggers an immediate refresh, but
-  only if the inbox tab is actually open and the throttle allows it.
-- `shouldThrottleRefresh(last, now, minGap)` returns true when
-  `now - last < minGap` (`MIN_REFRESH_GAP_MS` = 5000). Missing/invalid/`<= 0` last
-  timestamps allow the refresh; a non-finite or negative gap falls back to 5000.
-  Clock skew that makes `now - last` negative therefore allows (never locks out).
-- If the Page Visibility API is unavailable, the code fails open: it treats the page
-  as visible (no crash). With no `visibilitychange` events it simply keeps polling.
-
-### 6.4 Silent refresh failure behavior
-
-Background refreshes call `loadInbox(page, silent=true)`. In silent mode:
-- no loading row is shown and the existing list is not cleared;
-- an HTTP failure or a network rejection is ignored (the current list is preserved);
-- the unread badge/list are only updated from a successful response.
-
-### 6.5 Pagination and server-returned page synchronization (OHB2-08-08)
-
-- "المزيد" requests `nextPage(state.inboxPage, true)` and is blocked when
-  `state.inboxHasMore` is false or a request is in flight.
-- The success path sets `state.inboxPage = data.page` (only when it is a valid
-  `number >= 0`) and `state.inboxHasMore = !!data.has_more`.
-- If the server falls back to page 0 (out-of-range request), the client adopts the
-  returned page, so it will not request a non-existent page and cannot loop.
-
-### 6.6 R5-01 last-successfully-loaded-page invariant
-
-> **Invariant:** `state.inboxPage` is the **last successfully loaded page**, and it is
-> written **only** on the `loadInbox` success path, from the server-returned
-> `data.page`.
-
-Consequences (all verified against the source):
-- "المزيد" never advances `inboxPage` itself; it only computes the next target. So a
-  failed page request (HTTP error or network rejection) leaves the baseline
-  unchanged and the next click re-requests the **same** page instead of skipping it.
-- Page-zero entry points (tab open, refresh button, `markAllRead`) no longer
-  pre-assign `inboxPage = 0`; the baseline becomes 0 only when a page-0 load
-  succeeds.
-- `state.inboxHasMore` and `state.inboxPage` are written only on success, so a failed
-  request cannot corrupt them.
-
-### 6.7 Failed HTTP/network request retry behavior
-
-- **Failed "المزيد" (page N > 0)**: rows and ids are preserved, `inboxHasMore`
-  stays, and the next click retries page N.
-- **Failed page-0 refresh / tab open**: existing rows and the previous baseline are
-  preserved; the next pagination request is computed from the last successful page.
-- **Failed silent refresh**: ignored entirely (no flash, no clear).
-
----
-
-## 7. Operations and troubleshooting
+## 5. Operations and troubleshooting
 
 All checks below are **read-only** unless stated. Use the DB path from your config
 (`DB_PATH`). Commands use the `sqlite3` CLI; substitute the real path.
 
-### 7.1 Diagnose pending notifications
+### 5.1 Diagnose pending notifications
 
 ```sql
 -- Pending inbox events (undelivered), oldest first
@@ -649,7 +451,7 @@ Interpretation:
 - `pending` with `delivery_attempts >= 5` and no `next_retry_at` ⇒ about to be marked
   `failed` by the recovery sweep.
 
-### 7.2 RetryAfter behavior
+### 5.2 RetryAfter behavior
 
 ```sql
 SELECT conversation_id, not_before FROM notifier_retry_not_before ORDER BY not_before;
@@ -660,14 +462,14 @@ handling; no action needed. A stale/expired row is cleared automatically on the 
 cycle. **[recommendation]** If many rows persist far in the future, check the bot's
 Telegram rate limits and whether more than one bot instance is sending.
 
-### 7.3 Failed inbox events
+### 5.3 Failed inbox events
 
 `delivery_status='failed'` means the event was discovered and stored, and delivery
 was attempted `INBOX_DELIVERY_MAX_ATTEMPTS` (5) times without success. The event
 remains visible in the inbox so the user still sees it. There is **no automatic
 re-send** after `failed`; recovery only re-attempts `pending` rows.
 
-### 7.4 Unwatch reconciliation
+### 5.4 Unwatch reconciliation
 
 - `reconcile_pending_delivery` / `remove_watched` / `remove_watched_completing` /
   `remove_watched_if_seq` complete any pending delivery **atomically** with the
@@ -683,97 +485,13 @@ re-send** after `failed`; recovery only re-attempts `pending` rows.
   marker first, so it does not re-send a notification already delivered in the
   previous lifecycle.
 
-### 7.5 Common API / frontend errors (HISTORICAL — removed surface)
+## 6. Verification
 
-> These symptoms belong to the removed Mini App HTTP API/frontend. The bot-only equivalents are
-> in `docs/OPERATIONS_RUNBOOK.md` §9.
+Current gate: `pytest -q`, `pyflakes bot/ automation/ tools/ main.py tests/`, and
+`git diff --check`. The authoritative commands and coverage ratchet are in
+`docs/REGRESSION_GATE.md`.
 
-
-| Symptom | Likely cause | Where to look |
-| --- | --- | --- |
-| `401 unauthenticated` | missing/expired session cookie | re-auth via Telegram WebApp initData |
-| `403 forbidden` | user not in `allowed_telegram_ids` | `config.allowed_telegram_ids` |
-| `403 bad_origin` | state-changing call without a valid Origin | reverse-proxy / host configuration |
-| `400 bad_request` | malformed `page` or invalid item id | request payload |
-| `404` on read | item id does not exist | inbox retention may have pruned it (only if read) |
-| Empty inbox but notifications expected | DB unavailable (empty page returned) | DB path/permissions |
-| List shows a delivery pill `بيتسلّم…` | event still `pending` | §7.1 |
-
-### 7.6 Relevant logs and safe operational checks
-
-Log messages are emitted by the `bot.watcher` and `bot.notifier` loggers (Arabic
-text, exception **type names only** — never exception text, to avoid leaking
-secrets). Useful greps:
-
-- `"خطأ في دورة المراقب"` / `"خطأ في دورة المُبلّغ"` — a cycle raised; check traceback.
-- `"تعذّر جلب أحداث الصندوق المعلّقة"` — recovery query failed.
-- `"تليجرام طلب انتظار ... (429)"` — RetryAfter scheduling.
-- `"فشل إشعار المحادثة ... المحاولة n/5"` — delivery failure counting toward budget.
-- `"استسلمنا من إشعار المحادثة ..."` — budget exhausted.
-- `"تعذّر تسجيل علامة تسليم إشعار ..."` — the write-ahead marker failed; possible
-  re-send after restart (ambiguity window).
-
-Safe (read-only) checks: `PRAGMA quick_check;` / `PRAGMA integrity_check;` (see
-`Database.quick_check` / `integrity_check`), and `SELECT COUNT(*)` queries above.
-Startup runs `run_startup_maintenance` (quick_check + optimize + checkpoint), which
-is safe and non-destructive.
-
-**[recommendation]** Do not manually `UPDATE`/`DELETE` inbox rows to "fix" delivery
-state unless you fully understand the invariants (especially the partial unique index
-and the claim lease); manual edits can create states the recovery sweep does not
-expect.
-
----
-
-## 8. Verification
-
-> **HISTORICAL counts (OHB2-REMOVE-MINI-APP).** The frontend suite (`tests/frontend/`) and the
-> Mini App Python suites were deleted with the feature. The numbers below are the record of the
-> run that produced this document, not a description of the current suite. For the current
-> gate see `docs/REGRESSION_GATE.md`.
-
-Documentation checks and the regression gate (run from the repository root):
-
-```bash
-# Python unit/integration tests
-pytest -q
-
-# Lint (imports/undefined names)
-pyflakes bot/ main.py tests/
-
-# Whitespace/conflict check
-git diff --check
-```
-
-Coverage snapshot at the earlier `7b6ec25` baseline (historical; superseded by the
-release branch `release/ohb2-20261101`). Current release-branch gate: pytest
-**1222 pass**, frontend **122 pass / 0 fail**, pyflakes clean, `git diff --check`
-clean (verified 2026-11-02):
-
-| Suite | Count | Notes |
-| --- | --- | --- |
-| `tests/frontend/inbox.test.js` | 18 | pure `inbox.js` helpers |
-| `tests/frontend/inbox_watch.test.js` | 55 | A–E lifecycle + F (pagination) + G (visibility) + H (R5-01 retry) |
-| `tests/frontend/ops.test.js` | 12 | operation-id lifecycle (shared) |
-| **frontend total** | **85 pass / 0 fail** | deterministic |
-| **pytest total** | **884 pass** | includes notification/inbox suites below |
-
-Notification-relevant Python suites **still present**:
-`tests/test_notifier.py`, `tests/test_watcher.py`, `tests/test_u01_watcher.py`,
-`tests/test_notifications_controls.py`, `tests/test_notifications_pref.py`,
-`tests/test_batch3r_fix.py`, `tests/test_batch3r_fix2.py`,
-`tests/test_batch3r_fix2_f1.py`, `tests/test_batch3r_fix2_n1n2.py`,
-`tests/test_batch3r_retention.py`, plus inbox/index coverage in `tests/test_db.py`.
-
-**Removed with the feature (historical record):** the Mini App suites
-`tests/test_miniapp_inbox.py`, `tests/test_miniapp_inbox_manage.py`, `tests/test_miniapp_api.py`,
-`tests/test_miniapp_features.py`, and every `tests/frontend/*.test.js` file (including the
-A–H sections of `inbox_watch.test.js` and the F/A/D sections of `inbox_manage.test.js`).
-The counts quoted above describe the run that produced this document, not the current suite.
-
----
-
-## 9. Limitations and unresolved edge cases
+## 7. Limitations and unresolved edge cases
 
 - **No exactly-once Telegram delivery.** The ambiguity window in §4.5 is irreducible
   without a Telegram idempotency key. Expect possible duplicate sends after a crash
