@@ -392,6 +392,10 @@ def test_handler_deleted_target_uses_atomic_cleanup(monkeypatch):
         def remote_deletion_state(self, conversation_id):
             return self.REMOTE_CONFIRMED
 
+        def blocking_unresolved_attachment_batches(self, telegram_id, conversation_ids):
+            # OHB2-DEF001: فحص الإرسال بيسأل عن نيّات مرفقات غير محسومة قبل فحص الحذف.
+            return []
+
         def clear_unavailable_selection(self, telegram_id, conversation_id):
             self.cleared.append((telegram_id, conversation_id))
 

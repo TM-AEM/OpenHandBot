@@ -271,8 +271,9 @@ def test_terminal_associated_text_fails_closed_end_to_end(tmp_path, monkeypatch)
     _no_remote(a)
 
 
-def test_terminal_other_conversation_still_blocks_n2(tmp_path, monkeypatch):
-    # N-2: دفعة نهائية لمحادثة أخرى ⇒ النصّ غير المُثبَت يُرفض (لا استبدال محادثة).
+def test_terminal_other_conversation_does_not_block_unrelated_text(tmp_path, monkeypatch):
+    # OHB2-DEF001-FINAL (يستبدل N-2 للمحادثات غير المرتبطة): دفعة نهائية في B ما بتحجبش نصّ A،
+    # والنصّ بيروح لـA بس (مفيش استبدال محادثة ولا لمس للدفعة القديمة).
     a = _harness(tmp_path, monkeypatch, _client())
     a.route(CID_A)
     a.mkbatch(cid=CID_B, t0=_live_t0(), batch_id="old", status=ATTACHMENT_BATCH_EXPIRED)
@@ -280,8 +281,8 @@ def test_terminal_other_conversation_still_blocks_n2(tmp_path, monkeypatch):
     a.process(U_ID + 2, "برومت")
     a.h.deliver_pending()
 
-    assert a.db.update_outcome(U_ID + 2) == uo.REJECTED_INELIGIBLE
-    _no_remote(a)
+    assert a.h.client.sends == [(CID_A, "برومت")]
+    assert a.batch("old").status == ATTACHMENT_BATCH_EXPIRED
 
 
 # ============================================================================
@@ -292,12 +293,12 @@ def test_new_message_other_conversation_while_terminal_exists(tmp_path, monkeypa
     a.route(CID_A)
     a.mkbatch(cid=CID_B, t0=_live_t0(), batch_id="t", status=ATTACHMENT_BATCH_DELIVERED)
 
-    # نصّ في المحادثة A مع route إلى A، لكن دفعة نهائية (B) قائمة ⇒ فشل مغلق (D-34).
+    # OHB2-DEF001-FINAL: نصّ A مع دفعة نهائية في B ⇒ يتبعت لـA (مفيش سقوط لمحادثة B).
     a.process(U_ID + 3, "برومت في A")
     a.h.deliver_pending()
 
-    assert a.db.update_outcome(U_ID + 3) == uo.REJECTED_INELIGIBLE
-    _no_remote(a)
+    assert a.h.client.sends == [(CID_A, "برومت في A")]
+    assert all(cid != CID_B for cid, _ in a.h.client.sends)
 
 
 # ============================================================================

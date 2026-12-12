@@ -38,6 +38,7 @@ from .refresh import IssuedRef, view_fingerprint
 # OHB2-SW03: سياسة إعادة المحاولة **المشتركة** معرّفة في طبقة القاعدة (مصدر واحد)، وبنعيد
 # تصديرها بأسماء الوحدة دي عشان التوافق الخلفي مع الاستدعاءات/الاختبارات القائمة.
 from .db import (
+    ATTACHMENT_BLOCKING_SELECTION_KINDS,
     DEDUPE_RETRY_DELAYS as _DEDUPE_RETRY_DELAYS,
     AttachmentRoutingState,
     AttachmentSelectionPending,
@@ -1228,7 +1229,7 @@ HELP_TEXT = (
     "/notifications — ضبط الإشعارات الاستباقية\n"
     "/attachments — حالة دفعات المرفقات\n"
     "/attachments_clear — إخلاء دفعة expired/rejected صراحةً\n"
-    "/attachments_cancel — إلغاء دفعة pending واحدة (يتطلب confirm)\n"
+    "/attachments_cancel — إلغاء دفعة pending أو intent_recorded واحدة (يتطلب confirm)\n"
     "\n"
     "صيانة الصندوق (للمالك):\n"
     "/outbox — السجلات المعلّقة\n"
@@ -3335,6 +3336,26 @@ async def handle_unmatched_update(
         )
 
 
+def _text_target_conversation_ids(db, telegram_id: int) -> frozenset[str]:
+    """OHB2-DEF001: المحادثات **الموجودة** اللي النصّ العادي ممكن يتبعت لها فعلًا (مجموعة أوسع آمنة).
+
+    نفس مصادر الهدف اللي بيستخدمها `handle_text` للإرسال: المحادثة المحفوظة في حالة `reply`
+    و`last_accessed` (الهدف الافتراضي، وهو كمان بديل `reply` المنتهية). `newchat`/`reposearch`
+    ما بتبعتش لمحادثة موجودة أصلًا ⇒ مجموعة فاضية. مفيش استنتاج من الأحدث/الطوابع/النص؛ ولو
+    فيه شك بنوسّع المجموعة (الحجب أوسع) بدل ما نضيّقها.
+    """
+    pending, kind, _title, _awaiting_at = db.awaiting_state(telegram_id)
+    if kind in ATTACHMENT_BLOCKING_SELECTION_KINDS:
+        return frozenset()
+    targets: set[str] = set()
+    if kind == "reply" and pending:
+        targets.add(pending)
+    last_target = db.get_last_accessed_conversation(telegram_id)
+    if last_target:
+        targets.add(last_target)
+    return frozenset(targets)
+
+
 async def _handle_accompanying_text(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> bool:
@@ -3378,6 +3399,8 @@ async def _handle_accompanying_text(
         now_iso=now_iso,
         chat_id=getattr(update.effective_chat, "id", None),
         message_id=getattr(message, "message_id", None),
+        # OHB2-DEF001: دفعة غير محسومة تحجب النصّ الموجَّه لمحادثتها فقط، مش المالك كله.
+        target_conversation_ids=_text_target_conversation_ids(db, telegram_id),
     )
     state = routing.state
 
@@ -3420,8 +3443,8 @@ async def _handle_accompanying_text(
         return True
 
     if state is AttachmentRoutingState.CANCELLED:
-        # OHB2-WP01 Stage 1: الإلغاء الصريح لدفعة `pending` لا يحجب البرومت العادي؛
-        # لا توجد هوية رسالة مرتبطة (Stage 1 لا يلغي `intent_recorded`).
+        # الإلغاء الصريح (`pending` أو `intent_recorded` — OHB2-DEF001-FINAL) لا يحجب
+        # البرومت العادي؛ تكرار تسليم نصّ النيّة الملغاة بيرجع TERMINAL_ASSOCIATED قبل هنا.
         return False
 
     # state is AttachmentRoutingState.LIVE — دفعة حيّة واحدة بالضبط.
@@ -3656,7 +3679,7 @@ async def attachments_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             f"• {batch.batch_id} | الحالة: {batch.status} | المحادثة: {batch.conversation_id}"
         )
     lines.append("للإخلاء الصريح لدفعة expired/rejected: /attachments_clear <batch_id> confirm")
-    lines.append("لإلغاء دفعة pending واحدة: /attachments_cancel <batch_id> confirm")
+    lines.append("لإلغاء دفعة pending أو intent_recorded واحدة: /attachments_cancel <batch_id> confirm")
     await update.message.reply_text("\n".join(lines))
     mark_explicitly_ignored(update, context)
 
@@ -3720,7 +3743,7 @@ async def attachments_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if len(args) != 2 or args[1].strip().lower() != "confirm":
         await update.message.reply_text(
             "الاستخدام: /attachments_cancel <batch_id> confirm\n"
-            "الإلغاء مسموح فقط لدفعة pending."
+            "الإلغاء مسموح فقط لدفعة pending أو intent_recorded."
         )
         mark_explicitly_ignored(update, context)
         return
@@ -3746,7 +3769,7 @@ async def attachments_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE)
         "cancelled": "اتلغت معالجة الدفعة. الملفات والبيانات محفوظة محليًا ومش هتتحذف تلقائيًا.",
         "already_cancelled": "الدفعة دي ملغاة بالفعل؛ مفيش تغيير.",
         "not_found": "مفيش دفعة بالمعرّف ده لهذا المالك.",
-        "not_eligible": "الإلغاء مسموح فقط لدفعة pending.",
+        "not_eligible": "الإلغاء مسموح فقط لدفعة pending أو intent_recorded.",
         "duplicate": "التحديث ده اتعالج قبل كده؛ مفيش تغيير.",
     }
     await update.message.reply_text(messages.get(result, "تعذّر إلغاء الدفعة."))
@@ -3776,6 +3799,24 @@ async def _send_prompt(
         return
     db = context.bot_data["db"]
     chat_id = update.effective_chat.id
+    # OHB2-DEF001: فحص **عند الإرسال** على المحادثة الفعلية المستلمة للنصّ (مش المجموعة
+    # الأوسع اللي استخدمها التصنيف المبكّر) ⇒ نيّة غير محسومة لنفس المحادثة ما تتجاوزش
+    # لو الهدف اتغيّر بين التصنيف والإرسال. أي عطل قاعدة ⇒ فشل مسجَّل غير مؤهّل (fail-closed).
+    try:
+        target_blocked = bool(
+            db.blocking_unresolved_attachment_batches(
+                update.effective_user.id, {conversation_id}
+            )
+        )
+    except Exception as exc:  # noqa: BLE001 — تعذّر الفحص ⇒ لا إرسال، فشل مسجَّل
+        record_update_failure(update, context, exc)
+        raise
+    if target_blocked:
+        await _reject_accompanying_text(
+            update, context, ATTACHMENT_TEXT_UNRESOLVED_TEXT,
+            reason="unresolved_batch_target",
+        )
+        return
     # F-1: الشات المتشاهد ممنوع من أي تفاعل — نرفض **قبل** تسجيل أي برومت. مسار البوت
     # ده بينادي `reengage=True` (من غير client_ref)، واللي طبقة القاعدة بتعتبره إعادة
     # تفاعل صريح (بيشيل الشاهد). فلو الشات اتحذف محليًا بعد ما التوجيه اتفتح (سباق)،

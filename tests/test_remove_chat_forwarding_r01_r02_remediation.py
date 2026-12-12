@@ -171,11 +171,11 @@ def test_service_rejects_pending_selection_before_any_batch_write(tmp_path):
 
 # ------------------------------------------------------- R-01 accompanying text
 @pytest.mark.parametrize(
-    ("kind", "conversation_id"),
-    [("newchat", None), ("reposearch", "")],
+    ("kind", "conversation_id", "expected_reply"),
+    [("newchat", None, "جاري بدء شات جديد"), ("reposearch", "", "اختار مستودع")],
 )
 def test_pending_selection_accompanying_text_does_not_use_old_batch(
-    tmp_path, monkeypatch, kind, conversation_id
+    tmp_path, monkeypatch, kind, conversation_id, expected_reply
 ):
     harness = _harness(tmp_path, monkeypatch)
     db = harness.db
@@ -186,9 +186,11 @@ def test_pending_selection_accompanying_text_does_not_use_old_batch(
 
     harness.process(_text_update(harness, "نص للشات القديم", 99007))
 
+    # OHB2-DEF001-FINAL: النصّ ما بيتحوّلش لنيّة الدفعة القديمة (الثابتة الأصلية)، لكنه كمان
+    # مش محجوب: بيكمّل مسار الاختيار المعلّق (شات جديد/بحث مستودع) اللي المستخدم بدأه.
     assert db.get_attachment_batch(batch_id).intent_text is None
-    assert "اختار شات" in harness.replies[-1]
-    assert db.update_outcome(99007) == uo.EXPLICITLY_IGNORED
+    assert db.get_attachment_batch(batch_id).status == "pending"
+    assert expected_reply in harness.replies[-1]
 
 
 # ---------------------------------------------------------------- R-02 races

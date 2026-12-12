@@ -1,3 +1,15 @@
+# PROGRESS — OHB2-DEF001-FINAL (2026-12-12)
+
+## Goal
+إلغاء الحجب العابر للمحادثات لكل حالات المرفقات + مسار تعافٍ آمن ومُدقَّق.
+
+## Status
+`PARTIAL` — الكود/الاختبارات/التوثيق تمّت (4196 passed, 1 skipped). المتبقّي: لا تعافي لـ`dispatching`/`uncertain` قبل Stage B؛
+CI والـNode (لا `tests/frontend`) لم تُشغَّل. فرع محلي `agent/ohb2-def001`؛ لا commit/push.
+القرارات المُستبدَلة: `docs/decisions/OHB2-DEF001-FINAL-CONVERSATION-SCOPE-AMENDMENT.md`.
+
+---
+
 # PROGRESS — OHB2-AUTOMATIC-CONVERSATION-REFRESH-AND-REMOVE-REFRESH-BUTTON (2026-11-24)
 
 ## Goal

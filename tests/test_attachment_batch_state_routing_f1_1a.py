@@ -248,8 +248,12 @@ def test_unresolved_state_blocks_ordinary_prompt(tmp_path, monkeypatch, status):
     _no_remote(a)
 
 
-def test_unresolved_in_other_conversation_still_blocks(tmp_path, monkeypatch):
-    # دفعة غير محسومة في محادثة أخرى لنفس المستخدم ⇒ **تحجب** (لا توجيه صامت لمحادثة أخرى).
+def test_unresolved_without_identity_evidence_in_other_conversation_still_blocks(
+    tmp_path, monkeypatch
+):
+    # دفعة غير محسومة في محادثة أخرى **بلا دليل هوية رسالة** ⇒ الارتباط غير موثوق ⇒ **تحجب**
+    # على نطاق المالك (fail-closed). OHB2-DEF001: مع دليل هوية متطابق، الدفعة بتحجب محادثتها بس —
+    # شوف `tests/test_ohb2_def001_conversation_scoped_unresolved.py`.
     a = _harness(tmp_path, monkeypatch, _client())
     a.route(CID_A)  # route لمحادثة مختلفة عن الدفعة
     a.mkbatch(cid=CID_B, t0=_live_t0(), batch_id="b1", status=ATTACHMENT_BATCH_INTENT_RECORDED)
@@ -324,9 +328,9 @@ def test_terminal_state_blocks_unproven_new_prompt(tmp_path, monkeypatch, status
     assert a.batch("b1").status == status  # الدفعة النهائية ما اتلمستش
 
 
-def test_terminal_batch_other_conversation_blocks_new_text(tmp_path, monkeypatch):
-    # OHB2-P0-A3/D-34 (N-2): دفعة نهائية لمحادثة **أخرى** ⇒ النصّ غير المُثبَت الارتباط بها
-    # يُرفض (لا إحياء/لا تحويل/لا استبدال محادثة). سلوك الحجب عبر المحادثات **مُعتمد ومُفصَح عنه**.
+def test_terminal_batch_other_conversation_does_not_block_unrelated_text(tmp_path, monkeypatch):
+    # OHB2-DEF001-FINAL (يستبدل D-34/N-2 للمحادثات غير المرتبطة): دفعة نهائية لمحادثة **أخرى**
+    # ما بتحجبش نصّ محادثة A؛ النصّ بيروح لـA (الهدف المختار) والدفعة القديمة ما اتلمستش.
     a = _harness(tmp_path, monkeypatch, _client())
     a.route(CID_A)
     a.mkbatch(cid=CID_B, t0=_live_t0(), batch_id="old", status=ATTACHMENT_BATCH_EXPIRED)
@@ -334,10 +338,23 @@ def test_terminal_batch_other_conversation_blocks_new_text(tmp_path, monkeypatch
     a.process(U_F1 + 11, "برومت")
     a.h.deliver_pending()
 
-    assert a.db.update_outcome(U_F1 + 11) == uo.REJECTED_INELIGIBLE
+    assert a.db.update_outcome(U_F1 + 11) != uo.REJECTED_INELIGIBLE
+    assert a.h.client.sends == [(CID_A, "برومت")]
+    assert a.batch("old").status == ATTACHMENT_BATCH_EXPIRED
+
+
+def test_terminal_batch_same_conversation_still_blocks_text(tmp_path, monkeypatch):
+    # نفس المحادثة: الحجب باقي (D-34) لحد clearance صريح.
+    a = _harness(tmp_path, monkeypatch, _client())
+    a.route(CID_B)
+    a.mkbatch(cid=CID_B, t0=_live_t0(), batch_id="old", status=ATTACHMENT_BATCH_EXPIRED)
+
+    a.process(U_F1 + 111, "برومت")
+    a.h.deliver_pending()
+
+    assert a.db.update_outcome(U_F1 + 111) == uo.REJECTED_INELIGIBLE
     assert a.h.client.sends == []
     assert a.db.count_outbox() == 0
-    assert a.batch("old").status == ATTACHMENT_BATCH_EXPIRED
 
 
 def test_delivered_batch_text_is_not_replayed(tmp_path, monkeypatch):

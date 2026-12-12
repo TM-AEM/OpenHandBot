@@ -200,7 +200,9 @@ def test_ineligible_text_is_rejected_with_durable_outcome(tmp_path, monkeypatch,
 # ============================================================================
 # 3) الغموض ⇒ فشل مغلق (D-29)
 # ============================================================================
-def test_more_than_one_live_batch_is_fail_closed(tmp_path, monkeypatch):
+def test_live_batches_in_different_conversations_are_independent(tmp_path, monkeypatch):
+    # OHB2-DEF001-FINAL (يستبدل D-29 B1 عبر المحادثات): دفعة حيّة في B ما بتخلّيش نصّ A
+    # غامض؛ النصّ بيبقى نيّة دفعة A (المحادثة المختارة) ودفعة B بتفضل حيّة بلا لمس.
     a = _harness(tmp_path, monkeypatch, _client())
     a.route(CID_A)
     a.mkbatch(cid=CID_A, t0=_live_t0(), batch_id="b1")
@@ -208,11 +210,11 @@ def test_more_than_one_live_batch_is_fail_closed(tmp_path, monkeypatch):
 
     a.process(U_A3 + 20, "نصّ")
 
-    assert a.db.update_outcome(U_A3 + 20) == uo.REJECTED_INELIGIBLE
-    assert a.batch("b1").status == ATTACHMENT_BATCH_PENDING
+    assert a.db.update_outcome(U_A3 + 20) == uo.DURABLE_INTENT_RECORDED
+    assert a.batch("b1").intent_text == "نصّ"
     assert a.batch("b2").status == ATTACHMENT_BATCH_PENDING
-    assert a.batch("b1").intent_text is None and a.batch("b2").intent_text is None
-    assert a.replies == [h_mod.ATTACHMENT_TEXT_AMBIGUOUS_TEXT]
+    assert a.batch("b2").intent_text is None
+    assert a.db.count_outbox() == 0
 
 
 def test_two_live_batches_same_conversation_is_fail_closed(tmp_path, monkeypatch):
@@ -228,15 +230,19 @@ def test_two_live_batches_same_conversation_is_fail_closed(tmp_path, monkeypatch
     assert a.batch("b2").status == ATTACHMENT_BATCH_PENDING
 
 
-def test_live_batch_for_other_conversation_is_fail_closed(tmp_path, monkeypatch):
+def test_live_batch_for_other_conversation_does_not_block_or_capture_text(tmp_path, monkeypatch):
+    # OHB2-DEF001-FINAL: route لمحادثة B ودفعة حيّة في A ⇒ النصّ برومت عادي لـB؛ ما يتحوّلش
+    # لنيّة دفعة A (لا توجيه عابر) ودفعة A بتفضل pending.
     a = _harness(tmp_path, monkeypatch, _client())
-    a.route(CID_B)  # route لمحادثة مختلفة عن دفعة النصّ
+    a.route(CID_B)
     a.mkbatch(cid=CID_A, t0=_live_t0(), batch_id="b1")
 
     a.process(U_A3 + 21, "نصّ")
+    a.h.deliver_pending()
 
-    assert a.db.update_outcome(U_A3 + 21) == uo.REJECTED_INELIGIBLE
+    assert a.h.client.sends == [(CID_B, "نصّ")]
     assert a.batch("b1").status == ATTACHMENT_BATCH_PENDING
+    assert a.batch("b1").intent_text is None
 
 
 def test_live_batch_without_route_is_fail_closed(tmp_path, monkeypatch):
@@ -244,9 +250,13 @@ def test_live_batch_without_route_is_fail_closed(tmp_path, monkeypatch):
     a.mkbatch(cid=CID_A, t0=_live_t0(), batch_id="b1")  # بلا set_awaiting
 
     a.process(U_A3 + 22, "نصّ")
+    a.h.deliver_pending()
 
-    assert a.db.update_outcome(U_A3 + 22) == uo.REJECTED_INELIGIBLE
+    # بلا route ⇒ مفيش هدف: ما يتحوّلش لنيّة دفعة A ولا يتبعت لأي محادثة (fail-closed).
     assert a.batch("b1").status == ATTACHMENT_BATCH_PENDING
+    assert a.batch("b1").intent_text is None
+    assert a.db.count_outbox() == 0
+    assert a.h.client.sends == []
 
 
 # ============================================================================

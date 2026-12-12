@@ -9,6 +9,7 @@ import secrets
 import sqlite3
 import time
 import uuid
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -469,6 +470,14 @@ ATTACHMENT_BATCH_CLEARABLE_STATUSES = frozenset(
 # Durable, per-batch clearance marker stored in the existing settings table. Keeping the
 # marker outside attachment_message_identity preserves D-35 identity evidence untouched.
 ATTACHMENT_TERMINAL_CLEARANCE_KEY_PREFIX = "attachment_terminal_clearance:"
+
+# OHB2-DEF001: إلغاء صريح لدفعة محلية بالكامل (`pending`/`intent_recorded`). `dispatching`/`uncertain`
+# مستبعدتان: نتيجة الإرسال البعيد مجهولة فلا يُمحى أثرها. الإلغاء لا يحذف نيّة/هوية/بايتات.
+ATTACHMENT_BATCH_CANCELLABLE_STATUSES = frozenset(
+    {ATTACHMENT_BATCH_PENDING, ATTACHMENT_BATCH_INTENT_RECORDED}
+)
+# أثر تدقيق دائم لكل إلغاء، في جدول `settings` الموجود (بلا مخطّط جديد).
+ATTACHMENT_CANCELLATION_AUDIT_KEY_PREFIX = "attachment_cancellation_audit:"
 
 
 class AttachmentBatchIntegrityError(RuntimeError):
@@ -2650,14 +2659,13 @@ class Database:
                     )
                 conn.commit()
                 return "already_cancelled"
-            if status != ATTACHMENT_BATCH_PENDING:
+            if status not in ATTACHMENT_BATCH_CANCELLABLE_STATUSES:
                 conn.rollback()
                 return "not_eligible"
             cur = conn.execute(
                 "UPDATE attachment_batches SET status=?, updated_at=? "
                 "WHERE batch_id=? AND telegram_id=? AND status=?",
-                (ATTACHMENT_BATCH_CANCELLED, now, batch_id, int(telegram_id),
-                 ATTACHMENT_BATCH_PENDING),
+                (ATTACHMENT_BATCH_CANCELLED, now, batch_id, int(telegram_id), status),
             )
             if cur.rowcount != 1:
                 # Lost a race between the ownership read and the CAS. Re-read once
@@ -2676,6 +2684,16 @@ class Database:
                     return "already_cancelled"
                 conn.rollback()
                 return "not_eligible"
+            # OHB2-DEF001: أثر تدقيق دائم في نفس المعاملة (مين/إمتى/الحالة السابقة). النيّة
+            # ودليل الهوية والبايتات بتفضل كما هي؛ `cancelled` مش قابلة للكنس.
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES(?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (
+                    f"{ATTACHMENT_CANCELLATION_AUDIT_KEY_PREFIX}{batch_id}",
+                    f"{int(telegram_id)}|{now}|{status}->{ATTACHMENT_BATCH_CANCELLED}",
+                ),
+            )
             if update_id is not None:
                 self.mark_update_outcome(
                     update_id, now, update_outcomes.DURABLE_COMPLETED, commit=False
@@ -2712,8 +2730,25 @@ class Database:
                 live.append(batch)
         return live
 
+    @staticmethod
+    def _conversation_in_scope(conversation_id, targets: frozenset[str] | None) -> bool:
+        """OHB2-DEF001-FINAL: هل دفعة محادثتها `conversation_id` ذات صلة بنصّ هدفه `targets`؟
+
+        `targets=None` ⇒ نطاق المالك كله (من لا يعرف الهدف). `conversation_id` فارغ/غير نصّي ⇒
+        ارتباط غير موثوق ⇒ `True` (fail-closed للعملية دي، من غير استنتاج محادثة).
+        """
+        if targets is None:
+            return True
+        if not isinstance(conversation_id, str) or not conversation_id.strip():
+            return True
+        return conversation_id in targets
+
     def has_expired_pending_attachment_batch(
-        self, telegram_id: int, *, now_iso: str
+        self,
+        telegram_id: int,
+        *,
+        now_iso: str,
+        conversation_ids: Collection[str] | None = None,
     ) -> bool:
         """هل فيه دفعة `pending` **مش حيّة** (`T0 + 15د <= now`، أو `T0` غير صالح) للمستخدم؟
 
@@ -2722,10 +2757,16 @@ class Database:
         «مش حيّة» هنا كمان، عشان النصّ مايتسرّبش لمسار البرومت العادي بسبب ختم تالف.
         قراءة فقط؛ ما بتحوّلش حالة أي دفعة (الوسم `expired` سلوك A4/مسارات أخرى).
         """
-        rows = self._conn.execute(
-            "SELECT t0 FROM attachment_batches WHERE telegram_id=? AND status=?",
-            (int(telegram_id), ATTACHMENT_BATCH_PENDING),
-        ).fetchall()
+        targets = None if conversation_ids is None else frozenset(conversation_ids)
+        rows = [
+            row
+            for row in self._conn.execute(
+                "SELECT t0, conversation_id FROM attachment_batches "
+                "WHERE telegram_id=? AND status=?",
+                (int(telegram_id), ATTACHMENT_BATCH_PENDING),
+            ).fetchall()
+            if self._conversation_in_scope(row["conversation_id"], targets)
+        ]
         if not rows:
             return False  # مفيش دفعة معلّقة أصلًا ⇒ مفيش رفض (المسار العادي كما هو)
         now_dt = _parse_iso(now_iso)
@@ -2752,6 +2793,51 @@ class Database:
             (int(telegram_id),),
         ).fetchall()
         return [self._row_to_attachment_batch(row) for row in rows]
+
+    def blocking_unresolved_attachment_batches(
+        self,
+        telegram_id: int,
+        conversation_ids: Collection[str] | None = None,
+    ) -> list[AttachmentBatch]:
+        """الدفعات غير المحسومة التي **تحجب** نصًّا هدفه `conversation_ids` (OHB2-DEF001).
+
+        `conversation_ids=None` ⇒ نطاق **المالك كله** (السلوك القديم، fail-closed) — لمن لا
+        يعرف هدف النصّ. غير ذلك، دفعة `intent_recorded` تحجب **فقط** لو محادثتها ضمن الهدف؛
+        دفعة في محادثة أخرى لا تحجب نصًّا لمحادثة غير مرتبطة بها (النيّة محلية متينة ومربوطة
+        بمحادثتها، ولا تُنقَل لمحادثة تانية أبدًا).
+
+        الحجب يبقى على نطاق المالك (fail-closed) في الحالات اللي الارتباط فيها مش قابل للإثبات:
+        - `dispatching`/`uncertain`: نتيجة إرسال بعيد مجهولة (مراحل B بلا منطق انتقال)، وقرار
+          D-32 ما فرّق بينها وبين `intent_recorded` ⇒ ما بنضيّقش نطاقها بلا قرار مالك.
+        - `conversation_id` فارغ/غير نصّي، أو دليل هوية الرسالة (`attachment_message_identity`)
+          مفقود أو يشير لمحادثة مختلفة عن الدفعة ⇒ ارتباط غير موثوق ⇒ ما نستنتجش المحادثة.
+
+        قراءة فقط؛ لا تحوّل ولا تحذف ولا تعيد كتابة أي دفعة أو دليل هوية.
+        """
+        unresolved = self.list_unresolved_attachment_batches(telegram_id)
+        if conversation_ids is None:
+            return unresolved
+        targets = frozenset(conversation_ids)
+        return [
+            batch
+            for batch in unresolved
+            if self._unresolved_batch_blocks_targets(telegram_id, batch, targets)
+        ]
+
+    def _unresolved_batch_blocks_targets(
+        self, telegram_id: int, batch: AttachmentBatch, targets: frozenset[str]
+    ) -> bool:
+        conversation_id = batch.conversation_id
+        if not isinstance(conversation_id, str) or not conversation_id.strip():
+            return True
+        rows = self._conn.execute(
+            "SELECT DISTINCT conversation_id FROM attachment_message_identity "
+            "WHERE telegram_id=? AND batch_id=?",
+            (int(telegram_id), batch.batch_id),
+        ).fetchall()
+        if {row["conversation_id"] for row in rows} != {conversation_id}:
+            return True
+        return conversation_id in targets
 
     def list_cancelled_attachment_batches(self, telegram_id: int) -> list[AttachmentBatch]:
         """الدفعات الملغاة صراحةً للمستخدم (Stage 1) — قراءة فقط.
@@ -3008,6 +3094,7 @@ class Database:
         now_iso: str,
         chat_id: int | None = None,
         message_id: int | None = None,
+        target_conversation_ids: Collection[str] | None = None,
     ) -> AttachmentRouting:
         """تصنيف **صريح** لحالة المرفقات عند حدّ توجيه النصّ (A3 — D-32/F1-1a/F1-1b).
 
@@ -3015,7 +3102,12 @@ class Database:
         نطاق كل الاستعلامات **بالمالك** (`telegram_id`) ⇒ عزل بين المستخدمين. الترتيب:
 
         1. **حالات غير محسومة** (`intent_recorded`/`dispatching`/`uncertain`) ⇒ `UNRESOLVED`
-           (تحجب؛ حتى لو لمحادثة أخرى).
+           (تحجب). **OHB2-DEF001:** لو `target_conversation_ids` معطاة، دفعة `intent_recorded`
+           ذات ارتباط موثوق بمحادثتها تحجب **فقط** النصّ الموجَّه لمحادثتها (انظر
+           `blocking_unresolved_attachment_batches`)؛ `None` ⇒ نطاق المالك كله كما كان.
+        **OHB2-DEF001-FINAL (يستبدل نطاق المالك في D-29/D-32/D-34-N2):** البنود 2–5 كمان
+        بتتقيّد بالمحادثات الهدف (`target_conversation_ids`) لما الارتباط موثوق؛ دليل هوية
+        الرسالة الواردة يفوز دائمًا (`TERMINAL_ASSOCIATED`) بغض النظر عن المحادثة.
         2. **أكثر من دفعة `pending` حيّة** ⇒ `MULTI_LIVE` (غموض ⇒ فشل مغلق).
         3. **دفعة `pending` حيّة واحدة** ⇒ `LIVE` (مسار النصّ المصاحب؛ يبقى ربط route/الملكية
            والتحقّق النهائي للمعالج).
@@ -3047,13 +3139,31 @@ class Database:
             raise AttachmentBatchIntegrityError(
                 "attachment batch with unknown/unsupported status for owner"
             )
-        unresolved = self.list_unresolved_attachment_batches(telegram_id)
+        unresolved = self.blocking_unresolved_attachment_batches(
+            telegram_id, target_conversation_ids
+        )
         if unresolved:
             return AttachmentRouting(
                 AttachmentRoutingState.UNRESOLVED,
                 unresolved_batches=tuple(unresolved),
             )
-        live = self.list_live_pending_attachment_batches(telegram_id, now_iso=now_iso)
+        # OHB2-DEF001-FINAL: دليل هوية الرسالة الواردة نفسها = ارتباط قاطع بدفعة قائمة (نيّة
+        # مسجّلة، حتى لو اتلغت لاحقًا) ⇒ فشل مغلق، ما تتحولش لبرومت عادي أبدًا.
+        identity = (
+            normalize_message_identity(telegram_id, chat_id, message_id)
+            if chat_id is not None and message_id is not None
+            else None
+        )
+        if identity is not None and self.message_identity_batch_id(*identity) is not None:
+            return AttachmentRouting(AttachmentRoutingState.TERMINAL_ASSOCIATED)
+        targets = None if target_conversation_ids is None else frozenset(target_conversation_ids)
+        live = [
+            batch
+            for batch in self.list_live_pending_attachment_batches(
+                telegram_id, now_iso=now_iso
+            )
+            if self._conversation_in_scope(batch.conversation_id, targets)
+        ]
         if len(live) > 1:
             return AttachmentRouting(
                 AttachmentRoutingState.MULTI_LIVE, live_batches=tuple(live)
@@ -3062,21 +3172,20 @@ class Database:
             return AttachmentRouting(
                 AttachmentRoutingState.LIVE, live_batches=(live[0],)
             )
-        if self.has_expired_pending_attachment_batch(telegram_id, now_iso=now_iso):
+        if self.has_expired_pending_attachment_batch(
+            telegram_id, now_iso=now_iso, conversation_ids=targets
+        ):
             return AttachmentRouting(AttachmentRoutingState.EXPIRED_PENDING)
-        terminal_batches = self.list_terminal_attachment_batches(telegram_id)
+        terminal_batches = [
+            batch
+            for batch in self.list_terminal_attachment_batches(telegram_id)
+            if self._conversation_in_scope(batch.conversation_id, targets)
+        ]
         if terminal_batches:
             # OHB2-P0-A3/D-34: دفعة نهائية في نطاق المالك ⇒ **فشل مغلق**، إلا في
             # OHB2-WP01/OD-01 Option C: دفعة `expired`/`rejected` عليها clearance صريح
             # للمالك. `delivered`/`failed` لا تُبرَّأ أبدًا. `TERMINAL_ASSOCIATED` يفوز
             # دائمًا حتى لو الدفعة مُبرَّأة، لأن دليل الهوية نفسه يمنع السقوط لمسار البرومت.
-            identity = (
-                normalize_message_identity(telegram_id, chat_id, message_id)
-                if chat_id is not None and message_id is not None
-                else None
-            )
-            if identity is not None and self.message_identity_batch_id(*identity) is not None:
-                return AttachmentRouting(AttachmentRoutingState.TERMINAL_ASSOCIATED)
             uncleared = [
                 batch
                 for batch in terminal_batches

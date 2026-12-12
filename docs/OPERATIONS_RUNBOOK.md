@@ -456,11 +456,17 @@ python -m pytest -q tests/test_watcher.py tests/test_u01_watcher.py
 
 ### أوامر البوت (للمالك فقط، أي مستخدم تاني بيتجاهل بصمت)
 
+**OHB2-DEF001-FINAL — نطاق الحجب:** أي دفعة مرفقات (بأي حالة) بتحجب النصّ الموجَّه لـ**محادثتها فقط**؛ نصّ محادثة تانية
+لنفس المالك بيشتغل عادي. ارتباط مفقود/متعارض ⇒ حجب على نطاق المالك (fail-closed). للتعافي: `/attachments_cancel <batch_id> confirm`
+لدفعة `pending` أو `intent_recorded` (بأثر تدقيق دائم، بلا حذف أدلة)، و`/attachments_clear` لـ`expired`/`rejected`.
+`dispatching`/`uncertain` غير قابلة للإلغاء (النتيجة البعيدة مجهولة) وتحجب محادثتها فقط. التفاصيل:
+`docs/decisions/OHB2-DEF001-FINAL-CONVERSATION-SCOPE-AMENDMENT.md`.
+
 | الأمر | الاستخدام |
 | --- | --- |
 | `/attachments` | عرض دفعات المرفقات للمالك (المعرّف، الحالة، المحادثة) — بدون نص أو مسار ملف |
 | `/attachments_clear <batch_id> confirm` | إخلاء صريح لدفعة `expired`/`rejected` **واحدة فقط**. لا يزيل حجب `delivered`/`failed`/`TERMINAL_ASSOCIATED`/`TERMINAL_UNPROVEN`، ولا يحذف ملفات أو صفوف |
-| `/attachments_cancel <batch_id> confirm` | إلغاء صريح لدفعة `pending` **واحدة فقط** (Stage 1). لا يحذف/ينقل أي ملف أو صف أو دليل هوية، ولا يمسح التوجيه؛ الدفعة الملغاة غير قابلة للكنس |
+| `/attachments_cancel <batch_id> confirm` | إلغاء صريح لدفعة `pending` أو `intent_recorded` **واحدة فقط** (بأثر تدقيق). لا يحذف/ينقل أي ملف أو صف أو دليل هوية، ولا يمسح التوجيه؛ الدفعة الملغاة غير قابلة للكنس |
 | `/outbox` | عرض محدود للسجلات **غير المنتهية** (prompt/creation): المعرّف، الحالة، المحاولات، آخر تحديث — **بدون نص البرومت** |
 | `/outbox_status <prompt:id \| creation:id>` | تفاصيل سجل واحد (الحالة، المحاولة، آخر خطأ، الطوابع الزمنية) |
 | `/outbox_discard <prompt:id \| creation:id> confirm` | تعليم سجل **غير نهائي** كـ `discarded` (نهائي). idempotent |

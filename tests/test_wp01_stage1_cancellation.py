@@ -172,7 +172,7 @@ def test_wrong_owner_and_unknown_id_do_not_change_anything(tmp_path):
 @pytest.mark.parametrize(
     "status",
     [
-        ATTACHMENT_BATCH_INTENT_RECORDED,
+        # OHB2-DEF001-FINAL: `intent_recorded` بقت قابلة للإلغاء الصريح (انظر اختبارات DEF001).
         "dispatching",
         "uncertain",
         ATTACHMENT_BATCH_DELIVERED,
@@ -627,7 +627,7 @@ def test_command_is_owner_scoped_and_does_not_leak(tmp_path):
 
 @pytest.mark.parametrize(
     "status",
-    [ATTACHMENT_BATCH_INTENT_RECORDED, ATTACHMENT_BATCH_EXPIRED, ATTACHMENT_BATCH_REJECTED],
+    [ATTACHMENT_BATCH_EXPIRED, ATTACHMENT_BATCH_REJECTED],
 )
 def test_command_rejects_ineligible_states(tmp_path, status):
     db = _db(tmp_path)

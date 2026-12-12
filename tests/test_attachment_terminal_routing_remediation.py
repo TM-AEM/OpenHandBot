@@ -331,25 +331,29 @@ def test_invalid_now_fails_closed(tmp_path, monkeypatch):
     _no_remote(a)
 
 
-def test_multiple_live_pending_block(tmp_path, monkeypatch):
+def test_multiple_live_pending_same_conversation_block(tmp_path, monkeypatch):
+    # غموض حقيقي: دفعتان حيّتان في **نفس** المحادثة المستلمة ⇒ فشل مغلق.
     a = _harness(tmp_path, monkeypatch, _client())
     a.route(CID_A)
     a.mkbatch(cid=CID_A, t0=_live_t0(), batch_id="b1")
-    a.mkbatch(cid=CID_B, t0=_live_t0(), batch_id="b2")
+    a.mkbatch(cid=CID_A, t0=_live_t0(), batch_id="b2")
 
     a.process(U + 24, "برومت")
     assert a.db.update_outcome(U + 24) == uo.REJECTED_INELIGIBLE
     _no_remote(a)
 
 
-def test_live_pending_other_conversation_route_mismatch(tmp_path, monkeypatch):
+def test_live_pending_other_conversation_does_not_capture_or_block(tmp_path, monkeypatch):
+    # OHB2-DEF001-FINAL: دفعة حيّة في B ومحادثة مختارة A ⇒ النصّ برومت A، مش نيّة دفعة B.
     a = _harness(tmp_path, monkeypatch, _client())
     a.route(CID_A)
     a.mkbatch(cid=CID_B, t0=_live_t0(), batch_id="b1")
 
     a.process(U + 25, "برومت")
-    assert a.db.update_outcome(U + 25) == uo.REJECTED_INELIGIBLE
-    _no_remote(a)
+    a.h.deliver_pending()
+
+    assert a.h.client.sends == [(CID_A, "برومت")]
+    assert a.db.get_attachment_batch("b1").intent_text is None
 
 
 # ============================================================================
@@ -388,8 +392,10 @@ def test_f1_delivered_duplicate_text_must_not_be_replayed(tmp_path, monkeypatch)
     assert a.db.count_outbox() == 0
 
 
-def test_f1_terminal_other_conversation_must_not_auto_route(tmp_path, monkeypatch):
-    # دفعة نهائية لمحادثة أخرى + route لمحادثة مختلفة: الثابتة المطلوبة = لا ربط تلقائي.
+def test_f1_terminal_other_conversation_text_goes_only_to_selected_conversation(
+    tmp_path, monkeypatch
+):
+    # OHB2-DEF001-FINAL: دفعة نهائية في B + route لـA ⇒ النصّ لـA فقط؛ ولا حاجة تروح لـB.
     a = _harness(tmp_path, monkeypatch, _client())
     a.route(CID_A)
     a.mkbatch(cid=CID_B, t0=_live_t0(), batch_id="old", status=ATTACHMENT_BATCH_EXPIRED)
@@ -397,8 +403,7 @@ def test_f1_terminal_other_conversation_must_not_auto_route(tmp_path, monkeypatc
     a.process(U + 32, "نصّ")
     a.h.deliver_pending()
 
-    assert a.db.count_outbox() == 0
-    assert a.h.client.sends == []
+    assert a.h.client.sends == [(CID_A, "نصّ")]
 
 
 def test_f1_multiple_terminal_batches_must_not_auto_route(tmp_path, monkeypatch):
