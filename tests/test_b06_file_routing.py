@@ -1,6 +1,6 @@
 """OHB2-09-06 (B-06-04): مسار ملفات/تفاصيل البوت لازم يعدّي من `FileService`.
 
-المشكلة اللي بنغطّيها: معالجات البوت (`list_files`/`show_file`/`show_status`/`show_cost`/
+المشكلة اللي بنغطّيها: معالجات البوت (`list_files`/`show_file`/`show_status`/
 `watch_conversation`/`open_conversation`/`copy_reply`/`full_reply`)
 كانت بتستخدم عميل خام (`client.list_files`/`client.read_file` غير المحدود) وتفويض مكرّر.
 الاختبارات دي بتثبت إن المسار بقى يعدّي من **نفس** عقد `FileService`:
@@ -168,20 +168,12 @@ def test_show_file_other_owner_denied_no_read(tmp_path):
     assert "مش مسموح" in update.callback_query.edits[-1]
 
 
-# ---------------------------------------------------------------- detail/cost
+# ---------------------------------------------------------------- detail
 def test_show_status_other_owner_denied(tmp_path):
     client = FileFlowClient(conv_owner="someone-else")
     ctx = _ctx_with(tmp_path, client)
     update = _cb_update(1, cb_refs.status_payload(ctx.bot_data["db"], "c1", 1))
     asyncio.run(h.show_status(update, ctx))
-    assert "مش مسموح" in update.callback_query.edits[-1]
-
-
-def test_show_cost_other_owner_denied(tmp_path):
-    client = FileFlowClient(conv_owner="someone-else")
-    ctx = _ctx_with(tmp_path, client)
-    update = _cb_update(1, cb_refs.cost_payload(ctx.bot_data["db"], "c1", 1))
-    asyncio.run(h.show_cost(update, ctx))
     assert "مش مسموح" in update.callback_query.edits[-1]
 
 
@@ -211,7 +203,6 @@ def test_identity_cache_shared_single_users_me_call(tmp_path):
     async def go():
         for data in (
             cb_refs.status_payload(ctx.bot_data["db"], "c1", 1),
-            cb_refs.cost_payload(ctx.bot_data["db"], "c1", 1),
             "files:c1:0",
         ):
             await _dispatch(data, ctx)
@@ -224,8 +215,6 @@ def test_identity_cache_shared_single_users_me_call(tmp_path):
 async def _dispatch(data, ctx):
     if data.startswith("status:"):
         await h.show_status(_cb_update(1, data), ctx)
-    elif data.startswith("cost:"):
-        await h.show_cost(_cb_update(1, data), ctx)
     elif data.startswith("files:"):
         await h.list_files(_cb_update(1, data), ctx)
 

@@ -67,7 +67,6 @@ from .files import (
 from .message_edit import get_message_edit_coordinator
 from .messages import (
     escape_html,
-    format_cost,
     get_status,
     is_terminal,
     pr_url,
@@ -542,7 +541,7 @@ async def _authorized_conversation(
     القديم)، ولسه **مفيش أي جلب بيانات محمية** غير الميتاداتا المتفوَّض عليها.
 
     F-1: بنمرّر قاعدة بيانات البوت (`bot_data["db"]`) عشان فرض شاهد الحذف يحصل **قبل**
-    أي نداء بعيد — أي مسار بيمرّ من هنا (فتح/حالة/تكلفة/رد/ملفات/متابعة/حذف)
+    أي نداء بعيد — أي مسار بيمرّ من هنا (فتح/حالة/رد/ملفات/متابعة/حذف)
     يرفض الشات المتشاهد برسالة «مش موجود» من غير أي كشف. `allow_deleted=True` استثناء
     مقصود لعمليتي watch/حذف بس.
     """
@@ -1182,7 +1181,7 @@ def mark_operational_failure(
 ) -> None:
     """يسجّل فشل upstream **تشغيلي** (5xx/429/مهلة/انقطاع) ⇒ `FAILED_TRANSIENT`.
 
-    OHB2-STAGE4-F1: مسارات العرض (`show_status`/`show_cost`) بترجع عاديًّا بعد عرض رسالة
+    OHB2-STAGE4-F1: مسارات العرض (`show_status`) بترجع عاديًّا بعد عرض رسالة
     الفشل، فمن غير تسجيل صريح كان التحديث ياخد نتيجة مؤهّلة (تجاهل/نجاح) أو «مفيش نتيجة».
     الفشل التشغيلي **مش** رفض نهائي مؤكّد ⇒ ممنوع يتسجّل `explicitly_ignored`؛ لازم
     `FAILED_TRANSIENT` (غير مؤهّل، fail-closed) عشان الحدّ **مايتقدّمش** فوقه.
@@ -1633,7 +1632,7 @@ async def _open_conversation_view(
         )
         return True
     # OHB2-STAGE2-HIGH-ACK-BLOCKING-FIX: العرض هو المحتوى اللي المستخدم طلبه؛ فشل تسليمه
-    # فشل **عابر** (قابل لإعادة المحاولة) — نفس سياسة show_status/show_cost — **مش** نجاح
+    # فشل **عابر** (قابل لإعادة المحاولة) — نفس سياسة show_status — **مش** نجاح
     # ومش تجاهل. بدون التسجيل كان التحديث يفضل بلا نتيجة (غير مؤهّل) بلا تمييز للسبب.
     log.warning("تعذّر عرض الشات %s (فشل تعديل/إرسال تيليجرام).", conversation_id)
     mark_display_failed(update, context, "open_display_failed")
@@ -2249,54 +2248,6 @@ async def show_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     # قراءة/تنقّل ناجح (مفيش نية دائمة) ⇒ نتيجة صريحة مؤهّلة، زي باقي مسارات العرض
     # (open_conversation/copy_reply/…). بدونها كان التحديث الناجح يفضل **بلا نتيجة**
     # (غير مؤهّل) ⇒ حجب fail-closed للحدّ من غير سبب.
-    mark_explicitly_ignored(update, context)
-
-
-async def show_cost(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    q = update.callback_query
-    await _invalidate_refresh_target(update, context)
-    await _safe_answer(q)
-    if not _allowed(update, context.bot_data["config"]):
-        # OHB2-MANUAL-POLLING-HANDLER-OUTCOME: رفض تفويض مقصود ⇒ نتيجة صريحة.
-        _authorization_ignored(update, context)
-        return
-    # OHB2-DEF-010/WP-2B: resolve + consume the single-use cost reference before
-    # any authorization helper, so an unresolved token never reaches the remote API.
-    ref = await _consume_ref(update, context, "cost")
-    if ref is None:
-        return
-    conversation_id = ref["conversation_id"]
-    # OHB2-09-A2-02: نفس عقد ملكية الشات قبل قراءة المقاييس (بدل get_conversations الخام).
-    # OHB2-STAGE4-F1: نفس منطق show_status — مسار مفصّل للتفريق بين الفشل التشغيلي
-    # (5xx/429/مهلة/انقطاع) والرفض النهائي المؤكّد (مش موجود/متشاهد/غير مصرّح).
-    conv, status, message, auth_exc = await _authorized_conversation_status(
-        context.bot_data["client"], context, conversation_id
-    )
-    if conv is None:
-        await _safe_edit(q, message)
-        # OHB2-STAGE4-F1: الفشل التشغيلي ⇒ `failed_transient` غير مؤهّل (fail-closed)،
-        # ممنوع يتحوّل لتجاهل/نجاح. رفض نهائي مؤكّد ⇒ `explicitly_ignored` مؤهّل.
-        if status is FileStatus.UPSTREAM_ERROR and not _is_expected_upstream_rejection(auth_exc):
-            mark_operational_failure(update, context, "show_cost_upstream_failure")
-            return
-        mark_explicitly_ignored(update, context)
-        return
-    # R-02: البناء محلي ⇒ فشله يعني عدم تسليم مؤكَّد، فالمراجع الصادرة تتسحب.
-    with _issued_refs(context, conversation_id, update.effective_user.id) as refs:
-        markup = kb.conversation_actions(
-            conversation_id,
-            files_cb=_files_open_cb(context, conversation_id),
-            refs=refs.issue,
-        )
-    # OHB2-SW-05: نفس منطق show_status — فشل عرض التكلفة يتسجّل بدل ما يتجاهله الكود.
-    if not await _edit_or_send(
-        q, format_cost(conv.get("metrics")), q.message.chat_id, context.bot,
-        reply_markup=markup,
-    ):
-        log.warning("تعذّر عرض تكلفة الشات %s (فشل تعديل/إرسال تيليجرام).", conversation_id)
-        mark_display_failed(update, context, "show_cost_display_failed")
-        return
-    # OHB2-PLAN-01-STAGE4: نفس منطق show_status — نجاح العرض ⇒ نتيجة صريحة مؤهّلة.
     mark_explicitly_ignored(update, context)
 
 

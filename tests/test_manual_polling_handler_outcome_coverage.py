@@ -42,8 +42,6 @@ def _cb(tmp_path, client, data, update_id):
     ctx = _ctx_with(tmp_path, client)
     if data == "status":
         data = cb_refs.status_payload(ctx.bot_data["db"], "c1", OWNER_ID)
-    elif data.startswith("cost:"):
-        data = cb_refs.cost_payload(ctx.bot_data["db"], data.split(":", 1)[1], OWNER_ID)
     elif data.startswith("txt:"):
         data = cb_refs.txt_payload(ctx.bot_data["db"], data.split(":", 1)[1], OWNER_ID)
     update = _cb_update(OWNER_ID, data)
@@ -320,9 +318,9 @@ def test_handle_text_expired_state_records_ignored(tmp_path):
 
 
 # ============================================================================
-# 6) OHB2-PLAN-01-STAGE4: show_status/show_cost — نجاح العرض ⇒ نتيجة صريحة مؤهّلة
+# 6) OHB2-PLAN-01-STAGE4: show_status — نجاح العرض ⇒ نتيجة صريحة مؤهّلة
 # ============================================================================
-# العيب المؤكّد: show_status/show_cost كانوا بيسجّلوا نتيجة **بس** على مسارات الفشل/الرفض،
+# العيب المؤكّد: show_status كان بيسجّل نتيجة **بس** على مسارات الفشل/الرفض،
 # والمسار الناجح (العرض اتحقق) كان بيرجع **بلا أي نتيجة** ⇒ غير مؤهّل (fail-closed) ⇒ حجب
 # الحدّ من غير سبب، على عكس كل مسارات العرض التانية (open_conversation/copy_reply/…).
 def test_show_status_success_records_ignored(tmp_path):
@@ -336,48 +334,3 @@ def test_show_status_success_records_ignored(tmp_path):
     db = ctx.bot_data["db"]
     assert db.update_outcome(9701) == uo.EXPLICITLY_IGNORED
     assert db.is_update_acknowledgment_eligible(9701) is True
-
-
-def test_show_cost_success_records_ignored(tmp_path):
-    ctx = _ctx_with(
-        tmp_path,
-        DetailClient(
-            {"id": "c1", "title": "شات", "metrics": {"accumulated_cost": 1.5}}
-        ),
-    )
-    update = _cb_update(OWNER_ID, cb_refs.cost_payload(ctx.bot_data["db"], "c1", OWNER_ID))
-    update.update_id = 9702
-    asyncio.run(h.show_cost(update, ctx))
-    db = ctx.bot_data["db"]
-    assert db.update_outcome(9702) == uo.EXPLICITLY_IGNORED
-    assert db.is_update_acknowledgment_eligible(9702) is True
-
-
-def test_show_cost_conversation_not_found_records_ignored(tmp_path):
-    update, ctx = _cb(tmp_path, DetailClient(None), "cost:c1", 9703)
-    asyncio.run(h.show_cost(update, ctx))
-    assert ctx.bot_data["db"].update_outcome(9703) == uo.EXPLICITLY_IGNORED
-
-
-def test_show_cost_display_failure_records_transient(tmp_path):
-    """فشل عرض التكلفة ⇒ failed_transient (غير مؤهّل)، ومفيش نجاح كاذب."""
-
-    class _FailingEditQuery(FakeQuery):
-        async def edit_message_text(self, text, **kw):
-            raise RuntimeError("telegram down")
-
-    ctx = _ctx_with(
-        tmp_path,
-        DetailClient(
-            {"id": "c1", "title": "شات", "metrics": {"accumulated_cost": 2.0}}
-        ),
-    )
-    payload = cb_refs.cost_payload(ctx.bot_data["db"], "c1", OWNER_ID)
-    update = _cb_update(OWNER_ID, payload)
-    update.update_id = 9704
-    update.callback_query = _FailingEditQuery()
-    update.callback_query.data = payload
-    asyncio.run(h.show_cost(update, ctx))
-    db = ctx.bot_data["db"]
-    assert db.update_outcome(9704) == uo.FAILED_TRANSIENT
-    assert db.is_update_acknowledgment_eligible(9704) is False

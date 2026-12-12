@@ -97,9 +97,8 @@ def test_conversation_actions_has_new_buttons():
     assert any(cb.startswith("status:") for cb in cbs)
     assert "open:c1" not in cbs
     assert "cancelroute" not in cbs
-    # الملفات مسترجعة (ظاهرة افتراضيًا)؛ زر التكلفة اتشال نهائيًا.
+    # الملفات مسترجعة (ظاهرة افتراضيًا).
     assert "files:c1:0" in cbs
-    assert not any(cb.startswith("cost:") for cb in cbs)
 
 
 def test_conversation_actions_shows_deferred_when_unhidden(monkeypatch):
@@ -107,7 +106,6 @@ def test_conversation_actions_shows_deferred_when_unhidden(monkeypatch):
     cbs = _callbacks(kb.conversation_actions("c1"))
     for expected in ("files:c1:0", "watch:c1"):
         assert expected in cbs
-    assert not any(cb.startswith("cost:") for cb in cbs)
 
 
 # =====================================================================
@@ -202,7 +200,6 @@ def test_conversation_actions_copy_uses_issued_ref_only():
     assert len(copy_cb.encode()) <= 64
     assert "txt:txtref12345" in cbs
     assert "status:statusref12345" in cbs
-    assert not any(cb.startswith("cost:") for cb in cbs)
     assert issued == ["copy", "txt", "status"]
 
 
@@ -239,7 +236,6 @@ def test_conversation_actions_omits_only_full_when_full_capacity_exhausted():
     assert "copy:copyref12345" in cbs
     assert "txt:txtref12345" in cbs
     assert "status:statusref12345" in cbs
-    assert not any(cb.startswith("cost:") for cb in cbs)
     assert all(row for row in markup.inline_keyboard)
 
 
@@ -271,7 +267,6 @@ def test_conversation_actions_omits_only_copy_when_copy_capacity_exhausted():
     assert "full:fullref12345" in cbs
     assert "txt:txtref12345" in cbs
     assert "status:statusref12345" in cbs
-    assert not any(cb.startswith("cost:") for cb in cbs)
 
 
 def test_conversation_actions_copy_capacity_does_not_leave_empty_row():
@@ -301,7 +296,6 @@ def test_conversation_actions_txt_uses_issued_ref_only():
     assert len(txt_cb.encode()) <= 64
     assert "copy:copyref12345" in cbs
     assert "status:statusref12345" in cbs
-    assert not any(cb.startswith("cost:") for cb in cbs)
     assert issued == ["copy", "txt", "status"]
 
 
@@ -319,7 +313,6 @@ def test_conversation_actions_omits_only_txt_when_txt_capacity_exhausted():
     assert "copy:copyref12345" in cbs
     assert "full:fullref12345" in cbs
     assert "status:statusref12345" in cbs
-    assert not any(cb.startswith("cost:") for cb in cbs)
     assert all(row for row in markup.inline_keyboard)
 
 
@@ -333,7 +326,6 @@ def test_conversation_actions_omits_status_when_capacity_exhausted():
 
     cbs = _callbacks(kb.conversation_actions("c1", refs=refs))
     assert not any(cb.startswith("status:") for cb in cbs)
-    assert not any(cb.startswith("cost:") for cb in cbs)
     assert any(cb.startswith("files:") for cb in cbs)
     assert "list:0" in cbs
 
@@ -344,6 +336,5 @@ def test_conversation_actions_omits_both_when_capacity_exhausted():
 
     cbs = _callbacks(kb.conversation_actions("c1", refs=refs))
     assert not any(cb.startswith("status:") for cb in cbs)
-    assert not any(cb.startswith("cost:") for cb in cbs)
     assert any(cb.startswith("files:") for cb in cbs)
     assert "list:0" in cbs

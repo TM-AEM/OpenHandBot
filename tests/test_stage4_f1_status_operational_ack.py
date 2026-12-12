@@ -1,6 +1,6 @@
 """OHB2-STAGE4-F1-FAIL-CLOSED-OPERATIONAL-ACK-FIX — اختبارات انحدار لعيب F1.
 
-**العيب المؤكَّد (F1):** `show_status`/`show_cost` كانوا بيسجّلوا `explicitly_ignored`
+**العيب المؤكَّد (F1):** `show_status` كان بيسجّل `explicitly_ignored`
 (نتيجة **مؤهّلة** للإقرار) لأي `conv is None`، بما فيه **الفشل التشغيلي** upstream
 (5xx/429/مهلة/انقطاع). النتيجة: تحديث عرض فشل تشغيليًّا كان بيتقبل كأنه اتعالج ⇒ الحدّ
 والـ offset يتقدّموا فوقه ⇒ مفيش إعادة محاولة بعد التعافي (وسلوك غير متّسق مع
@@ -41,7 +41,6 @@ CONV = {
     "id": "c1",
     "title": "شات",
     "execution_status": "running",
-    "metrics": {"accumulated_cost": 1.5},
 }
 
 
@@ -88,8 +87,6 @@ class _FailingEditQuery:
 def _payload(db, data):
     if data == "status":
         return cb_refs.status_payload(db, "c1", OWNER_ID)
-    if data.startswith("cost:"):
-        return cb_refs.cost_payload(db, data.split(":", 1)[1], OWNER_ID)
     return data
 
 
@@ -142,22 +139,7 @@ def test_show_status_operational_failure_is_transient_not_eligible(tmp_path, exc
 
 
 # ============================================================================
-# 2) show_cost — الفشل التشغيلي ⇒ failed_transient (غير مؤهّل)
-# ============================================================================
-@pytest.mark.parametrize("exc", _OPERATIONAL)
-def test_show_cost_operational_failure_is_transient_not_eligible(tmp_path, exc):
-    ctx = _ctx_with(tmp_path, _Client(open_error=exc))
-    update = _update(3101, _payload(ctx.bot_data["db"], "cost:c1"))
-    asyncio.run(h.show_cost(update, ctx))
-    db = ctx.bot_data["db"]
-    assert update.callback_query.edits, "المستخدم لازم يشوف رسالة الفشل"
-    assert db.update_outcome(3101) == uo.FAILED_TRANSIENT
-    assert db.is_update_acknowledgment_eligible(3101) is False
-    db.close()
-
-
-# ============================================================================
-# 3) الرفض النهائي المؤكّد (404/403 + NOT_FOUND) ⇒ explicitly_ignored (مؤهّل)
+# 2) الرفض النهائي المؤكّد (404/403 + NOT_FOUND) ⇒ explicitly_ignored (مؤهّل)
 # ============================================================================
 @pytest.mark.parametrize("exc", _CONFIRMED_REJECTION)
 def test_show_status_confirmed_rejection_is_ignored_eligible(tmp_path, exc):
@@ -170,20 +152,8 @@ def test_show_status_confirmed_rejection_is_ignored_eligible(tmp_path, exc):
     db.close()
 
 
-@pytest.mark.parametrize("exc", _CONFIRMED_REJECTION)
-def test_show_cost_confirmed_rejection_is_ignored_eligible(tmp_path, exc):
-    ctx = _ctx_with(tmp_path, _Client(open_error=exc))
-    update = _update(3301, _payload(ctx.bot_data["db"], "cost:c1"))
-    asyncio.run(h.show_cost(update, ctx))
-    db = ctx.bot_data["db"]
-    assert db.update_outcome(3301) == uo.EXPLICITLY_IGNORED
-    assert db.is_update_acknowledgment_eligible(3301) is True
-    db.close()
-
-
-@pytest.mark.parametrize("handler,data", [(h.show_status, "status"), (h.show_cost, "cost:c1")],
-                         ids=["status", "cost"])
-def test_status_cost_not_found_is_ignored_eligible(tmp_path, handler, data):
+@pytest.mark.parametrize("handler,data", [(h.show_status, "status")], ids=["status"])
+def test_status_not_found_is_ignored_eligible(tmp_path, handler, data):
     """`NOT_FOUND` (قايمة فاضية) ⇒ رفض نهائي مؤكّد ⇒ `explicitly_ignored` مؤهّل."""
     ctx = _ctx_with(tmp_path, _Client(conv=None))
     update = _update(3401, _payload(ctx.bot_data["db"], data))
@@ -197,9 +167,8 @@ def test_status_cost_not_found_is_ignored_eligible(tmp_path, handler, data):
 # ============================================================================
 # 4) نجاح العرض ⇒ explicitly_ignored (مؤهّل) — السلوك القائم محفوظ
 # ============================================================================
-@pytest.mark.parametrize("handler,data", [(h.show_status, "status"), (h.show_cost, "cost:c1")],
-                         ids=["status", "cost"])
-def test_status_cost_success_is_ignored_eligible(tmp_path, handler, data):
+@pytest.mark.parametrize("handler,data", [(h.show_status, "status")], ids=["status"])
+def test_status_success_is_ignored_eligible(tmp_path, handler, data):
     ctx = _ctx_with(tmp_path, _Client())
     update = _update(3501, _payload(ctx.bot_data["db"], data))
     asyncio.run(handler(update, ctx))
@@ -212,9 +181,8 @@ def test_status_cost_success_is_ignored_eligible(tmp_path, handler, data):
 # ============================================================================
 # 5) فشل تسليم تيليجرام ⇒ failed_transient (غير مؤهّل) — السلوك القائم محفوظ
 # ============================================================================
-@pytest.mark.parametrize("handler,data", [(h.show_status, "status"), (h.show_cost, "cost:c1")],
-                         ids=["status", "cost"])
-def test_status_cost_delivery_failure_is_transient_not_eligible(tmp_path, handler, data):
+@pytest.mark.parametrize("handler,data", [(h.show_status, "status")], ids=["status"])
+def test_status_delivery_failure_is_transient_not_eligible(tmp_path, handler, data):
     ctx = _ctx_with(tmp_path, _Client())
     update = _update(3601, _payload(ctx.bot_data["db"], data), failing_edit=True)
     asyncio.run(handler(update, ctx))
@@ -227,9 +195,8 @@ def test_status_cost_delivery_failure_is_transient_not_eligible(tmp_path, handle
 # ============================================================================
 # 6) فشل تسجيل النتيجة ⇒ يرفع (ممنوع نجاح/تجاهل صامت)
 # ============================================================================
-@pytest.mark.parametrize("handler,data", [(h.show_status, "status"), (h.show_cost, "cost:c1")],
-                         ids=["status", "cost"])
-def test_status_cost_outcome_persistence_failure_propagates(tmp_path, monkeypatch, handler, data):
+@pytest.mark.parametrize("handler,data", [(h.show_status, "status")], ids=["status"])
+def test_status_outcome_persistence_failure_propagates(tmp_path, monkeypatch, handler, data):
     """لو تعذّر تسجيل `failed_transient` (قاعدة معطوبة) ⇒ الاستثناء **ينتشر**،
 
     ومفيش رجوع «نجاح صامت». المستخدم لسه شاف رسالة الفشل (اتعرّضت **قبل** التسجيل).
@@ -252,8 +219,7 @@ def test_status_cost_outcome_persistence_failure_propagates(tmp_path, monkeypatc
 # ============================================================================
 # 7) end-to-end عبر حلقة الاستطلاع الحقيقية (TelegramPoller) — الحدّ والـ offset
 # ============================================================================
-@pytest.mark.parametrize("data,uid", [("status", 4001), ("cost:c1", 4101)],
-                         ids=["status", "cost"])
+@pytest.mark.parametrize("data,uid", [("status", 4001)], ids=["status"])
 def test_e2e_operational_failure_blocks_boundary_and_offset(tmp_path, monkeypatch, data, uid):
     """فشل تشغيلي ⇒ `failed_transient` مُثبَّت ⇒ الحدّ None والـ offset مايتقدّمش،
 
@@ -348,9 +314,8 @@ def test_e2e_recovery_after_operational_failure(tmp_path, monkeypatch):
 # ولا تقدّم حدّ/offset). النتيجة المُخزّنة نفسها مش الثابت: في نداء الـ handler مباشرة
 # بتبقى `None`؛ عبر حلقة الاستطلاع الحقيقية معالج الأخطاء بيسجّل `failed_permanent`.
 # الاتنين **غير مؤهّلين** — وبنأكّد على الأهم (عدم الأهلية + عدم `explicitly_ignored`).
-@pytest.mark.parametrize("handler,data", [(h.show_status, "status"), (h.show_cost, "cost:c1")],
-                         ids=["status", "cost"])
-def test_status_cost_operational_failure_with_error_delivery_failure(tmp_path, handler, data):
+@pytest.mark.parametrize("handler,data", [(h.show_status, "status")], ids=["status"])
+def test_status_operational_failure_with_error_delivery_failure(tmp_path, handler, data):
     """فشل تشغيلي + فشل تسليم رسالة الخطأ ⇒ **مفيش** `explicitly_ignored`، وغير مؤهّل."""
     ctx = _ctx_with(tmp_path, _Client(open_error=ApiError("internal", 500)))
     update = _update(3801, _payload(ctx.bot_data["db"], data), failing_edit=True)
@@ -419,9 +384,8 @@ def test_authorize_detailed_identity_upstream_preserves_exception():
 
 
 @pytest.mark.parametrize("exc", _OPERATIONAL)
-@pytest.mark.parametrize("handler,data", [(h.show_status, "status"), (h.show_cost, "cost:c1")],
-                         ids=["status", "cost"])
-def test_status_cost_identity_operational_failure_is_transient_not_eligible(tmp_path, handler, data, exc):
+@pytest.mark.parametrize("handler,data", [(h.show_status, "status")], ids=["status"])
+def test_status_identity_operational_failure_is_transient_not_eligible(tmp_path, handler, data, exc):
     """فشل `/users/me` التشغيلي (5xx/429/مهلة/انقطاع) ⇒ `failed_transient`، مش تجاهل."""
     ctx = _ctx_with(tmp_path, _IdentityFailClient(exc))
     update = _update(3901, _payload(ctx.bot_data["db"], data))

@@ -144,7 +144,7 @@ bot/keyboards.py  bot/messages.py  bot/notifier.py  bot/openhands_client.py
 bot/outbox.py  bot/sender.py  bot/watcher.py
 bot/web/__init__.py  bot/web/app.py  bot/web/clientip.py  bot/web/initdata.py
 bot/web/ratelimit.py  bot/web/runner.py  bot/web/services.py  bot/web/sessions.py
-bot/web/static/   (index.html, app.js, cost.js, files.js, inbox.js, ops.js, styles.css)
+bot/web/static/   (index.html, app.js, files.js, inbox.js, ops.js, styles.css)
 requirements.txt
 ```
 

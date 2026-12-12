@@ -2005,7 +2005,7 @@ def test_n04_retry_429_retracts_only_rejected_attempt_refs(tmp_path):
 
     # أثر غير متعلّق بالمحاولة: مرجع محادثة تانية + مرجع مستهلك للمحادثة دي.
     foreign = db.issue_callback_ref("b" * 32, OWNER_ID, "status")
-    consumed = db.issue_callback_ref(CID, OWNER_ID, "cost")
+    consumed = db.issue_callback_ref(CID, OWNER_ID, "txt")
     _consume(db, consumed)
 
     target = _seed_changed(service)
@@ -2110,7 +2110,7 @@ def test_n04_retry_429_preserves_earlier_delivery_refs_same_conversation(tmp_pat
     assert len(earlier) == 3, earlier
 
     # (ب) مرجع مستهلك (نفس المحادثة) + مرجع محادثة تانية.
-    consumed = db.issue_callback_ref(CID, OWNER_ID, "cost")
+    consumed = db.issue_callback_ref(CID, OWNER_ID, "txt")
     _consume(db, consumed)
     foreign = db.issue_callback_ref("b" * 32, OWNER_ID, "status")
 

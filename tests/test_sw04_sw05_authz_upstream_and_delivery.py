@@ -6,7 +6,7 @@ SW-04: `_authorized_conversation` كان بيخسّر التمييز بين «ف
 بيحفظ التفصيل لكل المسارات مع بقاء الفشل **فشل مغلق** (مفيش نجاح كاذب، مفيش عملية
 بتتنفّذ من غير تفويض مؤكّد).
 
-SW-05: `_edit_or_send()` بيرجّع False لو فشل العرض، لكن `show_status`/`show_cost`
+SW-05: `_edit_or_send()` بيرجّع False لو فشل العرض، لكن `show_status`
 كانوا بيتجاهلوا القيمة، ومسار «too long» كان بيرمي الاستثناء بدل ما يرجّع False.
 الإصلاح بيخلّي كل مستدعي متأثّر يتعامل مع الفشل صريح (لوج)، و`_edit_or_send` ما
 بيرميش استثناء للخارج في أي فرع فشل.
@@ -77,8 +77,6 @@ class IdentityMissingClient(ExchangeClient):
 def _expand(ctx, data):
     if data == "status":
         return cb_refs.status_payload(ctx.bot_data["db"], "A", 1)
-    if data.startswith("cost:"):
-        return cb_refs.cost_payload(ctx.bot_data["db"], data.split(":", 1)[1], 1)
     if data.startswith("copy:"):
         return cb_refs.copy_payload(ctx.bot_data["db"], data.split(":", 1)[1], 1)
     if data.startswith("txt:"):
@@ -92,7 +90,7 @@ def _run(handler, data, client):
     OHB2-SW-07: بعض المسارات (open/copy) بقت ترفع `OperationalApiFailure` عند الفشل
     التشغيلي بعد عرض الرسالة؛ بنلتقطها هنا عشان الاختبارات تفحص **الرسالة المعروضة**
     (التمييز upstream/unauthorized) وتأكّد سلوك الانتشار في نفس الوقت. المسارات التانية
-    (status/cost/txt/watch/...) لسه بترجع عاديًّا ⇒ `exc` تبقى None.
+    (status/txt/watch/...) لسه بترجع عاديًّا ⇒ `exc` تبقى None.
     """
     ctx = make_context(1, pathlib.Path(_tmpdir()), client=client)
     ctx.bot = RecBot()
@@ -181,7 +179,6 @@ def test_bot_open_identity_upstream_sets_no_awaiting_route(tmp_path):
 _CALLERS = [
     ("open", h.open_conversation, "open:A"),
     ("status", h.show_status, "status"),
-    ("cost", h.show_cost, "cost:A"),
     ("copy", h.copy_reply, "copy:A"),
     ("txt", h.send_reply_txt, "txt:A"),
     ("watch", h.watch_conversation, "watch:A"),
@@ -308,8 +305,8 @@ def _status_ctx(tmp_path, client):
 
 @pytest.mark.parametrize(
     "name, handler, data",
-    [("status", h.show_status, "status"), ("cost", h.show_cost, "cost:A")],
-    ids=["status", "cost"],
+    [("status", h.show_status, "status")],
+    ids=["status"],
 )
 def test_affected_caller_failed_delivery_logs_and_no_crash(name, handler, data, tmp_path, caplog):
     """فشل تعديل/إرسال ⇒ المعالج مايرميش، ويسجّل تحذير SW-05 صريح."""
@@ -326,8 +323,8 @@ def test_affected_caller_failed_delivery_logs_and_no_crash(name, handler, data, 
 
 @pytest.mark.parametrize(
     "name, handler, data",
-    [("status", h.show_status, "status"), ("cost", h.show_cost, "cost:A")],
-    ids=["status", "cost"],
+    [("status", h.show_status, "status")],
+    ids=["status"],
 )
 def test_affected_caller_success_unchanged(name, handler, data, tmp_path, caplog):
     """المسار الناجح زي ما هو: تعديل ناجح، مفيش لوج فشل، والماركب صح."""

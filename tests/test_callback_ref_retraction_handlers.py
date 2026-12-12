@@ -7,7 +7,7 @@
 
 الاختبارات دي بتشغّل الـhandlers الحقيقية وبتتحقق من **صفوف القاعدة** فعلًا، وبتغطي
 الخمسة مواقع إصدار: `_conversation_actions_or_files`، `_open_conversation_view`،
-`watch_conversation`، `show_status`، `show_cost`.
+`watch_conversation`، `show_status`.
 """
 from __future__ import annotations
 
@@ -139,7 +139,7 @@ def _patch_render(monkeypatch, *, issue=2, exc=None):
     def wrapper(*args, refs=None, **kwargs):
         if refs is kb.preview_ref:
             return real(*args, refs=refs, **kwargs)
-        for scope in ("status", "cost", "full")[:issue]:
+        for scope in ("status", "full")[:issue]:
             created.append(refs(scope))
         raise (exc or ValueError)("simulated render failure")
 
@@ -239,31 +239,25 @@ def test_r02_site_watch_success_keeps_refs(tmp_path):
     assert _count(ctx.bot_data["db"]) == 1  # لوحة المتابعة بلا رد ⇒ عائلة واحدة
 
 
-# ------------------------------------------------------- sites 4/5: status, cost
-def _run_scoped(tmp_path, scope, *, monkeypatch=None, bot=None):
+# ------------------------------------------------------------ site 4: status
+def _run_status(tmp_path, *, bot=None):
     ctx = make_ctx(tmp_path, bot=bot or Bot())
     db = ctx.bot_data["db"]
-    payload = f"{scope}:" + cb_refs.issue_ref(db, scope, CID, OWNER_ID)
+    payload = "status:" + cb_refs.issue_ref(db, "status", CID, OWNER_ID)
     q = CQ(payload)
-    handler = h.show_status if scope == "status" else h.show_cost
-    asyncio.run(handler(make_update(q), ctx))
+    asyncio.run(h.show_status(make_update(q), ctx))
     return ctx, payload
 
 
-@pytest.mark.parametrize("scope,site", [("status", "show_status"), ("cost", "show_cost")])
-def test_r02_site_status_cost_render_failure_retracts(tmp_path, monkeypatch, scope, site):
+def test_r02_site_status_render_failure_retracts(tmp_path, monkeypatch):
     ctx = make_ctx(tmp_path)
     created = _patch_render(monkeypatch, issue=2)
     db = ctx.bot_data["db"]
-    payload = f"{scope}:" + cb_refs.issue_ref(db, scope, CID, OWNER_ID)
+    payload = "status:" + cb_refs.issue_ref(db, "status", CID, OWNER_ID)
     consumed_token = payload.split(":", 1)[1]
 
     with pytest.raises(ValueError):
-        asyncio.run(
-            (h.show_status if scope == "status" else h.show_cost)(
-                make_update(CQ(payload)), ctx
-            )
-        )
+        asyncio.run(h.show_status(make_update(CQ(payload)), ctx))
 
     assert len(created) == 2
     # المراجع الجديدة اتسحبت، والرمز المستهلك (اللي فتح الشاشة) اتحفظ كأثر.
@@ -274,17 +268,15 @@ def test_r02_site_status_cost_render_failure_retracts(tmp_path, monkeypatch, sco
     assert _count(db) == 1
 
 
-@pytest.mark.parametrize("scope", ["status", "cost"])
-def test_r02_site_status_cost_ambiguous_delivery_retains_refs(tmp_path, scope):
-    ctx, payload = _run_scoped(tmp_path, scope, bot=Bot(fail_delivery=True))
+def test_r02_site_status_ambiguous_delivery_retains_refs(tmp_path):
+    ctx, payload = _run_status(tmp_path, bot=Bot(fail_delivery=True))
     db = ctx.bot_data["db"]
     # المستهلك + المراجع الجديدة اللي اتبنت قبل فشل التسليم.
     assert _count(db) > 1
 
 
-@pytest.mark.parametrize("scope", ["status", "cost"])
-def test_r02_site_status_cost_success_keeps_refs(tmp_path, scope):
-    ctx, _payload = _run_scoped(tmp_path, scope)
+def test_r02_site_status_success_keeps_refs(tmp_path):
+    ctx, _payload = _run_status(tmp_path)
     # 1 = الرمز المستهلك اللي فتح الشاشة، 1 = عائلة اللوحة الجديدة (بلا رد).
     assert _count(ctx.bot_data["db"]) == 2
 
@@ -296,7 +288,7 @@ def test_r02_retraction_never_touches_foreign_refs(tmp_path, monkeypatch):
     db = ctx.bot_data["db"]
     foreign_owner = db.issue_callback_ref(CID, 999, "status")
     foreign_conv = db.issue_callback_ref("b" * 32, OWNER_ID, "status")
-    foreign_scope = db.issue_callback_ref(CID, OWNER_ID, "cost")
+    foreign_scope = db.issue_callback_ref(CID, OWNER_ID, "delete")
 
     _patch_render(monkeypatch, issue=2)
     msg = SimpleNamespace(chat_id=99, message_id=500, reply_text=ctx.bot.reply_text)

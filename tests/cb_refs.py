@@ -43,17 +43,6 @@ def status_payload(
     return f"status:{issue_ref(db, 'status', cid, tg, now=now)}"
 
 
-def cost_payload(
-    db: Database,
-    cid: str,
-    tg: int = DEFAULT_TELEGRAM_ID,
-    *,
-    now: float | None = None,
-) -> str:
-    """`cost:<real-token>` — حمولة جاهزة للاختبارات التي تقود `show_cost`."""
-    return f"cost:{issue_ref(db, 'cost', cid, tg, now=now)}"
-
-
 def copy_payload(
     db: Database,
     cid: str,

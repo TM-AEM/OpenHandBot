@@ -35,7 +35,7 @@ Phase 0 is read-only: **no production code was changed** to produce this documen
 ## 4. Feature matrix (Telegram side, from handler registration + `bot/features.py`)
 
 `DEFERRED_FEATURES_HIDDEN = False` (features enabled — F-08 reactivation, Option A, 2026-11-01);
-`HIDDEN_FEATURES = {files, export, cost, followups}`.
+`HIDDEN_FEATURES = {files, followups}`.
 
 | Feature | Handler(s) | Telegram state | Mini App state | Notes |
 |---|---|---|---|---|
@@ -49,14 +49,13 @@ Phase 0 is read-only: **no production code was changed** to produce this documen
 | Copy / full reply | `copy_reply`, `full_reply` | visible | planned | `^copy:`, `^full:` |
 | Outbox ops | `outbox_list/status/discard/mark_sent` | visible | planned | `confirm` required on writes |
 | **Followups** | `list_watches`, `watch_conversation`, `unwatch_conversation` | **visible** (F-08) | planned | `is_hidden("followups")`; `unwatch` ownership exception (F-07) |
-| **Cost** | `show_cost` | **visible** (F-08) | planned | `is_hidden("cost")` |
 | **Export** | `export_conversation` | **visible** (F-08) | planned | `is_hidden("export")` |
 | **Files** | `list_files`, `show_file` | **visible** (F-08) | planned | `is_hidden("files")` |
 
-All four features have complete handler + service code and data and are now **enabled** (entry points
+The remaining features have complete handler + service code and data and are now **enabled** (entry points
 registered) after the F-08 reactivation. The single key `DEFERRED_FEATURES_HIDDEN` gates **bot entry
-points** and the Mini App `watches`/`watch` surface; the Mini App **files** and **cost** routes are
-always registered and remain reachable when the key is `True` (they are authorization-gated, not
+points** and the Mini App `watches`/`watch` surface; the Mini App **files** route is
+always registered and remains reachable when the key is `True` (it is authorization-gated, not
 flag-gated), so setting `DEFERRED_FEATURES_HIDDEN = True` does **not** fully hide the group.
 Auto-follow after prompt (`bot/watcher.py`) remains active regardless.
 

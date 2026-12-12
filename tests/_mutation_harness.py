@@ -58,29 +58,6 @@ MUTATIONS: list[dict] = [
                    "tests/test_files_service.py::test_valid_conversation_ids"],
     },
     {
-        "id": "M3",
-        "target": "Allow NaN or Infinity in cost numbers (bot layer)",
-        "file": "bot/messages.py",
-        "old": ("    if isinstance(value, float) and not math.isfinite(value):\n"
-                "        return None"),
-        "new": ("    if False:  # M3 mutation: NaN/Infinity allowed\n"
-                "        return None"),
-        "detect": ["pytest",
-                   "tests/test_a2_cost_numeric.py::test_finite_number_rejects_non_finite_and_non_numbers",
-                   "tests/test_a2_cost_numeric.py::test_format_cost_bad_cost_prints_no_number"],
-    },
-    {
-        "id": "M5",
-        "target": "Remove finite-number validation from message data (Telegram cost)",
-        "file": "bot/messages.py",
-        "old": ("    if isinstance(value, bool) or not isinstance(value, (int, float)):\n"
-                "        return None"),
-        "new": ("    if not isinstance(value, (int, float)):  # M5 mutation: bool allowed in messages\n"
-                "        return None"),
-        "detect": ["pytest",
-                   "tests/test_messages.py::test_format_cost_no_currency_and_rejects_non_finite"],
-    },
-    {
         "id": "M11",
         "target": "Weaken file allowlist or path validation",
         "file": "bot/files.py",

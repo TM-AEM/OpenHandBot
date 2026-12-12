@@ -113,7 +113,6 @@ def test_navigation_supersedes_claimed_target_delete_and_menu(tmp_path):
         (h.delete_conversation_prompt, f"delete:{CID}"),
         (h.show_menu, "menu"),
         (h.show_status, "status"),
-        (h.show_cost, f"cost:{CID}"),
         (h.list_files, f"files:{CID}:0"),
         (h.list_conversations, "list:0"),
     ):
@@ -126,8 +125,6 @@ def test_navigation_supersedes_claimed_target_delete_and_menu(tmp_path):
         target = _due_target(service)
         if data == "status":
             data = cb_refs.status_payload(db, CID, OWNER_ID)
-        elif data.startswith("cost:"):
-            data = cb_refs.cost_payload(db, CID, OWNER_ID)
         q = FakeQ(data)
         update = _update(q)
         ctx = _ctx(db, service, client, bot)

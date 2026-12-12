@@ -1,13 +1,13 @@
 """F-1 regression: فرض شاهد الحذف (tombstone) على **كل** مسارات الوصول للشات.
 
 العيب F-1 (من التدقيق الشامل): القوائم ومسارات القراءة القديمة كانوا بيحترموا `is_deleted`، لكن
-مسارات القراءة/التفاعل التانية (`detail`/`status`/`cost`/`reply`/`files`/`file` في
+مسارات القراءة/التفاعل التانية (`detail`/`status`/`reply`/`files`/`file` في
 الواجهة السابقة، و`open_conversation` وغيره في البوت) كانوا بيوصلوا لبيانات OpenHands
 رغم وجود شاهد حذف محلي. الاختبارات دي بتثبت الفرض الموحّد:
 
 - كل مسار قراءة/تفاعل يرفض الشات المتشاهد **قبل** أي نداء بعيد (صفر نداءات).
 - الرد آمن: «مش موجود» (404) في الواجهة السابقة، ورسالة عربية آمنة في البوت — من غير
-  أي محتوى/عنوان/تكلفة/حالة.
+  أي محتوى/عنوان/حالة.
 - الحالات الثلاثة مغطّاة: `deleted` (محلي/مؤكّد)، `deleting`، `uncertain`.
 - الشات غير المحذوف لسه شغّال (مفيش كسر للسلوك العادي).
 - شات تاني (غير متشاهد) مش متأثّر.
@@ -109,7 +109,6 @@ class CountingClient:
 BOT_READ_HANDLERS = [
     ("open", "open:c1", "edit", SAFE_BOT_MESSAGE),
     ("status", "status", "edit", SAFE_BOT_MESSAGE),
-    ("cost", "cost:c1", "edit", SAFE_BOT_MESSAGE),
     ("copy", "copy:c1", "sent", SAFE_BOT_MESSAGE),
     ("full", "full:c1", "sent", SAFE_BOT_MESSAGE),
     ("files", "files:c1:0:0", "edit", SAFE_BOT_FILE_MESSAGE),
@@ -123,7 +122,6 @@ BOT_DOC_HANDLERS = {"file"}
 _HANDLER_FUNCS = {
     "open": h.open_conversation,
     "status": h.show_status,
-    "cost": h.show_cost,
     "copy": h.copy_reply,
     "full": h.full_reply,
     "files": h.list_files,
@@ -156,8 +154,6 @@ def test_bot_handler_blocked_when_tombstoned(name, data, where, safe, state, tmp
         data = f"file:c1:{gen}:0"
     elif name == "status":
         data = cb_refs.status_payload(db, "c1", 1)
-    elif name == "cost":
-        data = cb_refs.cost_payload(db, "c1", 1)
     elif name == "copy":
         data = cb_refs.copy_payload(db, "c1", 1)
     elif name == "full":
@@ -189,8 +185,6 @@ def test_bot_handler_ok_when_not_deleted(name, data, where, safe, tmp_path):
         data = f"file:c1:{gen}:0"
     elif name == "status":
         data = cb_refs.status_payload(ctx.bot_data["db"], "c1", 1)
-    elif name == "cost":
-        data = cb_refs.cost_payload(ctx.bot_data["db"], "c1", 1)
     elif name == "copy":
         data = cb_refs.copy_payload(ctx.bot_data["db"], "c1", 1)
     elif name == "full":

@@ -47,7 +47,7 @@ def test_build_application_wires_lifecycle_and_state(tmp_path):
 
 
 def test_copy_and_full_patterns_registered_without_clash(tmp_path):
-    # TASK 55 (المرحلة B): نمطا copy:/full: متسجّلين، وما بيتعارضوش مع cost:/files:.
+    # TASK 55 (المرحلة B): نمطا copy:/full: متسجّلين، وما بيتعارضوش مع files:.
     app = build_application(make_config(tmp_path))
     patterns = [
         h.pattern.pattern
@@ -59,7 +59,7 @@ def test_copy_and_full_patterns_registered_without_clash(tmp_path):
     copy_full = [p for p in patterns if p in ("^copy:", "^full:")]
     for data in ("copy:abc", "full:abc"):
         assert any(re.match(p, data) for p in copy_full)
-    for other in ("cost:abc", "files:abc:0", "file:abc:0:0", "open:abc"):
+    for other in ("files:abc:0", "file:abc:0:0", "open:abc"):
         assert not any(re.match(p, other) for p in copy_full)
 
 

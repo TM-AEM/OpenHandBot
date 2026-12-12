@@ -73,7 +73,6 @@ KNOWN_SCOPES = frozenset(
         "full",
         "copy",
         "txt",
-        "cost",
         "export",
     }
 )
