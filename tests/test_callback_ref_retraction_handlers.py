@@ -166,8 +166,8 @@ def test_r02_site_actions_or_files_success_keeps_refs(tmp_path):
     """بدون فشل: المراجع بتفضل (السلوك الطبيعي مااتغيّرش)."""
     ctx = make_ctx(tmp_path)
     h._conversation_actions_or_files(ctx, CID, files_cb="fbo:tok", telegram_id=OWNER_ID)
-    # بلا رد ⇒ عائلتان فقط (status, cost) — القيمة مقيسة من الباني الحقيقي.
-    assert _count(ctx.bot_data["db"]) == 2
+    # بلا رد ⇒ عائلة واحدة فقط (status) — القيمة مقيسة من الباني الحقيقي.
+    assert _count(ctx.bot_data["db"]) == 1
 
 
 # ------------------------------------------------------------ site 2: open view
@@ -207,7 +207,7 @@ def test_r02_site_open_ambiguous_delivery_retains_refs(tmp_path):
 
 def test_r02_site_open_success_keeps_refs(tmp_path):
     ctx = _open(tmp_path)
-    assert _count(ctx.bot_data["db"]) == 4  # فيه رد ⇒ 4 عائلات
+    assert _count(ctx.bot_data["db"]) == 3  # فيه رد ⇒ 3 عائلات
     assert ctx.bot.sent
 
 
@@ -236,7 +236,7 @@ def test_r02_site_watch_ambiguous_delivery_retains_refs(tmp_path):
 
 def test_r02_site_watch_success_keeps_refs(tmp_path):
     ctx = _watch(tmp_path)
-    assert _count(ctx.bot_data["db"]) == 2  # لوحة المتابعة بلا رد ⇒ عائلتان
+    assert _count(ctx.bot_data["db"]) == 1  # لوحة المتابعة بلا رد ⇒ عائلة واحدة
 
 
 # ------------------------------------------------------- sites 4/5: status, cost
@@ -285,8 +285,8 @@ def test_r02_site_status_cost_ambiguous_delivery_retains_refs(tmp_path, scope):
 @pytest.mark.parametrize("scope", ["status", "cost"])
 def test_r02_site_status_cost_success_keeps_refs(tmp_path, scope):
     ctx, _payload = _run_scoped(tmp_path, scope)
-    # 1 = الرمز المستهلك اللي فتح الشاشة، 2 = عائلتا اللوحة الجديدة (بلا رد).
-    assert _count(ctx.bot_data["db"]) == 3
+    # 1 = الرمز المستهلك اللي فتح الشاشة، 1 = عائلة اللوحة الجديدة (بلا رد).
+    assert _count(ctx.bot_data["db"]) == 2
 
 
 # ------------------------------------------------------- scoped-retraction safety

@@ -62,8 +62,9 @@ def test_deferred_callbacks_are_restored_in_user_facing_menus():
     menu = _callbacks(kb.main_menu())
     unwatched = _callbacks(kb.conversation_actions("c1", watched=False))
     watched = _callbacks(kb.conversation_actions("c1", watched=True))
-    for cb in ("watched:0", "files:c1:0", "cost:c1"):
+    for cb in ("watched:0", "files:c1:0"):
         assert cb in (menu + unwatched), cb
+    assert not any(cb.startswith("cost:") for cb in (menu + unwatched))
     assert "watch:c1" in unwatched
     assert "unwatch:c1" in watched
 
@@ -84,7 +85,7 @@ def test_hide_switch_still_hides_when_enabled(monkeypatch, tmp_path):
     monkeypatch.setattr(features, "DEFERRED_FEATURES_HIDDEN", True)
     menu = _callbacks(kb.main_menu())
     convo = _callbacks(kb.conversation_actions("c1", watched=True))
-    for prefix in ("files:", "file:", "cost:", "watch:", "unwatch:", "watched:"):
+    for prefix in ("files:", "file:", "watch:", "unwatch:", "watched:"):
         assert not any(cb.startswith(prefix) for cb in (menu + convo)), prefix
     app = build_application(_make_config(tmp_path))
     pats = _patterns(app)

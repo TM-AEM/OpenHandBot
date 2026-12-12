@@ -97,16 +97,17 @@ def test_conversation_actions_has_new_buttons():
     assert any(cb.startswith("status:") for cb in cbs)
     assert "open:c1" not in cbs
     assert "cancelroute" not in cbs
-    # OHB2-09-06: الملفات/التكلفة اتسترجعت (ظاهرة افتراضيًا).
-    for restored in ("files:c1:0", "cost:c1"):
-        assert restored in cbs
+    # الملفات مسترجعة (ظاهرة افتراضيًا)؛ زر التكلفة اتشال نهائيًا.
+    assert "files:c1:0" in cbs
+    assert not any(cb.startswith("cost:") for cb in cbs)
 
 
 def test_conversation_actions_shows_deferred_when_unhidden(monkeypatch):
     monkeypatch.setattr(kb.features, "DEFERRED_FEATURES_HIDDEN", False)
     cbs = _callbacks(kb.conversation_actions("c1"))
-    for expected in ("files:c1:0", "cost:c1", "watch:c1"):
+    for expected in ("files:c1:0", "watch:c1"):
         assert expected in cbs
+    assert not any(cb.startswith("cost:") for cb in cbs)
 
 
 # =====================================================================
@@ -184,22 +185,7 @@ def test_conversation_actions_status_uses_issued_ref_only():
     cbs = _callbacks(kb.conversation_actions("c1", refs=refs))
     assert "status:statusref12345" in cbs
     assert "status:c1" not in cbs
-    assert issued == ["cost", "status"]
-
-
-def test_conversation_actions_cost_uses_issued_ref_only():
-    issued = []
-
-    def refs(scope):
-        issued.append(scope)
-        return f"{scope}ref12345"
-
-    cbs = _callbacks(kb.conversation_actions("c1", refs=refs))
-    cost_cb = next(cb for cb in cbs if cb.startswith("cost:"))
-    assert cost_cb == "cost:costref12345"
-    assert "cost:c1" not in cbs
-    assert len(cost_cb.encode()) <= 64
-    assert issued == ["cost", "status"]
+    assert issued == ["status"]
 
 
 def test_conversation_actions_copy_uses_issued_ref_only():
@@ -216,8 +202,8 @@ def test_conversation_actions_copy_uses_issued_ref_only():
     assert len(copy_cb.encode()) <= 64
     assert "txt:txtref12345" in cbs
     assert "status:statusref12345" in cbs
-    assert "cost:costref12345" in cbs
-    assert issued == ["copy", "txt", "cost", "status"]
+    assert not any(cb.startswith("cost:") for cb in cbs)
+    assert issued == ["copy", "txt", "status"]
 
 
 def test_conversation_actions_full_uses_issued_ref_only():
@@ -236,7 +222,7 @@ def test_conversation_actions_full_uses_issued_ref_only():
     assert len(full_cb.encode()) <= 64
     assert "copy:copyref12345" in cbs
     assert "txt:txtref12345" in cbs
-    assert issued == ["copy", "full", "txt", "cost", "status"]
+    assert issued == ["copy", "full", "txt", "status"]
 
 
 def test_conversation_actions_omits_only_full_when_full_capacity_exhausted():
@@ -253,7 +239,7 @@ def test_conversation_actions_omits_only_full_when_full_capacity_exhausted():
     assert "copy:copyref12345" in cbs
     assert "txt:txtref12345" in cbs
     assert "status:statusref12345" in cbs
-    assert "cost:costref12345" in cbs
+    assert not any(cb.startswith("cost:") for cb in cbs)
     assert all(row for row in markup.inline_keyboard)
 
 
@@ -285,7 +271,7 @@ def test_conversation_actions_omits_only_copy_when_copy_capacity_exhausted():
     assert "full:fullref12345" in cbs
     assert "txt:txtref12345" in cbs
     assert "status:statusref12345" in cbs
-    assert "cost:costref12345" in cbs
+    assert not any(cb.startswith("cost:") for cb in cbs)
 
 
 def test_conversation_actions_copy_capacity_does_not_leave_empty_row():
@@ -315,8 +301,8 @@ def test_conversation_actions_txt_uses_issued_ref_only():
     assert len(txt_cb.encode()) <= 64
     assert "copy:copyref12345" in cbs
     assert "status:statusref12345" in cbs
-    assert "cost:costref12345" in cbs
-    assert issued == ["copy", "txt", "cost", "status"]
+    assert not any(cb.startswith("cost:") for cb in cbs)
+    assert issued == ["copy", "txt", "status"]
 
 
 def test_conversation_actions_omits_only_txt_when_txt_capacity_exhausted():
@@ -333,7 +319,7 @@ def test_conversation_actions_omits_only_txt_when_txt_capacity_exhausted():
     assert "copy:copyref12345" in cbs
     assert "full:fullref12345" in cbs
     assert "status:statusref12345" in cbs
-    assert "cost:costref12345" in cbs
+    assert not any(cb.startswith("cost:") for cb in cbs)
     assert all(row for row in markup.inline_keyboard)
 
 
@@ -343,23 +329,10 @@ def test_conversation_actions_omits_status_when_capacity_exhausted():
     def refs(scope):
         if scope == "status":
             raise kb.CallbackRefCapacityExhausted(5000, 5000, scope)
-        return "costref12345"
-
-    cbs = _callbacks(kb.conversation_actions("c1", refs=refs))
-    assert not any(cb.startswith("status:") for cb in cbs)
-    assert "cost:costref12345" in cbs
-    assert any(cb.startswith("files:") for cb in cbs)
-    assert "list:0" in cbs
-
-
-def test_conversation_actions_omits_only_cost_when_cost_capacity_exhausted():
-    def refs(scope):
-        if scope == "cost":
-            raise kb.CallbackRefCapacityExhausted(5000, 5000, scope)
         return "statusref12345"
 
     cbs = _callbacks(kb.conversation_actions("c1", refs=refs))
-    assert "status:statusref12345" in cbs
+    assert not any(cb.startswith("status:") for cb in cbs)
     assert not any(cb.startswith("cost:") for cb in cbs)
     assert any(cb.startswith("files:") for cb in cbs)
     assert "list:0" in cbs

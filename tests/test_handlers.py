@@ -407,7 +407,7 @@ def test_show_cost_reports_metrics(tmp_path):
     assert "2.5000" in update.callback_query.edits[-1]
 
 
-def test_show_cost_keyboard_uses_ref_not_raw_conversation_id(tmp_path):
+def test_show_cost_keyboard_has_no_cost_button_and_uses_refs(tmp_path):
     client = DetailClient({"id": "c1", "metrics": {"accumulated_cost": 2.5}})
     ctx = _ctx_with(tmp_path, client)
     update = _cb_update(1, cb_refs.cost_payload(ctx.bot_data["db"], "c1", 1))
@@ -415,10 +415,11 @@ def test_show_cost_keyboard_uses_ref_not_raw_conversation_id(tmp_path):
 
     markup = update.callback_query.edits_markup[-1]
     callbacks = [b.callback_data for row in markup.inline_keyboard for b in row]
-    cost_cb = next(cb for cb in callbacks if cb.startswith("cost:"))
-    assert cost_cb != "cost:c1"
-    assert len(cost_cb.encode()) <= 64
-    assert ctx.bot_data["db"].lookup_callback_ref(cost_cb.split(":", 1)[1]) is not None
+    assert not any(cb.startswith("cost:") for cb in callbacks)
+    status_cb = next(cb for cb in callbacks if cb.startswith("status:"))
+    assert status_cb != "status:c1"
+    assert len(status_cb.encode()) <= 64
+    assert ctx.bot_data["db"].lookup_callback_ref(status_cb.split(":", 1)[1]) is not None
 
 
 def test_show_cost_missing_ref_shows_stale_without_upstream(tmp_path):

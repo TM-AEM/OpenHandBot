@@ -11,10 +11,10 @@ from .messages import format_conversation_view, get_status, state_label
 
 CALLBACK_DATA_LIMIT = 64  # حد تيليجرام بالبايت
 
-# OHB2-DEF-010/WP-2: العائلات الخمسة الوحيدة اللي بتحمل مراجع callback في لوحة
+# OHB2-DEF-010/WP-2: العائلات الوحيدة اللي بتحمل مراجع callback في لوحة
 # الشات. ده **المصدر الوحيد للحقيقة**: `bot.refresh` بيستخدم نفس الـtuple وقت
 # تطبيع البصمة، واختبار ثابت بيتأكد إن الباني فعلاً بيصدر العائلات دي بالظبط.
-REF_FAMILIES: tuple[str, ...] = ("status", "cost", "copy", "full", "txt")
+REF_FAMILIES: tuple[str, ...] = ("status", "copy", "full", "txt")
 
 
 def preview_ref(_scope: str) -> str:
@@ -41,7 +41,6 @@ _CONVERSATION_CALLBACK_SHAPES: tuple[str, ...] = (
     "deleteok:{id}",
     "copy:{id}",
     "full:{id}",
-    "cost:{id}",
     "files:{id}:0",
     "files:{id}:0:0",
     "file:{id}:0:0",
@@ -140,7 +139,6 @@ MY_CHATS = "شاتاتي"
 MORE = "المزيد"
 STATUS = "الحالة"
 FILES = "الملفات"
-COST = "التكلفة"
 WATCHES = "متابعاتي"
 DELETE = "🗑 حذف الشات"
 DELETE_CONFIRM = "🗑 أكّد الحذف"
@@ -235,7 +233,7 @@ def conversation_actions(
     # (`long_id_fallback_text`) بيتعرض من المستدعي. مفيش اقتطاع ولا زر بيضيع بصمت.
     if not conversation_callbacks_fit(conversation_id):
         return long_id_fallback_menu()
-    # الميزات المؤجّلة (القرار 4): الملفات/التكلفة مخفية، وزر المتابعة اليدوية
+    # الميزات المؤجّلة (القرار 4): الملفات مخفية، وزر المتابعة اليدوية
     # (تابع/إلغاء المتابعة) مخفي مع «متابعاتي». زر الرجوع يفضل ظاهر.
     toggle = (
         _btn("إلغاء المتابعة", callback_data=f"unwatch:{conversation_id}")
@@ -286,18 +284,7 @@ def conversation_actions(
     extra: list[InlineKeyboardButton] = []
     if not features.is_hidden("files"):
         extra.append(_btn(FILES, callback_data=files_cb or f"files:{conversation_id}:0"))
-    if not features.is_hidden("cost"):
-        cost_cb: str | None
-        if refs is None:
-            cost_cb = f"cost:{conversation_id}"
-        else:
-            try:
-                cost_cb = f"cost:{refs('cost')}"
-            except CallbackRefCapacityExhausted:
-                cost_cb = None
-        if cost_cb is not None:
-            extra.append(_btn(COST, callback_data=cost_cb))
-    # OHB2-DEF-010/WP-2: when an issuer is supplied the status, cost, copy, full,
+    # OHB2-DEF-010/WP-2: when an issuer is supplied the status, copy, full,
     # and txt payloads carry single-use references, never raw conversation ids.
     # Capacity exhaustion is fail-closed per button: omit only the affected action.
     status_cb: str | None

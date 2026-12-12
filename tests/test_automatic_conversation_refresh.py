@@ -536,10 +536,10 @@ def test_refresh_issues_refs_for_rendered_keyboard(tmp_path):
 
     asyncio.run(service.refresh(target))
 
-    assert db.count_callback_refs() == 4
+    assert db.count_callback_refs() == 3
     markup = bot.edits[-1]["reply_markup"]
     callbacks = [b.callback_data for row in markup.inline_keyboard for b in row]
-    for family in ("status", "cost", "copy", "txt"):
+    for family in ("status", "copy", "txt"):
         cb = next(c for c in callbacks if c.startswith(f"{family}:"))
         assert cb != f"{family}:{CID}"
         assert len(cb.encode()) <= 64
@@ -554,7 +554,7 @@ def test_refresh_issues_full_ref_for_cut_reply(tmp_path):
 
     asyncio.run(service.refresh(target))
 
-    assert db.count_callback_refs() == 5
+    assert db.count_callback_refs() == 4
     markup = bot.edits[-1]["reply_markup"]
     callbacks = [b.callback_data for row in markup.inline_keyboard for b in row]
     for family in ("full", "txt"):
@@ -564,7 +564,7 @@ def test_refresh_issues_full_ref_for_cut_reply(tmp_path):
         assert db.lookup_callback_ref(cb.split(":", 1)[1]) is not None
 
 
-REF_FAMILIES = ("status", "cost", "copy", "full", "txt")
+REF_FAMILIES = ("status", "copy", "full", "txt")
 
 
 def _all_callback_prefixes(markup):
@@ -643,14 +643,14 @@ def test_unchanged_refresh_issues_no_new_refs(tmp_path):
 
     asyncio.run(service.refresh(target))
     first = _ref_callbacks(bot.edits[0]["reply_markup"])
-    assert len(first) == 4
-    assert db.count_callback_refs() == 4
+    assert len(first) == 3
+    assert db.count_callback_refs() == 3
 
     for _ in range(4):
         current = db.get_conversation_view(OWNER_ID, CID)
         asyncio.run(service.refresh(current))
 
-    assert db.count_callback_refs() == 4
+    assert db.count_callback_refs() == 3
     assert len(bot.edits) == 1
     assert _ref_callbacks(bot.edits[0]["reply_markup"]) == first
 
@@ -663,20 +663,20 @@ def test_unchanged_cut_reply_refresh_keeps_full_and_ref_count(tmp_path):
 
     asyncio.run(service.refresh(target))
     first = _ref_callbacks(bot.edits[0]["reply_markup"])
-    assert len(first) == 5
+    assert len(first) == 4
     assert "full" in _ref_families(bot.edits[0]["reply_markup"])
 
     for _ in range(2):
         current = db.get_conversation_view(OWNER_ID, CID)
         asyncio.run(service.refresh(current))
 
-    assert db.count_callback_refs() == 5
+    assert db.count_callback_refs() == 4
     assert len(bot.edits) == 1
     assert _ref_callbacks(bot.edits[0]["reply_markup"]) == first
     assert "full" in _ref_families(bot.edits[0]["reply_markup"])
 
 
-def test_unchanged_no_reply_refresh_keeps_status_cost_refs(tmp_path):
+def test_unchanged_no_reply_refresh_keeps_status_refs(tmp_path):
     client = FakeClient(exchange=(None, None))
     bot = FakeBot()
     db, service = make_service(tmp_path, client=client, bot=bot)
@@ -684,14 +684,14 @@ def test_unchanged_no_reply_refresh_keeps_status_cost_refs(tmp_path):
 
     asyncio.run(service.refresh(target))
     first = _ref_callbacks(bot.edits[0]["reply_markup"])
-    assert len(first) == 2
-    assert set(_ref_families(bot.edits[0]["reply_markup"])) == {"status", "cost"}
+    assert len(first) == 1
+    assert set(_ref_families(bot.edits[0]["reply_markup"])) == {"status"}
 
     for _ in range(2):
         current = db.get_conversation_view(OWNER_ID, CID)
         asyncio.run(service.refresh(current))
 
-    assert db.count_callback_refs() == 2
+    assert db.count_callback_refs() == 1
     assert len(bot.edits) == 1
     assert _ref_callbacks(bot.edits[0]["reply_markup"]) == first
 
@@ -704,21 +704,21 @@ def test_changed_refresh_issues_and_delivers_fresh_refs(tmp_path):
 
     asyncio.run(service.refresh(target))
     first = set(_ref_callbacks(bot.edits[0]["reply_markup"]))
-    assert len(first) == 4
+    assert len(first) == 3
 
     client.exchange = ("برومت", "رد جديد")
     current = db.get_conversation_view(OWNER_ID, CID)
     asyncio.run(service.refresh(current))
 
-    assert db.count_callback_refs() == 8
+    assert db.count_callback_refs() == 6
     assert len(bot.edits) == 2
     second = set(_ref_callbacks(bot.edits[1]["reply_markup"]))
-    assert len(second) == 4
+    assert len(second) == 3
     assert second.isdisjoint(first)
 
     current = db.get_conversation_view(OWNER_ID, CID)
     asyncio.run(service.refresh(current))
-    assert db.count_callback_refs() == 8
+    assert db.count_callback_refs() == 6
     assert len(bot.edits) == 2
     assert set(_ref_callbacks(bot.edits[1]["reply_markup"])) == second
 
@@ -731,11 +731,11 @@ def test_noop_refresh_at_capacity_preserves_existing_keyboard(tmp_path, monkeypa
 
     asyncio.run(service.refresh(target))
     first = _ref_callbacks(bot.edits[0]["reply_markup"])
-    assert len(first) == 4
-    assert db.count_callback_refs() == 4
+    assert len(first) == 3
+    assert db.count_callback_refs() == 3
 
     monkeypatch.setattr(callback_refs, "MAX_ROWS", 8)
-    for _ in range(4):
+    for _ in range(5):
         db.issue_callback_ref(CID, OWNER_ID, "status")
     assert db.count_callback_refs() == 8
 
@@ -754,10 +754,10 @@ def test_changed_refresh_at_capacity_omits_refs_and_edits(tmp_path, monkeypatch)
     target = record(service)
 
     asyncio.run(service.refresh(target))
-    assert db.count_callback_refs() == 4
+    assert db.count_callback_refs() == 3
 
     monkeypatch.setattr(callback_refs, "MAX_ROWS", 8)
-    for _ in range(4):
+    for _ in range(5):
         db.issue_callback_ref(CID, OWNER_ID, "status")
     assert db.count_callback_refs() == 8
 
@@ -772,9 +772,9 @@ def test_changed_refresh_at_capacity_omits_refs_and_edits(tmp_path, monkeypatch)
 
 def test_preview_fingerprint_matches_real_refs_for_all_families():
     cases = (
-        ({"has_reply": False}, {"status", "cost"}),
-        ({"has_reply": True}, {"status", "cost", "copy", "txt"}),
-        ({"has_reply": True, "reply_cut": True}, {"status", "cost", "copy", "full", "txt"}),
+        ({"has_reply": False}, {"status"}),
+        ({"has_reply": True}, {"status", "copy", "txt"}),
+        ({"has_reply": True, "reply_cut": True}, {"status", "copy", "full", "txt"}),
     )
     for kwargs, expected in cases:
         preview = kb.conversation_actions(CID, refs=kb.preview_ref, **kwargs)
@@ -831,8 +831,8 @@ def test_non_refresh_keyboard_helper_still_issues_refs(tmp_path):
     )
 
     callbacks = _ref_callbacks(markup)
-    assert len(callbacks) == 4
-    assert db.count_callback_refs() == 4
+    assert len(callbacks) == 3
+    assert db.count_callback_refs() == 3
     for callback in callbacks:
         row = db.lookup_callback_ref(callback.split(":", 1)[1])
         assert row is not None
@@ -867,12 +867,12 @@ def test_noop_at_full_capacity_issues_nothing_and_keeps_keyboard(tmp_path, monke
 
     asyncio.run(service.refresh(record(service)))
     first = _ref_callbacks(bot.edits[0]["reply_markup"])
-    assert len(first) == 4
+    assert len(first) == 3
 
     for _ in range(3):
         _refresh(db, service)
 
-    assert db.count_callback_refs() == 4
+    assert db.count_callback_refs() == 3
     assert len(bot.edits) == 1
     assert _ref_callbacks(bot.edits[0]["reply_markup"]) == first
 
@@ -969,9 +969,9 @@ def test_partial_capacity_variants_keep_fail_closed_shape(tmp_path, monkeypatch)
     monkeypatch.setattr(callback_refs, "MAX_ROWS", 8)
     cases = (
         # name, initial exchange, changed exchange, refs after first refresh, expected
-        ("reply", ("برومت", "رد"), ("برومت", "رد جديد"), 4, ["copy", "txt"]),
-        ("cut", ("برومت", "رد" * 900), ("برومت جديد", "رد" * 900), 5, ["copy", "full"]),
-        ("no_reply", (None, None), ("برومت جديد", None), 2, ["cost"]),
+        ("reply", ("برومت", "رد"), ("برومت", "رد جديد"), 3, ["copy", "txt"]),
+        ("cut", ("برومت", "رد" * 900), ("برومت جديد", "رد" * 900), 4, ["copy", "full"]),
+        ("no_reply", (None, None), ("برومت جديد", None), 1, []),
     )
     for name, exchange, changed, initial_refs, expected in cases:
         case_dir = tmp_path / name
@@ -1124,14 +1124,14 @@ def test_ref_family_definition_is_single_source_of_truth():
     zero entries still passed. The checks below are derived from an independent
     observation of the rendered keyboard and the token shape.
 
-    The literal five-family expectation is deliberately kept **once**, here, as the
+    The literal four-family expectation is deliberately kept **once**, here, as the
     pinned contract. Everything else is derived, so adding a family to the builder
     without updating ``REF_FAMILIES`` fails as loudly as removing one.
     """
     import bot.refresh as refresh_module
 
     # (a) one authoritative production definition, no private duplicate.
-    assert kb.REF_FAMILIES == ("status", "cost", "copy", "full", "txt")
+    assert kb.REF_FAMILIES == ("status", "copy", "full", "txt")
     assert not hasattr(refresh_module, "_REF_FAMILIES")
 
     # (b) independent observation of what a full-capacity render actually issues.
@@ -1187,10 +1187,10 @@ def test_ref_family_invariant_detects_missing_and_new_families():
     original = kb.REF_FAMILIES
     try:
         # Direction 1 — the authoritative definition is missing a family it should
-        # declare. Observation still sees all five, so the equality must fail.
+        # declare. Observation still sees all four, so the equality must fail.
         for truncated in (
-            ("status", "cost", "copy", "full"),          # drop txt
-            ("status", "cost", "copy", "full", "txt", "export"),  # spurious extra
+            ("status", "copy", "full"),          # drop txt
+            ("status", "copy", "full", "txt", "export"),  # spurious extra
             (),                                          # empty
         ):
             kb.REF_FAMILIES = truncated
@@ -1202,14 +1202,14 @@ def test_ref_family_invariant_detects_missing_and_new_families():
         import sys
 
         this_module = sys.modules[__name__]
-        this_module.REF_FAMILIES = ("status", "cost", "copy", "full")
+        this_module.REF_FAMILIES = ("status", "copy", "full")
         legacy_markup = kb.conversation_actions(
             CID, False, has_reply=True, reply_cut=True, refs=lambda scope: "r" * 12
         )
         # Same shape as the old assertion: passes even though ``txt`` was dropped.
         assert set(_ref_families(legacy_markup)) == set(this_module.REF_FAMILIES)
         this_module.REF_FAMILIES = original
-        # ...while the independent observation still sees all five.
+        # ...while the independent observation still sees all four.
         assert _referenced_families(legacy_markup) == set(original)
 
         # Direction 2 — the builder emits a family the constant does not know. The
@@ -1514,7 +1514,7 @@ def test_n05_cancellation_while_awaiting_telegram_is_ambiguous(tmp_path):
     assert db.count_callback_refs() == before + issued
 
 
-def test_n05_successful_delivery_keeps_all_five_families_usable(tmp_path):
+def test_n05_successful_delivery_keeps_all_four_families_usable(tmp_path):
     # ``reply_cut=True`` (a truncated reply) is what makes the ``full`` family
     # appear; without it the keyboard legitimately carries four refs.
     client = FakeClient(exchange=("برومت", "رد" * 5000))
@@ -1609,7 +1609,7 @@ def test_n05_retraction_skips_already_consumed_ref(tmp_path):
     assert db.lookup_callback_ref(token) is not None
 
 
-def test_n05_all_five_families_are_individually_retractable(tmp_path):
+def test_n05_all_four_families_are_individually_retractable(tmp_path):
     """Per-family coverage of the retraction path."""
     client = FakeClient(exchange=("برومت", "رد"))
     bot = FakeBot()
@@ -2103,11 +2103,11 @@ def test_n04_retry_429_preserves_earlier_delivery_refs_same_conversation(tmp_pat
     bot = FakeBot()
     db, service = make_service(tmp_path, client=client, bot=bot)
 
-    # (أ) تسليم ناجح سابق ⇒ 4 مراجع حيّة معروضة للمستخدم في نفس المحادثة.
+    # (أ) تسليم ناجح سابق ⇒ 3 مراجع حيّة معروضة للمستخدم في نفس المحادثة.
     asyncio.run(service.refresh(_seed_changed(service)))
     assert len(bot.edits) == 1
     earlier = set(_reference_payloads(bot.edits[0]["reply_markup"]))
-    assert len(earlier) == 4, earlier
+    assert len(earlier) == 3, earlier
 
     # (ب) مرجع مستهلك (نفس المحادثة) + مرجع محادثة تانية.
     consumed = db.issue_callback_ref(CID, OWNER_ID, "cost")
@@ -2115,7 +2115,7 @@ def test_n04_retry_429_preserves_earlier_delivery_refs_same_conversation(tmp_pat
     foreign = db.issue_callback_ref("b" * 32, OWNER_ID, "status")
 
     baseline = db.count_callback_refs()
-    assert baseline == 6, baseline
+    assert baseline == 5, baseline
 
     # (ج) المحاولة الجاية بتترفض بـ429.
     bot.edit_error = RetryAfter(3)
@@ -2145,9 +2145,9 @@ def test_n04_retry_429_preserves_earlier_delivery_refs_same_conversation(tmp_pat
     _refresh(db, service)
     assert len(bot.edits) == 2
     fresh = set(_reference_payloads(bot.edits[1]["reply_markup"]))
-    assert len(fresh) == 4, fresh
+    assert len(fresh) == 3, fresh
     assert not (fresh & {token for _scope, token in earlier}), "retry reused an old token"
-    assert db.count_callback_refs() == baseline + 4
+    assert db.count_callback_refs() == baseline + 3
 
 
 # =====================================================================
@@ -2178,7 +2178,7 @@ def test_r05_explicit_reopen_restores_full_button_set(tmp_path, monkeypatch):
     # 1) تسليم كامل في البداية.
     asyncio.run(service.refresh(record(service)))
     full_set = set(_ref_families(edit_bot.edits[0]["reply_markup"]))
-    assert {"status", "cost", "copy", "txt"} <= full_set
+    assert {"status", "copy", "txt"} <= full_set
 
     # 2) سعة ضيقة ⇒ تسليم ناقص فعلي (عائلتان بس).
     _fill_refs(db, 6)
