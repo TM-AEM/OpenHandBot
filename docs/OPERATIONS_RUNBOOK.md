@@ -456,16 +456,24 @@ python -m pytest -q tests/test_watcher.py tests/test_u01_watcher.py
 
 ### أوامر البوت (للمالك فقط، أي مستخدم تاني بيتجاهل بصمت)
 
-**OHB2-DEF001-FINAL — نطاق الحجب:** أي دفعة مرفقات (بأي حالة) بتحجب النصّ الموجَّه لـ**محادثتها فقط**؛ نصّ محادثة تانية
-لنفس المالك بيشتغل عادي. ارتباط مفقود/متعارض ⇒ حجب على نطاق المالك (fail-closed). للتعافي: `/attachments_cancel <batch_id> confirm`
-لدفعة `pending` أو `intent_recorded` (بأثر تدقيق دائم، بلا حذف أدلة)، و`/attachments_clear` لـ`expired`/`rejected`.
-`dispatching`/`uncertain` غير قابلة للإلغاء (النتيجة البعيدة مجهولة) وتحجب محادثتها فقط. التفاصيل:
+**OHB2-DEF001-FINAL — نطاق الحجب حسب الحالة:**
+- الحالات الحيّة (`pending` غير منتهية) والمنتهية (`pending` منتهية أو `expired`) والنهائية (`delivered`/`rejected`/`failed`) بتحجب النصّ الموجَّه لـ**محادثتها فقط** (`attachment_batches.conversation_id`)؛ نصّ محادثة تانية لنفس المالك بيشتغل عادي، **باستثناء استثناء الهوية أدناه**.
+- الحالات غير المحسومة (`intent_recorded`/`dispatching`/`uncertain`) بتحجب محادثتها فقط **لما** دليل الهوية متطابق؛ لو دليل الهوية مفقود/متعارض ⇒ **حجب على نطاق المالك (fail-closed)**.
+- **استثناء هوية الرسالة الواردة:** الترتيب الفعلي: فحص unknown-status (يرفع `AttachmentBatchIntegrityError`) → unresolved → incoming identity → live → expired-pending → terminal؛ لذلك identity لا يتجاوز unresolved. بعد unresolved، لو لا توجد حالة unresolved حاجبة و`message_identity_batch_id` يثبت ارتباط الرسالة الواردة بدفعة مسجَّلة في `attachment_message_identity` ⇒ `TERMINAL_ASSOCIATED` بغض النظر عن المحادثة الهدف. ده ينطبق على أي دفعة مرتبطة بالهوية (بما فيها `cancelled`)، وليس فقط إعادة تسليم النيّة الملغاة، ولا ينطبق على كل رسالة بلا association. `TERMINAL_ASSOCIATED` يعني رفضًا fail-closed للنصّ المرتبط، وليس مجرد حجب محادثة الدفعة.
+- **blank/غير نصّي:** قد يسبب owner-wide fail-closed أثناء بقاء الحالة الحاجبة فعّالة (live/unresolved/terminal-unproven). الإخلاء الصريح لدفعة `expired`/`rejected` مؤهلة يزيل مساهمة تلك الدفعة في `TERMINAL_UNPROVEN`؛ بعد الإخلاء لا تظل الدفعة وحدها تسبب owner-wide، ولا يزيل الإخلاء `TERMINAL_ASSOCIATED` المستقل ولا حجب دفعة أخرى باقية في المحادثات المستهدفة. حالة الدفعة (`expired`/`rejected`) تبقى كما هي؛ الإخلاء يغيّر التصنيف/المساهمة في الحجب فقط.
+- **`cancelled`:** مش بتحجب التوجيه الجديد؛ إعادة تسليم نصّ النيّة الملغاة المرتبط بدليل هوية تفضل `TERMINAL_ASSOCIATED` (وهذا يندرج تحت استثناء الهوية أعلاه).
+- **التعافي:** `/attachments_cancel <batch_id> confirm` لدفعة `pending` أو `intent_recorded` (بأثر تدقيق دائم، بلا حذف أدلة)، و`/attachments_clear` لـ`expired`/`rejected`. `dispatching`/`uncertain` غير قابلة للإلغاء (النتيجة البعيدة مجهولة) وتحجب محادثتها فقط عند ارتباط موثوق.
+التفاصيل:
 `docs/decisions/OHB2-DEF001-FINAL-CONVERSATION-SCOPE-AMENDMENT.md`.
+
+**سباق القبول (F-5):** لو دفعة مرفقات حاجبة اتكتبت **بعد** تصنيف التوجيه وقبل قبول البرومت في `outbox`،
+القبول يعيد التصنيف داخل نفس معاملة `BEGIN IMMEDIATE` ويرفض البرومت (نفس رسالة unresolved) بلا صف `outbox`
+وبلا إرسال؛ الدفعة لا تُلغى ولا تُحذف.
 
 | الأمر | الاستخدام |
 | --- | --- |
 | `/attachments` | عرض دفعات المرفقات للمالك (المعرّف، الحالة، المحادثة) — بدون نص أو مسار ملف |
-| `/attachments_clear <batch_id> confirm` | إخلاء صريح لدفعة `expired`/`rejected` **واحدة فقط**. لا يزيل حجب `delivered`/`failed`/`TERMINAL_ASSOCIATED`/`TERMINAL_UNPROVEN`، ولا يحذف ملفات أو صفوف |
+| `/attachments_clear <batch_id> confirm` | إخلاء صريح لدفعة `expired`/`rejected` **واحدة فقط**. بعد الإخلاء لا تُحجب تلك الدفعة كـ`TERMINAL_UNPROVEN` (إلا إذا بقيت دفعة نهائية أخرى غير مُبرَّأة ضمن نطاق المحادثات المستهدفة وفق `_conversation_in_scope`)؛ لا يزيل `TERMINAL_ASSOCIATED` الناتج عن دليل هوية الرسالة الواردة، ولا يزيل حجب `delivered`/`failed`، ولا يحذف ملفات أو صفوف |
 | `/attachments_cancel <batch_id> confirm` | إلغاء صريح لدفعة `pending` أو `intent_recorded` **واحدة فقط** (بأثر تدقيق). لا يحذف/ينقل أي ملف أو صف أو دليل هوية، ولا يمسح التوجيه؛ الدفعة الملغاة غير قابلة للكنس |
 | `/outbox` | عرض محدود للسجلات **غير المنتهية** (prompt/creation): المعرّف، الحالة، المحاولات، آخر تحديث — **بدون نص البرومت** |
 | `/outbox_status <prompt:id \| creation:id>` | تفاصيل سجل واحد (الحالة، المحاولة، آخر خطأ، الطوابع الزمنية) |

@@ -42,6 +42,7 @@ from .db import (
     DEDUPE_RETRY_DELAYS as _DEDUPE_RETRY_DELAYS,
     AttachmentRoutingState,
     AttachmentSelectionPending,
+    AttachmentStateChangedAtAcceptance,
     AutoReviewConflict,
     is_transient_sqlite_error as _is_transient_sqlite_error,
 )
@@ -3364,20 +3365,25 @@ async def _handle_accompanying_text(
     ترجّع **True** لو تعاملت مع التحديث (نيّة متينة أو رفض نهائي مسجّل)، و**False** لو
     التحديث مالوش علاقة بدفعة معلّقة (يمشي لمسار البرومت العادي زي ما هو).
 
-    السياسة (fail-closed، D-29/D-32/D-34):
+    السياسة (fail-closed، D-29/D-32/D-34 — محدَّثة بـOHB2-DEF001-FINAL):
     - **`NONE` مُتحقَّق** (لا دفعة ذات صلة بالمالك بعد استنفاد كل الفحوص) ⇒ False (سلوك A0/A2).
-    - **دفعة غير محسومة** (`intent_recorded`/`dispatching`/`uncertain`) ⇒ **تحجب** البرومت
-      العادي (فشل مغلق) — حتى لو لمحادثة أخرى (D-32). الرفض نهائي مؤهّل للإقرار.
+    - **دفعة غير محسومة** (`intent_recorded`/`dispatching`/`uncertain`) في **محادثة النصّ
+      المستهدفة** ⇒ **تحجب** البرومت العادي (فشل مغلق). دفعة في محادثة أخرى لنفس المالك لا
+      تحجب. الارتباط غير الموثوق (محادثة فارغة/دليل هوية مفقود أو متعارض) يفشل مغلقًا على
+      نطاق المالك. الرفض نهائي مؤهّل للإقرار.
     - **دفعة حيّة واحدة بالضبط** ⇒ نصّ **مؤهّل** (D-28) ⇒ نيّة متينة (`intent_recorded` + النصّ +
       دليل الهوية + `durable_intent_recorded`) ذرّيًّا؛ نصّ **غير مؤهّل** ⇒ `rejected_ineligible`.
-    - **أكثر من دفعة حيّة**، أو **دفعة حيّة لمحادثة أخرى**، أو **لا اختيار**، أو **اختيار لمحادثة
-      مختلفة**، أو **شاهد حذف** ⇒ **غموض ⇒ فشل مغلق**: `rejected_ineligible` (نهائي) + ردّ
-      توضيحي. **مفيش** ربط بأحدث دفعة، **مفيش** استبدال محادثة، **مفيش** تحويل لبرومت عادي.
-    - **دفعة `pending` منتهية** (بلا حيّة) ⇒ `rejected_ineligible` (لا إحياء/لا تحويل تلقائي).
-    - **دفعة نهائية** (`delivered`/`expired`/`rejected`/`failed`) ⇒ **فشل مغلق (D-34)**:
-      `TERMINAL_UNPROVEN` عند غياب دليل هوية الرسالة، و`TERMINAL_ASSOCIATED` عند وجوده ⇒ كلاهما
-      `rejected_ineligible` (لا سقوط لمسار البرومت/`_send_prompt`/`outbox`، ولا تحويل/إحياء
-      تلقائي). غياب دليل الهوية **ليس** دليلًا على رسالة جديدة.
+    - **أكثر من دفعة حيّة في المحادثات المستهدفة**، أو **دفعة حيّة لمحادثة مستهدفة مختلفة عن
+      الاختيار**، أو **لا اختيار**، أو **اختيار لمحادثة مختلفة**، أو **شاهد حذف** ⇒ **غموض ⇒
+      فشل مغلق**: `rejected_ineligible` (نهائي) + ردّ توضيحي. **مفيش** ربط بأحدث دفعة،
+      **مفيش** استبدال محادثة، **مفيش** تحويل لبرومت عادي.
+    - **دفعة `pending` منتهية في المحادثات المستهدفة** (بلا حيّة) ⇒ `rejected_ineligible`
+      (لا إحياء/لا تحويل تلقائي).
+    - **دفعة نهائية** (`delivered`/`expired`/`rejected`/`failed`) **في المحادثات المستهدفة**
+      ⇒ **فشل مغلق (D-34)**: `TERMINAL_UNPROVEN` عند غياب دليل هوية الرسالة، و
+      `TERMINAL_ASSOCIATED` عند وجوده ⇒ كلاهما `rejected_ineligible` (لا سقوط لمسار
+      البرومت/`_send_prompt`/`outbox`، ولا تحويل/إحياء تلقائي). غياب دليل الهوية **ليس**
+      دليلًا على رسالة جديدة. دفعة نهائية في محادثة أخرى لا تحجب.
 
     **محلي فقط:** لا نداء بعيد، ولا صفّ `outbox`، ولا إرسال. «إعادة التحقّق» (D-26) = هوية الاختيار
     + ملكية تيليجرام (المستخدم نفسه مالك الحالة والدفعة) + الربط بالضبط + صلاحية الدفعة + شاهد
@@ -3429,7 +3435,7 @@ async def _handle_accompanying_text(
         return True
 
     if state is AttachmentRoutingState.MULTI_LIVE:
-        # غموض على مستوى المستخدم (أكثر من دفعة حيّة، نفس المحادثة أو عبر محادثات) ⇒ فشل مغلق.
+        # غموض في المحادثات المستهدفة (أكثر من دفعة حيّة) ⇒ فشل مغلق.
         await _reject_accompanying_text(
             update, context, ATTACHMENT_TEXT_AMBIGUOUS_TEXT, reason="multi_batch"
         )
@@ -3854,14 +3860,25 @@ async def _send_prompt(
     )
     message = getattr(update, "message", None)
     reply_to = getattr(message, "reply_to_message", None)
-    out_id = db.add_or_group_outbox(
-        conversation_id, chat_id, text, outbox.now_iso(), reengage=True,
-        update_id=_update_id(update), consume_awaiting=consume_awaiting,
-        telegram_message_id=getattr(message, "message_id", None),
-        reply_to_message_id=getattr(reply_to, "message_id", None),
-        expected_routing=expected_routing,
-        consume_expired=consume_expired,
-    )
+    try:
+        out_id = db.add_or_group_outbox(
+            conversation_id, chat_id, text, outbox.now_iso(), reengage=True,
+            update_id=_update_id(update), consume_awaiting=consume_awaiting,
+            telegram_message_id=getattr(message, "message_id", None),
+            reply_to_message_id=getattr(reply_to, "message_id", None),
+            expected_routing=expected_routing,
+            consume_expired=consume_expired,
+            block_on_attachment_state=update.effective_user.id,
+        )
+    except AttachmentStateChangedAtAcceptance:
+        # OHB2-DEF001-POST-AUDIT (F-5): an attachment batch became blocking in the target
+        # conversation after the early classification. The outbox transaction rolled back
+        # (no row, no consumed awaiting state); reject instead of dispatching the prompt.
+        await _reject_accompanying_text(
+            update, context, ATTACHMENT_TEXT_UNRESOLVED_TEXT,
+            reason="attachment_state_changed_at_acceptance",
+        )
+        return
     if out_id == 0:
         # OHB2-WP-03 (DEF-003): `out_id == 0` may mean a duplicate update, an expired/
         # consumed one-shot state, a deleted target, or (F-07) a routing target that

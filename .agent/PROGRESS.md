@@ -1,3 +1,104 @@
+# PROGRESS — OHB2-DEF001-POST-AUDIT-HARDENING (2026-12-11)
+
+## Goal
+معالجة ملاحظات E6 دون إعادة فتح العزل المُتحقَّق: توثيق مصدر صحيح، إصلاح تأكيدات ضعيفة،
+اختبارات سباق حتمية، تمرير أوامر حقيقية، وإغلاق سباق التصنيف→القبول.
+
+## Acceptance criteria
+1. F-1: لا docstring/تعليق يصف الحجب على نطاق المالك كقاعدة عامة؛ النص يطابق العزل بالمحادثة + fail-closed للارتباط غير الموثوق. ✅
+2. T-1/T-2: لا `if False else True` ولا `len(kw)==2`؛ التأكيدات تفشل تحت التخريب. ✅
+3. T-3: اختبارات تمر عبر `Application.process_update` للـCommandHandler الحقيقي. ✅
+4. T-4: سباقان حتميان (cancel-wins / reaper-wins) بلا `sleep`/barrier احتمالي. ✅
+5. F-5: قبول البرومت يعيد التصنيف ذرّيًا داخل `BEGIN IMMEDIATE`؛ لا صف outbox عند الحجب. ✅
+6. F-2: مصدر السلطة موثّق بصدق كـUNVERIFIED؛ لا ادعاء اعتماد. ✅
+7. الحزمة الكاملة + gates + pyflakes/bandit نظيفة. ✅ (4245 passed؛ pyflakes 0؛ bandit High 0؛ gates OK؛ diff-check نظيف)
+8. لا كسر للسلوك المُتحقَّق: كل اختبارات DEF001 تظل خضراء. ✅ (مبدئيًا 82)
+
+## Changes
+- `bot/db.py`: تصحيح تعليق/docstrings؛ `AttachmentStateChangedAtAcceptance`؛ `block_on_attachment_state` في `add_or_group_outbox` مع إعادة تصنيف ذرّية.
+- `bot/handlers.py`: استيراد الاستثناء؛ `_send_prompt` يحوّل السباق إلى `rejected_ineligible` + رسالة unresolved؛ تصحيح docstring.
+- `tests/test_ohb2_def001_conversation_scoped_unresolved.py`: T-1/T-2 + ضابط سلبي حتمي.
+- `tests/test_ohb2_def001_reaper.py`: استبدال سباق barrier بسباقين حتميين.
+- `tests/test_ohb2_def001_command_dispatch.py` (جديد): 5 اختبارات dispatch حقيقية.
+- `tests/test_ohb2_def001_f5_acceptance_race.py` (جديد): 4 اختبارات سباق قبول.
+- `docs/decisions/OHB2-DEF001-FINAL-CONVERSATION-SCOPE-AMENDMENT.md`: قسم Provenance.
+- `docs/OPERATIONS_RUNBOOK.md`: سلوك سباق القبول.
+- `docs/audits/OHB2-DEF001-OWNER-WIDE-BLOCKING-REPORT.md`: §9.
+
+## Verification
+- Focused: **82 passed** ثم **83 passed** بعد إضافة ضابط T-1 الحتمي (5 command + 4 F-5 + 74 prior/updated).
+- Mutation controls (restored + SHA-verified): F-5 guard disabled → 2 fail/2 pass؛ unresolved scoping disabled → T-1 control fails؛ `message_id` renamed → T-2 fails؛ registration removed → 4 dispatch fail؛ unconditional reaper CAS → cancel-wins fails؛ cancel-expired allowed → reaper-wins fails.
+- Full suite: **4245 passed, 0 failed, 0 skipped** (350.35s).
+- `python -m pyflakes bot/ automation/ tools/ main.py tests/` → 0.
+- `python -m bandit -r bot/ automation/ tools/ main.py -lll -s B613` → No issues identified (High 0).
+- `python3 tools/check_quality_gates.py` → OK (G1–G7).
+- `git diff --check` → نظيف.
+- CI: NOT RUN (no push). E6: BLOCKED. E7: not granted. Notion: not connected.
+
+---
+
+# PROGRESS — OHB2-DEF001-FINAL-VERIFICATION (2026-12-11)
+
+## Goal
+تحقق مستقل عدائي من إغلاق `OHB2-DEF001-FINAL`: عزل المحادثات لكل حالات المرفقات، إلغاء `intent_recorded` المُدقَّق، وسلامة الـreaper — مع إغلاق فجوة اختبار الإلغاء على مستوى المعالج واختبار الـreaper.
+
+## Status
+`PARTIAL` — معايير القبول 1–6 مُستوفاة بالأدلة؛ المعيار 7 (Notion «قائمة») غير مُستوفى لأن الموصّل غير متصل. CI: **NOT RUN** (لا push بدون تصريح). **لا commit/push.**
+
+## Acceptance criteria
+1. عزل كامل بين المحادثات (كل الاتجاهات/الحالات) — ✅.
+2. اختبارات إلغاء فعلية على مستوى المعالج — ✅ 18.
+3. اختبارات `AttachmentReaper` مستقلة — ✅ 16.
+4. صحة قرارات المالك المعدَّلة — ✅ للمحتوى، ⚠️ سلطة التعديل غير موثّقة (F-2).
+5. الحزمة الكاملة + بوابات الجودة — ✅ 4234 passed؛ pyflakes 0؛ bandit High 0؛ gates OK.
+6. لا عيب Critical/High في دورة حياة المرفقات — ✅.
+7. توثيق + Notion — التوثيق ✅، Notion ❌ (غير متصل).
+
+## Baseline
+- `main` @ `9c8b47569efac773bdcab4dccbf6baa332ee6cd9`، tree `f9b224b7de1e2714ead5c134f4f1a342b120fbf6`، worktree نظيف.
+- `origin/agent/ohb2-def001` على نفس الـcommit.
+- لم يُعدَّل كود إنتاج (تحقق SHA بعد كل تخريب: `bot/db.py` `7b77868d9287…`، `bot/handlers.py` `a393aebaacd4…`).
+
+## Done
+- تدقيق مصدر كامل: `handle_text` → `_handle_accompanying_text` → `classify_attachment_routing` → `_send_prompt`؛ لا فحص بديل على نطاق المالك.
+- التحقق من الثوابت الثمانية باختبارات فعلية (عزل A↔B، نفس المحادثة، fail-closed للارتباط، ثبات الهدف، منع التوجيه الخاطئ، عدم إحياء نهائي، حفظ الأدلة).
+- اختبارات معالج جديدة: `tests/test_ohb2_def001_handler_cancel.py` (18).
+- اختبارات reaper جديدة: `tests/test_ohb2_def001_reaper.py` (16).
+- +3 اختبارات اتجاه في `tests/test_ohb2_def001_conversation_scoped_unresolved.py`.
+- 8 اختبارات تخريب (M1–M8) كلها مكتشفة ومُستعادة.
+- تحديث تقرير التدقيق `docs/audits/OHB2-DEF001-OWNER-WIDE-BLOCKING-REPORT.md` §8.
+
+## Verification (أوامر ونتائج فعلية)
+- `python -m pytest -q tests/test_ohb2_def001_handler_cancel.py tests/test_ohb2_def001_reaper.py` → **34 passed** ×10 (0 فشل).
+- `python -m pytest -q tests/test_ohb2_def001_conversation_scoped_unresolved.py` → **38 passed**.
+- حزمة DEF001/الإلغاء ذات الصلة → **331 passed**.
+- `python -m pytest -q` → **4234 passed, 0 failed, 0 skipped** (354.78s).
+- `python -m pyflakes bot/ automation/ tools/ main.py tests/` → 0.
+- `python -m bandit -r bot/ automation/ tools/ main.py -lll -s B613` → No issues identified.
+- `python3 tools/check_quality_gates.py` → OK.
+- `git diff --check` → نظيف.
+- mutation: M1 8F، M8 9F، M2 1F، M3 5F، M4 3F، M5 11F، M6 2F، M7 2F.
+
+## Known issues / findings
+- **F-1 (LOW):** docstrings متقادمة في `bot/db.py` و`bot/handlers.py` تصف نطاق المالك القديم؛ لا أثر سلوكي — إصلاح منفصل.
+- **F-2 (MEDIUM):** سلطة تعديل القرارات (تعليم المالك) غير موثّقة داخل المستودع؛ لا يُدَّعى اعتماد رسمي.
+- **F-3 (INFO):** `dispatching`/`uncertain` بلا تعافٍ حتى Stage B.
+- **F-4 (INFO):** بايتات `cancelled` تُحفظ دائمًا (غير قابلة للكنس).
+- **F-5 (INFO):** `delivered`/`failed` بلا مُنتِج؛ اختبارات قاعدة مباشرة فقط.
+- Notion: لم يُحدَّث (موصّل غير متصل). CI: NOT RUN.
+- **E6:** `INDEPENDENT_REVIEW_BLOCKED` (لا مُراجع بهوية منفصلة؛ هذا التدقيق E0–E4 وليس E6). **E7:** غير ممنوح.
+
+## Assumptions
+- «Handler-level» = استدعاء `handlers.attachments_cancel` بـUpdate/Context حقيقيين (نمط الاختبارات القائمة)؛ إرسال أمر عبر `process_update` لا يوجّه CommandHandler في PTB 22.8 لأن البوت الوهمي بلا `username`، فلم يُستخدم كدليل.
+- «Not verified» يُعلَن صراحةً ولا يُدَّعى نجاحه.
+
+## Next
+1. تحديث Notion «قائمة» عند توفر الموصّل.
+2. إصلاح docstrings المتقادمة (F-1) في مهمة منفصلة.
+3. CI عند التصريح بـpush.
+
+---
+
 # PROGRESS — OHB2-DEF001-FINAL (2026-12-12)
 
 ## Goal

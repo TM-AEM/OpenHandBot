@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import threading
 from datetime import datetime, timezone
 
@@ -119,6 +120,58 @@ def test_unresolved_in_A_still_blocks_text_for_A(tmp_path, monkeypatch):
     assert a.replies == [h_mod.ATTACHMENT_TEXT_UNRESOLVED_TEXT]
     assert _snapshot(a.db, "bA") == before
     _no_remote(a)
+
+
+def test_unresolved_in_B_does_not_block_text_for_A(tmp_path, monkeypatch):
+    # OHB2-DEF001-FINAL: الاتجاه العكسي — نيّة في B لا تحجب نصّ A.
+    a = _harness(tmp_path, monkeypatch, _client())
+    _real_intent(a.db, "bB", CID_B)
+    before = _snapshot(a.db, "bB")
+    a.route(CID_A)
+
+    a.process(U_D1 + 50, "برومت للمحادثة A")
+    a.h.deliver_pending()
+
+    assert a.h.client.sends == [(CID_A, "برومت للمحادثة A")]
+    assert a.db.update_outcome(U_D1 + 50) != uo.REJECTED_INELIGIBLE
+    assert _snapshot(a.db, "bB") == before
+
+
+def test_unrelated_conversation_is_none_with_unresolved_in_A(tmp_path):
+    # OHB2-DEF001-POST-AUDIT (T-1 negative control): deterministic unit-level check that
+    # an `intent_recorded` batch in A never blocks B. Disabling unresolved scoping makes
+    # this UNRESOLVED and fails here (and in the handler-level isolation tests).
+    db = Database(str(tmp_path / "t.sqlite3"))
+    _real_intent(db, "bA", CID_A)
+    assert _classify(db, {CID_B}).state is AttachmentRoutingState.NONE
+    assert _classify(db, {CID_A}).state is AttachmentRoutingState.UNRESOLVED
+
+
+def test_live_pending_in_A_does_not_block_text_for_B(tmp_path, monkeypatch):
+    # D-29 القديمة (حاجز غموض على مستوى المالك) مُستبعدة: دفعة حيّة في A لا تحجب نصّ B.
+    a = _harness(tmp_path, monkeypatch, _client())
+    a.mkbatch(CID_A, t0=_live_t0(), batch_id="bA")
+    a.route(CID_B)
+
+    a.process(U_D1 + 51, "برومت للمحادثة B")
+    a.h.deliver_pending()
+
+    assert a.h.client.sends == [(CID_B, "برومت للمحادثة B")]
+    assert a.db.get_attachment_batch("bA").status == ATTACHMENT_BATCH_PENDING
+
+
+def test_terminal_in_A_does_not_block_text_for_B(tmp_path, monkeypatch):
+    # D-34/N-2 القديمة (حجب نهائي عبر المحادثات) مُستبعدة لمحادثة غير مرتبطة.
+    a = _harness(tmp_path, monkeypatch, _client())
+    a.mkbatch(CID_A, t0=_expired_t0(), batch_id="bA",
+              status=ATTACHMENT_BATCH_EXPIRED)
+    a.route(CID_B)
+
+    a.process(U_D1 + 52, "برومت للمحادثة B")
+    a.h.deliver_pending()
+
+    assert a.h.client.sends == [(CID_B, "برومت للمحادثة B")]
+    assert a.db.get_attachment_batch("bA").status == ATTACHMENT_BATCH_EXPIRED
 
 
 def test_reply_kind_target_with_unresolved_is_blocked(tmp_path, monkeypatch):
@@ -359,15 +412,20 @@ def test_redelivered_text_of_cancelled_intent_is_not_dispatched(tmp_path):
         update_id=9_100_001, chat_id=CHAT_ID, message_id=7777,
     )
     assert db.cancel_pending_attachment_batch(OWNER_ID, "bA", now=_now()) == "cancelled"
-    import inspect
+    # OHB2-DEF001-POST-AUDIT (T-2): explicit contract assertions — no silent skip when a
+    # required parameter disappears or changes incompatibly.
     params = inspect.signature(db.classify_attachment_routing).parameters
-    kw = {}
     for name in ("chat_id", "message_id"):
-        if name in params:
-            kw[name] = CHAT_ID if name == "chat_id" else 7777
-    if len(kw) == 2:
-        r = db.classify_attachment_routing(OWNER_ID, now_iso=_now(), target_conversation_ids={CID_B}, **kw)
-        assert r.state is AttachmentRoutingState.TERMINAL_ASSOCIATED
+        assert name in params, f"classify_attachment_routing must accept {name}"
+        assert params[name].kind in (
+            inspect.Parameter.KEYWORD_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        ), f"{name} must be keyword-usable"
+    r = db.classify_attachment_routing(
+        OWNER_ID, now_iso=_now(), target_conversation_ids={CID_B},
+        chat_id=CHAT_ID, message_id=7777,
+    )
+    assert r.state is AttachmentRoutingState.TERMINAL_ASSOCIATED
 
 
 def test_other_owner_cannot_cancel_or_clear(tmp_path):
@@ -457,10 +515,15 @@ def test_concurrent_intent_cancel_and_classify_stay_consistent(tmp_path):
         else:
             assert results["intent"] is None and ident == () and row[1] is None
         assert _audit(setup, batch_id) is not None
+        # OHB2-DEF001-POST-AUDIT (T-1): assert the worker's *actual* concurrent
+        # classification for B. The batch lives in A, so B must be NONE (no transition
+        # observed) or CANCELLED (cancel already committed); it must never be a blocking
+        # state. The deterministic negative control for this rule is
+        # `test_unrelated_conversation_is_none_with_unresolved_in_A`.
         assert results["state_b"] in (
-            AttachmentRoutingState.NONE, AttachmentRoutingState.CANCELLED,
-            AttachmentRoutingState.LIVE, AttachmentRoutingState.UNRESOLVED,
-        ) if False else True
+            AttachmentRoutingState.NONE,
+            AttachmentRoutingState.CANCELLED,
+        ), results["state_b"]
         assert _classify(setup, {CID_B}).state is not AttachmentRoutingState.UNRESOLVED
         # نظّف الدفعة عشان ما تأثّرش على الجولة اللي بعدها (مفيش MULTI_LIVE)
         setup._conn.execute("UPDATE attachment_batches SET status='delivered' WHERE batch_id=?", (batch_id,))

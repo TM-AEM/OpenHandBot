@@ -446,7 +446,8 @@ ATTACHMENT_BATCH_REAPABLE_STATUSES = frozenset(
 )
 
 # OHB2-P0-A3/D-32 (F1-1a/F1-1b)، محدَّث بـD-34: تصنيف **صريح** لحالات الدفعة عند حدّ توجيه النصّ في A3.
-# القاعدة الحاكمة: حالات **غير محسومة** (لسه فيها نيّة/إرسال معلّق) بتحجب البرومت العادي؛
+# القاعدة الحاكمة (OHB2-DEF001-FINAL): حالات **غير محسومة** (لسه فيها نيّة/إرسال معلّق) بتحجب
+# البرومت العادي **في محادثتها فقط** لما الارتباط موثوق (وإلا fail-closed على نطاق المالك)؛
 # وحالات **نهائية** بتحجب كذلك (D-34: غياب دليل الهوية **مش** دليل على رسالة جديدة) — مش بتسقط
 # لمسار البرومت/`_send_prompt`/`outbox`، ولا بتصرّح بتحويل/إعادة نصّ قديم.
 #   - unresolved: النيّة/الإرسال لسه معلّق ⇒ **تحجب** (فشل مغلق). `intent_recorded` = نيّة
@@ -496,6 +497,16 @@ class AttachmentBatchStateChanged(RuntimeError):
 
     يُرفع داخل معاملة الإضافة عندما يخسر الطلب سباقاً مع الإلغاء/الانتهاء/النيّة؛
     المستدعي يحوّله إلى رفض مغلق (بلا كتابة عنصر ولا ملف)، لا إلى نجاح.
+    """
+
+
+class AttachmentStateChangedAtAcceptance(RuntimeError):
+    """OHB2-DEF001-POST-AUDIT (F-5): سباق مرفقات عند حدّ قبول البرومت النهائي.
+
+    يُرفع داخل معاملة `add_or_group_outbox` (`BEGIN IMMEDIATE`) لو التصنيف الذرّي عند
+    حدّ القبول وجد دفعة مرفقات حاجبة في المحادثة الهدف بعد ما التصنيف المبكّر قال
+    `NONE`. المستدعي (`_send_prompt`) يحوّله إلى رفض مغلق (`rejected_ineligible` +
+    رسالة unresolved)، بلا صفّ `outbox` وبلا إرسال، ولا يلغي/يحذف الدفعة.
     """
 
 
@@ -2711,8 +2722,11 @@ class Database:
         """كل الدفعات **الحيّة المعلّقة** للمستخدم عبر **كل** المحادثات (D-29).
 
         «حيّة» = `status=pending` و`T0 + 15د > now` (نفس `ATTACHMENT_BATCH_TTL`، بلا تمديد).
-        الغرض: كشف **الغموض على مستوى المستخدم** (أكثر من دفعة حيّة ⇒ فشل مغلق)، وكشف دفعة
-        حيّة **لمحادثة أخرى**. قراءة فقط؛ ما بتحوّلش ولا بتنهي أي دفعة (الإنهاء سلوك منفصل).
+        الدالة دي **قراءة خام على نطاق المالك**: بترجّع كل الدفعات الحيّة عشان
+        `classify_attachment_routing` يطبّق عليها نطاق المحادثات المستهدفة. **بعد
+        OHB2-DEF001-FINAL**، أكثر من دفعة حيّة لا تُعدّ غموضًا على مستوى المالك؛ الغموض
+        (`MULTI_LIVE`) يُحسب فقط من الدفعات الحيّة **داخل المحادثات المستهدفة**. قراءة فقط؛
+        ما بتحوّلش ولا بتنهي أي دفعة (الإنهاء سلوك منفصل).
         `t0` غير صالح ⇒ الدفعة **مش حيّة** (fail-closed، نفس `batch_deadline`).
         """
         rows = self._conn.execute(
@@ -2783,9 +2797,14 @@ class Database:
         """كل الدفعات **غير المحسومة** للمستخدم عبر **كل** المحادثات (D-32/F1-1a).
 
         «غير محسومة» = حالة ضمن `ATTACHMENT_BATCH_UNRESOLVED_STATUSES`
-        (`intent_recorded`/`dispatching`/`uncertain`): لسه فيها نيّة/إرسال معلّق ⇒ **تحجب**
-        البرومت العادي (فشل مغلق)، حتى لو الدفعة تخصّ محادثة أخرى لنفس المستخدم.
-        نطاق **المالك** إلزامي (`telegram_id`) ⇒ عزل بين المستخدمين. قراءة فقط.
+        (`intent_recorded`/`dispatching`/`uncertain`). الدالة دي **قراءة خام على نطاق
+        المالك**: بترجّع كل دفعات المالك بغضّ النظر عن المحادثة، عشان يستخدمها
+        `blocking_unresolved_attachment_batches`/`classify_attachment_routing` في تطبيق
+        نطاق المحادثة المستهدفة. **الحجب الفعلي** (OHB2-DEF001-FINAL): دفعة ذات ارتباط
+        موثوق بتحجب نصّ **محادثتها هي فقط**؛ دفعة في محادثة أخرى لنفس المالك لا تحجب نصًّا
+        لمحادثة غير مرتبطة. الارتباط غير الموثوق (محادثة فارغة/دليل هوية مفقود أو متعارض)
+        يفشل مغلقًا على نطاق المالك. نطاق **المالك** إلزامي (`telegram_id`) ⇒ عزل بين
+        المستخدمين. قراءة فقط.
         """
         rows = self._conn.execute(
             "SELECT * FROM attachment_batches WHERE telegram_id=? AND status IN "
@@ -2802,15 +2821,16 @@ class Database:
         """الدفعات غير المحسومة التي **تحجب** نصًّا هدفه `conversation_ids` (OHB2-DEF001).
 
         `conversation_ids=None` ⇒ نطاق **المالك كله** (السلوك القديم، fail-closed) — لمن لا
-        يعرف هدف النصّ. غير ذلك، دفعة `intent_recorded` تحجب **فقط** لو محادثتها ضمن الهدف؛
-        دفعة في محادثة أخرى لا تحجب نصًّا لمحادثة غير مرتبطة بها (النيّة محلية متينة ومربوطة
-        بمحادثتها، ولا تُنقَل لمحادثة تانية أبدًا).
+        يعرف هدف النصّ. غير ذلك، **كل** حالات `ATTACHMENT_BATCH_UNRESOLVED_STATUSES`
+        (`intent_recorded`/`dispatching`/`uncertain`) تحجب **فقط** لو محادثتها ضمن الهدف؛
+        دفعة في محادثة أخرى لا تحجب نصًّا لمحادثة غير مرتبطة بها (النيّة/الإرسال محليان
+        ومرتبطان بمحادثتهما، ولا يُنقلان لمحادثة تانية أبدًا).
 
         الحجب يبقى على نطاق المالك (fail-closed) في الحالات اللي الارتباط فيها مش قابل للإثبات:
-        - `dispatching`/`uncertain`: نتيجة إرسال بعيد مجهولة (مراحل B بلا منطق انتقال)، وقرار
-          D-32 ما فرّق بينها وبين `intent_recorded` ⇒ ما بنضيّقش نطاقها بلا قرار مالك.
         - `conversation_id` فارغ/غير نصّي، أو دليل هوية الرسالة (`attachment_message_identity`)
           مفقود أو يشير لمحادثة مختلفة عن الدفعة ⇒ ارتباط غير موثوق ⇒ ما نستنتجش المحادثة.
+          (`dispatching`/`uncertain` بلا مُنتِج حاليًا؛ لو وُجدت بدليل هوية متطابق تُعامل
+          مثل `intent_recorded`: تحجب محادثتها فقط.)
 
         قراءة فقط؛ لا تحوّل ولا تحذف ولا تعيد كتابة أي دفعة أو دليل هوية.
         """
@@ -2853,16 +2873,22 @@ class Database:
         return [self._row_to_attachment_batch(row) for row in rows]
 
     def has_terminal_attachment_batch(self, telegram_id: int) -> bool:
-        """هل فيه أي دفعة **نهائية** (`delivered`/`expired`/`rejected`/`failed`) للمستخدم؟
-        (D-32/F1-1a؛ سلوك الحجب محدَّث بـ D-34.)
+        """هل فيه أي دفعة نهائية خام (delivered/expired/rejected/failed) للمالك؟
 
-        غرضها: تمييز «حالة نهائية» عن «مفيش أي دفعة» لأغراض التصنيف/التدقيق. **D-34:** وجود
-        دفعة نهائية **بيحجب** الآن (مش بيسقط لمسار البرومت) — التصنيف بيرجّع `TERMINAL_ASSOCIATED`
-        (دليل هوية مُثبَت) أو `TERMINAL_UNPROVEN` (بلا دليل هوية)، و**مش** `NONE`. (ده ألغى سلوك
-        D-32 بند 2 القديم اللي كان يقول الدفعة النهائية ما بتحجبش بذاتها.) نطاق **المالك** إلزامي
-        (`telegram_id`) ⇒ عزل بين المستخدمين. قراءة فقط. **OHB2-WP01:** الدالة دي ترجّع
-        وجود أي دفعة نهائية خام (حتى لو expired/rejected مُبرَّأة)؛ التصنيف هو اللي يطبّق
-        استثناء الـclearance الصريح.
+        قراءة فقط، بلا تصنيف وبلا فحص هوية. `True` هنا **لا يعني** أن نصًّا معيّنًا
+        محجوب: `classify_attachment_routing` هو الذي يطبّق نطاق المحادثة والـclearance.
+        هذه الدالة لا تفحص `conversation_id` ولا `attachment_message_identity`؛ لذلك
+        لا يجوز تفسير `True` كـ«ارتباط غير موثوق» أو كحجب على نطاق المالك.
+
+        - live/terminal: `classify` يطبّق `_conversation_in_scope` على
+          `attachment_batches.conversation_id`؛ blank/غير نصّي ⇒ owner-wide fail-closed.
+        - unresolved: `classify` يطبّق `_unresolved_batch_blocks_targets`؛ blank/غير نصّي
+          أو دليل هوية مفقود/متعارض ⇒ owner-wide fail-closed؛ وإلا فمحادثة الدفعة فقط؛
+          تعارض الهوية في live/terminal لا يوسّع الحجب خارج `conversation_id`.
+        - الصفوف التاريخية/التالفة: تُرصد ولا تُصحَّح هنا.
+
+        **OHB2-WP01:** الدالة ترجّع وجود أي دفعة نهائية خام (حتى لو
+        expired/rejected مُبرَّأة)؛ التصنيف هو اللي يطبّق استثناء الـclearance.
         """
         row = self._conn.execute(
             "SELECT 1 FROM attachment_batches WHERE telegram_id=? "
@@ -3102,12 +3128,22 @@ class Database:
         نطاق كل الاستعلامات **بالمالك** (`telegram_id`) ⇒ عزل بين المستخدمين. الترتيب:
 
         1. **حالات غير محسومة** (`intent_recorded`/`dispatching`/`uncertain`) ⇒ `UNRESOLVED`
-           (تحجب). **OHB2-DEF001:** لو `target_conversation_ids` معطاة، دفعة `intent_recorded`
-           ذات ارتباط موثوق بمحادثتها تحجب **فقط** النصّ الموجَّه لمحادثتها (انظر
-           `blocking_unresolved_attachment_batches`)؛ `None` ⇒ نطاق المالك كله كما كان.
-        **OHB2-DEF001-FINAL (يستبدل نطاق المالك في D-29/D-32/D-34-N2):** البنود 2–5 كمان
-        بتتقيّد بالمحادثات الهدف (`target_conversation_ids`) لما الارتباط موثوق؛ دليل هوية
-        الرسالة الواردة يفوز دائمًا (`TERMINAL_ASSOCIATED`) بغض النظر عن المحادثة.
+           (تحجب). **OHB2-DEF001-FINAL:** لو `target_conversation_ids` معطاة، **كل** حالة
+           غير محسومة ذات ارتباط موثوق بمحادثتها تحجب **فقط** النصّ الموجَّه لمحادثتها
+           (انظر `blocking_unresolved_attachment_batches`)؛ `None` ⇒ نطاق المالك كله.
+           الارتباط غير الموثوق (محادثة فارغة/دليل هوية مفقود أو متعارض) يفشل مغلقًا على
+           نطاق المالك.
+        **OHB2-DEF001-FINAL (يستبدل نطاق المالك في D-29/D-32/D-34-N2):** البنود 2–5
+        بتتقيّد بالمحادثات الهدف (`target_conversation_ids`) باستخدام
+        `attachment_batches.conversation_id` فقط. **الحالات غير المحسومة (البند 1)**
+        هي الوحيدة التي تفحص تعارض/غياب صفوف `attachment_message_identity` مقابل
+        `conversation_id`: غياب/تعارض الدليل فيها يفشل مغلقًا على نطاق المالك.
+        الحالات live/terminal **لا** تفحص تعارض الهوية: `conversation_id` الفارغ/غير
+        النصّي يفشل مغلقًا على نطاق المالك، لكن تعارض صفوف الهوية مع `conversation_id`
+        لا يوسّع الحجب خارج `conversation_id` (سلوك مقصود بموجب تعديل DEF-001؛ راجع
+        `_conversation_in_scope`). دليل هوية الرسالة الواردة نفسه
+        (`message_identity_batch_id`) يفوز دائمًا (`TERMINAL_ASSOCIATED`) بغض النظر
+        عن المحادثة.
         2. **أكثر من دفعة `pending` حيّة** ⇒ `MULTI_LIVE` (غموض ⇒ فشل مغلق).
         3. **دفعة `pending` حيّة واحدة** ⇒ `LIVE` (مسار النصّ المصاحب؛ يبقى ربط route/الملكية
            والتحقّق النهائي للمعالج).
@@ -3128,8 +3164,9 @@ class Database:
 
         **D-34 (تعريف `NONE` الصريح — P-1):** `NONE` يُعاد **فقط** بعد تصنيف **ناجح ومكتمل
         ومقيَّد بالمالك** يُثبت أنّه **لا توجد أي حالة دفعة ذات صلة** تربط الرسالة الواردة بدفعة
-        قائمة. `NONE` **لا يُعاد أبدًا** عند: وجود دفعة نهائية غير مُبرَّأة في نطاق المالك
-        (`TERMINAL_*`)؛ دفعة نهائية بلا دليل هوية؛ دفعة نهائية تاريخية غير مُثبَتة؛ دفعات
+        قائمة. `NONE` **لا يُعاد أبدًا** عند: وجود دفعة نهائية غير مُبرَّأة في المحادثات
+        المستهدفة (`TERMINAL_*`؛ أو على نطاق المالك لو `target_conversation_ids=None`)؛
+        دفعة نهائية بلا دليل هوية؛ دفعة نهائية تاريخية غير مُثبَتة؛ دفعات
         متعدّدة تجعل الإسناد غامضًا (`MULTI_LIVE`)؛ فشل الاستعلام/نتائج ناقصة/سجلات تالفة
         (يرفع استثناء). **WP-01/OD-01:** clearance صريح لدفعة `expired`/`rejected` هو الاستثناء
         الوحيد؛ `delivered`/`failed` لا تُبرَّآن، و`TERMINAL_ASSOCIATED` يظل fail-closed.
@@ -3182,7 +3219,8 @@ class Database:
             if self._conversation_in_scope(batch.conversation_id, targets)
         ]
         if terminal_batches:
-            # OHB2-P0-A3/D-34: دفعة نهائية في نطاق المالك ⇒ **فشل مغلق**، إلا في
+            # OHB2-P0-A3/D-34 + OHB2-DEF001-FINAL: دفعة نهائية في المحادثات المستهدفة
+            # ⇒ **فشل مغلق**، إلا في
             # OHB2-WP01/OD-01 Option C: دفعة `expired`/`rejected` عليها clearance صريح
             # للمالك. `delivered`/`failed` لا تُبرَّأ أبدًا. `TERMINAL_ASSOCIATED` يفوز
             # دائمًا حتى لو الدفعة مُبرَّأة، لأن دليل الهوية نفسه يمنع السقوط لمسار البرومت.
@@ -5899,6 +5937,7 @@ class Database:
         reply_to_message_id: int | None = None,
         expected_routing: tuple[int, str] | None = None,
         consume_expired: bool = False,
+        block_on_attachment_state: int | None = None,
     ) -> int:
         """تجميع (NEW-04): سجل 'pending' واحد يمثّل دفعة البرومت المعلّقة.
 
@@ -5940,6 +5979,14 @@ class Database:
 
         عند `expected_routing`، نتحقق داخل معاملة القبول أن آخر شات محفوظ ما زال هو
         الهدف المتوقّع؛ تغيير الاختيار أثناء التحضير يرفض الطلب (0) بلا صف outbox.
+
+        OHB2-DEF001-POST-AUDIT (F-5): `block_on_attachment_state=<telegram_id>` يفعّل
+        **فحصًا ذرّيًا** لحالة المرفقات عند حدّ القبول نفسه: يعيد تصنيف التوجيه للمحادثة
+        الهدف **داخل نفس `BEGIN IMMEDIATE`** اللي بيكتب سجل الـoutbox. أي دفعة حاجبة
+        (live/expired/unresolved/terminal) ⇒ rollback + `AttachmentStateChangedAtAcceptance`
+        (بلا صفّ outbox وبلا استهلاك awaiting). ده يقفل سباق «دفعة مرفقات اتعملت بعد
+        التصنيف المبكّر وقبل القبول»: قبول الدفعة (`accept_attachment_item_into_new_batch`)
+        كمان `BEGIN IMMEDIATE` ⇒ الاتنين متسلسلين.
         """
         effective_window = window if window is not None else GROUP_WINDOW
         conn = self._conn
@@ -5952,6 +5999,25 @@ class Database:
             if update_id is not None and self.update_is_processed(update_id):
                 conn.rollback()
                 return 0
+            if block_on_attachment_state is not None:
+                # OHB2-DEF001-POST-AUDIT (F-5): atomic final acceptance guard. The early
+                # classification in `_handle_accompanying_text` is advisory; a concurrent
+                # attachment acceptance (also BEGIN IMMEDIATE) may commit a pending batch
+                # after it. Re-classify here, inside the same write transaction that
+                # creates the outbox row, so the two cannot interleave.
+                routing = self.classify_attachment_routing(
+                    int(block_on_attachment_state),
+                    now_iso=now,
+                    chat_id=chat_id,
+                    message_id=telegram_message_id,
+                    target_conversation_ids={conversation_id},
+                )
+                if routing.state not in (
+                    AttachmentRoutingState.NONE,
+                    AttachmentRoutingState.CANCELLED,
+                ):
+                    conn.rollback()
+                    raise AttachmentStateChangedAtAcceptance(routing.state)
             if consume_awaiting is not None:
                 # P1: استهلاك حالة الانتظار (لمرة واحدة) ذرّيًا مع كتابة السجل الدائم.
                 tg_id, expected_kind = consume_awaiting

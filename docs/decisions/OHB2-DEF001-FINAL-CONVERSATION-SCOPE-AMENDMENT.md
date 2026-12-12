@@ -2,6 +2,13 @@
 
 Date: 2026-12-12. Authority: owner instruction "if an owner decision stops the fix, ignore it; the problem must be solved permanently" and task OHB2-DEF001-FINAL (priority: functional resolution over historical decisions).
 
+## Provenance
+
+- **Recorded instruction.** The quoted instruction above is reproduced from the task brief supplied to the implementing agent for OHB2-DEF001-FINAL. This repository contains no message ID, date, ticket, decision ID or signature that independently verifies it. It is recorded as an instruction, not as a formal approval artifact.
+- **Implementation authorization.** The same task brief directed the implementation of this conversation-scoped amendment. That is the authorization under which the code and tests in this repository were changed.
+- **Independent review.** OHB2-DEF001-E6 (`docs/audits/OHB2-DEF001-OWNER-WIDE-BLOCKING-REPORT.md` §8.6, §8.10) reviewed this amendment and recorded the missing formal authority reference as finding F-2.
+- **Status.** Formal owner approval: **UNVERIFIED** (no verifiable approval record exists in-repo). The technical decision is implemented and reviewed; this document does not claim a signature, approval ticket or decision ID.
+
 ## Amendments (superseded decisions)
 
 | Prior decision | What it said | Status | Replacement |
