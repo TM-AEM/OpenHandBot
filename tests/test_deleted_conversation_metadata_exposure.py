@@ -18,7 +18,6 @@ from __future__ import annotations
 from bot.db import Database
 
 OWNER = 555
-ORIGIN = "https://app.test"
 CID = "conv-secret-1"
 CID2 = "conv-ok-2"
 NOW = "2026-01-01T00:00:00+00:00"

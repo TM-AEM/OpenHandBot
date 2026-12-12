@@ -22,7 +22,6 @@ from bot.outbox import (
     now_iso,
 )
 
-OWNER = 555
 
 
 def _mkdb(tmp_path) -> Database:
@@ -379,36 +378,6 @@ def test_idempotent_reprocess_after_lease_expiry(tmp_path):
     asyncio.run(CompletionWorker(None, db, bot)._tick())
     assert db.count_completion_pending() == 0
     assert len(bot.sent) == 1  # مرة واحدة بس (idempotent)
-
-
-# ======================================================= F06 READINESS/LIVENESS
-def _app_ctx(db=None, **bot_data):
-    class _A:
-        pass
-
-    a = _A()
-    a.bot_data = dict(bot_data)
-    if db is not None:
-        a.bot_data["db"] = db
-    return a
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 # ==================================================== MIGRATION / COMPAT

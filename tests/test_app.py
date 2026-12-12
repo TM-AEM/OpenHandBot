@@ -66,6 +66,8 @@ def test_copy_and_full_patterns_registered_without_clash(tmp_path):
 def test_post_init_prunes_only_at_or_below_boundary(tmp_path, monkeypatch):
     """OHB2-PLAN-01-STAGE3: الـ post_init يقلّم الصفوف `<= الحدّ` بس، ويحترم الذيل غير المؤكَّد."""
     monkeypatch.setattr("bot.handlers.PROCESSED_UPDATES_KEEP", 1)  # سقف صغير لإظهار التقليم
+    # المراقب مش موضوع الاختبار: منع مهمة خلفية حقيقية بيشيل سباق الإلغاء مع post_shutdown.
+    monkeypatch.setattr("bot.watcher.Watcher.start", lambda self: None)
     app = build_application(make_config(tmp_path))
     db = app.bot_data["db"]
     # 1..4 مُعالَجة ومؤهّلة، والحدّ الدائم عند 3 ⇒ 1..3 مؤهّلين للتقليم، و4 ذيل محفوظ.
@@ -97,6 +99,8 @@ def test_post_init_prunes_only_at_or_below_boundary(tmp_path, monkeypatch):
 def test_post_init_does_not_prune_without_boundary(tmp_path, monkeypatch):
     """مفيش حدّ ⇒ مفيش تقليم (كل الصفوف تفضل للديدَب) حتى مع سقف صغير."""
     monkeypatch.setattr("bot.handlers.PROCESSED_UPDATES_KEEP", 1)
+    # المراقب مش موضوع الاختبار: منع مهمة خلفية حقيقية بيشيل سباق الإلغاء مع post_shutdown.
+    monkeypatch.setattr("bot.watcher.Watcher.start", lambda self: None)
     app = build_application(make_config(tmp_path))
     db = app.bot_data["db"]
     for i in range(1, 4):
@@ -109,6 +113,35 @@ def test_post_init_does_not_prune_without_boundary(tmp_path, monkeypatch):
         return count
 
     assert asyncio.run(lifecycle()) == 3
+
+
+def test_post_init_watcher_reaches_polling_sleep_and_stops_cleanly(tmp_path, monkeypatch):
+    """المراقب يصل لنقطة sleep بعد أول tick ويتوقف بلا تسريب مهمة معلّقة.
+
+    التزامن عبر Event مش تأخير زمني: الـ fake tick بيعلّم الحدث ويرجع فورًا، فالـ _run
+    بيكمّل لسطر `await asyncio.sleep(...)` قبل ما مهمة الاختبار تستيقظ.
+    """
+    reached = asyncio.Event()
+
+    async def fake_tick(self):
+        reached.set()
+
+    monkeypatch.setattr("bot.watcher.Watcher.tick", fake_tick)
+
+    async def lifecycle():
+        app = build_application(make_config(tmp_path))
+        await app.post_init(app)
+        watcher = app.bot_data["watcher"]
+        task = watcher._task
+        try:
+            await asyncio.wait_for(reached.wait(), timeout=1)
+            assert task is not None
+            assert not task.done(), "المراقب لازم يفضل نايم في حلقة الاستطلاع"
+        finally:
+            await app.post_shutdown(app)
+        assert task.done(), "مهمة المراقب لازم تخلص بعد الإيقاف"
+
+    asyncio.run(lifecycle())
 
 
 def test_post_init_single_worker_after_recovery_and_clean_shutdown(tmp_path, monkeypatch):

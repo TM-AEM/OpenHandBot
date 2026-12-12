@@ -16,88 +16,20 @@ import asyncio
 import os
 from types import SimpleNamespace
 
-import httpx
 import pytest
 
 import bot.handlers as h
 from bot import outbox
 from bot.db import Database
-from bot.openhands_client import OpenHandsClient
 
 OWNER = 555
 OTHER = 999
-ORIGIN = "https://app.test"
 OWNER_UUID = "owner-uuid-123"
 CID = "c1"
 
 
 def _db(tmp_path) -> Database:
     return Database(os.path.join(str(tmp_path), "del.sqlite3"))
-
-
-# ============================================================ Mini App side
-class _Body(httpx.AsyncByteStream):
-    def __init__(self, data: bytes):
-        self._data = data
-
-    async def __aiter__(self):
-        yield self._data
-
-
-class MockAPI:
-    """MockTransport: هوية المالك + شات واحد + عدّادات لمسارات الحذف البعيد (لازم تفضل 0)."""
-
-    def __init__(self):
-        self.owner_uuid = OWNER_UUID
-        self.conv_owner = OWNER_UUID
-        self.convs_present = True
-        self.deleted_remote_calls = 0  # أي نداء حذف بعيد (DELETE) — لازم يفضل 0
-
-    def handler(self, request: httpx.Request) -> httpx.Response:
-        path = request.url.path
-        method = request.method
-        if method == "DELETE":
-            # OHB2-MINIAPP: الحذف البعيد مدعوم ⇒ نفس عقد OpenAPI (200 {"success": true})
-            # والشات يختفي بعيدًا (كده التحقق من الغياب يرجّع False).
-            self.deleted_remote_calls += 1
-            self.convs_present = False
-            return httpx.Response(200, json={"success": True})
-        if path == "/api/v1/users/me":
-            if self.owner_uuid is None:
-                return httpx.Response(200, json={})
-            return httpx.Response(200, json={"id": self.owner_uuid, "role": "owner"})
-        if path == "/api/v1/app-conversations":
-            if not self.convs_present:
-                return httpx.Response(200, json=[])
-            conv = {"id": CID, "title": "شات", "execution_status": "running"}
-            if self.conv_owner is not None:
-                conv["created_by_user_id"] = self.conv_owner
-            return httpx.Response(200, json=[conv])
-        if path.endswith("/events/search"):
-            return httpx.Response(200, json={"items": []})
-        return httpx.Response(404, json={"detail": "no"})
-
-
-def _client_with(handler) -> OpenHandsClient:
-    return OpenHandsClient("https://example.test", "key", transport=httpx.MockTransport(handler))
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 # ============================================================ bot handlers
@@ -394,36 +326,6 @@ def test_bot_delete_menu_and_callbacks_wired():
     assert f"deleteok:{CID}" in cdatas and f"open:{CID}" in cdatas, "تأكيد + إلغاء"
 
 
-# ================================================= PHASE6-UI: list hides deleted
-class _ListClient:
-    """عميل وهمي بسيط: search بيرجّع نفس الشاتات دايمًا (بعيد ⇒ مش عارف بالحذف المحلي)."""
-
-    def __init__(self, items):
-        self._items = items
-
-    async def search_conversations(self, limit=100, page_id=None):
-        return {"items": list(self._items), "next_page_id": None}
-
-    async def get_conversations(self, ids):
-        return [dict(i) for i in self._items if i["id"] in ids]
-
-    async def get_current_user(self):
-        return {"id": OWNER_UUID}
-
-    async def delete_conversation(self, conversation_id):
-        # OHB2-MINIAPP: الحذف البعيد بينجح (يرجّع True).
-        return True
-
-
-class _FakeApp:
-    def __init__(self):
-        self.bot_data = {}
-
-
-
-
-
-
 # ==================== OHB2-SW03: tombstone read failures propagate (explicit failure)
 class _RaisingDB:
     """قاعدة وهمية: `is_deleted` بترمي (محاكاة قاعدة غير متاحة/تالفة)."""
@@ -465,81 +367,3 @@ def test_bot_without_deleted_empty_input_short_circuits():
 
 
 # ================= OHB2-SW03: explicit failure then recovery (supersedes P3-02 fail-closed)
-
-
-
-
-
-
-
-
-# ================================== OHB2-AUDIT-FIX-05: Mini App list collects all pages
-class _PagedListClient:
-    """عميل وهمي بيدعم البحث بصفحات عبر next_page_id."""
-
-    def __init__(self, pages):
-        self._pages = pages
-        self.calls = []
-
-    async def search_conversations(self, limit=100, page_id=None):
-        self.calls.append(page_id)
-        return self._pages[page_id]
-
-    async def get_current_user(self):
-        return {"id": OWNER_UUID}
-
-
-def _conv(cid):
-    return {"id": cid, "title": cid, "execution_status": "running",
-            "created_by_user_id": OWNER_UUID}
-
-
-
-
-
-
-
-
-# ================================ OHB2-PHASE1E-F1: delete must not 500 after success
-class _DummyBot:
-    pass
-
-
-class _RealEntitiesApp:
-    """تطبيق فيه **كيانات حقيقية** في `bot_data` زي الإنتاج (Watcher/Notifier بدون wake)."""
-
-    def __init__(self, client, db):
-        from bot.watcher import Watcher
-        from bot.notifier import Notifier
-
-        self.bot = _DummyBot()
-        self.bot_data = {
-            "watcher": Watcher(client, db, self.bot, chat_id=OWNER),
-            "notifier": Notifier(client, db, self.bot, chat_id=OWNER),
-        }
-
-
-
-
-class _RaisingWorker:
-    def __init__(self) -> None:
-        self.calls = 0
-
-    def wake(self) -> None:
-        self.calls += 1
-        raise RuntimeError("wake failed")
-
-
-class _RaisingWakeApp:
-    """تطبيق فيه workers بـ `wake()` بترمي استثناء — أسوأ حالة للتنبيه الثانوي."""
-
-    def __init__(self) -> None:
-        self.bot = _DummyBot()
-        self.outbox_worker = _RaisingWorker()
-        self.bot_data = {
-            "outbox_worker": self.outbox_worker,
-            "creation_worker": _RaisingWorker(),
-            "completion_worker": _RaisingWorker(),
-            "watcher": _RaisingWorker(),
-            "notifier": _RaisingWorker(),
-        }

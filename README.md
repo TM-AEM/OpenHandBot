@@ -103,20 +103,21 @@ python -m pyflakes bot/ automation/ tools/ main.py tests/  # فحص ثابت
 python -m pip_audit -r requirements-dev.txt                # فحص أمني للتبعيات (SCA)
 python -m bandit -r bot/ automation/ tools/ main.py -lll -s B613  # فحص أمني ثابت (SAST)
 python -m pytest -q                                        # كل الاختبارات
-node --test tests/frontend/*.test.js                       # اختبارات الواجهة (Node)
 ```
 
 بوابة الانحدار الكاملة (فحص ثابت + SCA + SAST + اختبارات) في `docs/REGRESSION_GATE.md`،
 وبتشتغل تلقائيًا في CI.
 
-مفيش مهلة لكل اختبار (`pytest-timeout` مش مثبَّت و`pytest.ini` مافيهوش `timeout`)، وأي hang
-بيتحدّد بس بمهلة وظيفة CI؛ والتحذيرات بتُسجَّل ولا تفشّل البوابة. التفاصيل في
-`docs/REGRESSION_GATE.md` §«مهلة الاختبارات وسياسة التحذيرات».
+`pytest-timeout==2.4.0` مثبَّت ومفعّل في `pytest.ini` (`timeout = 60`، `timeout_method = thread`)،
+فأي اختبار يتجاوز 60 ثانية يفشل. وأي تحذير غير مستثنى يفشل الحزمة (`filterwarnings = error`)
+باستثناءين موثّقين من مكتبات خارجية. التفاصيل في `docs/REGRESSION_GATE.md`
+§«مهلة الاختبارات وسياسة التحذيرات».
 
 CI في `.github/workflows/` فيه سير عملين:
 - `ci.yml` — على `push`/`pull_request` لـ `main` بـ Python **3.11** و**3.13** (مصفوفة)،
   وبيشغّل نفس الفحوص (`pyflakes` على كل وحدات المشروع + `pip-audit` + `bandit` + `pytest`)،
-  بالإضافة لوظيفة اختبارات الواجهة على Node.
+  بالإضافة لوظيفة «Frontend scaffold» اللي بتبني وتفحص الـscaffold المتبقي (`npm ci` +
+  `npm run build` + `npm run lint`) — مفيش اختبارات واجهة Node بعد إزالة الـ Mini App.
 - `verify.yml` — على `push` للفروع `agent/**` و`openhands-workspace-*`، وكمان يدويًا عبر
   `workflow_dispatch` بمدخل `head_sha` (SHA كامل 40 حرفًا)، بنفس فحوص Python/الواجهة.
 

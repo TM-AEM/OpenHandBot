@@ -1618,19 +1618,8 @@ def test_unwatch_non_owner_ignored(tmp_path):
 
 
 # =====================================================================
-# OHB2-03: أوامر /help و /app وزر فتح التطبيق
+# OHB2-03: أمر /help
 # =====================================================================
-def _web_app_urls(markup):
-    if markup is None:
-        return []
-    urls = []
-    for row in markup.inline_keyboard:
-        for b in row:
-            if b.web_app:
-                urls.append(b.web_app["url"] if isinstance(b.web_app, dict) else b.web_app.url)
-    return urls
-
-
 def test_help_owner_gets_commands_list(tmp_path):
     ctx = make_context(1, tmp_path)
     update = make_update(1)

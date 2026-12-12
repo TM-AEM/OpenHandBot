@@ -278,7 +278,7 @@ Current reality (verified 2026-11-30):
 |---|---|---|
 | `pytest`, `pytest-asyncio`, `pytest-cov` | `requirements-dev.txt` | not installed in this container |
 | `pyflakes`, `pip-audit`, `bandit` | `requirements-dev.txt` | not installed in this container |
-| `node --test tests/frontend/*.test.js` | Node runtime | Node v24.22.2 present |
+| `npm run build` / `npm run lint` (frontend scaffold) | `package.json` | Node v24.22.2 present |
 | `gh run list` / `gh run view` | GitHub CLI | `gh` present; remote access requires authorization |
 | `pytest-timeout` (QW-P1) | `requirements-dev.txt` | installed in `.venv`; configured in `pytest.ini` |
 

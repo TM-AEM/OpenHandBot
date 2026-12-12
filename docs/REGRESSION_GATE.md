@@ -14,26 +14,26 @@ python -m pyflakes bot/ automation/ tools/ main.py tests/  # فحص ثابت: م
 python -m pip_audit -r requirements-dev.txt                # فحص أمني للتبعيات (SCA)
 python -m bandit -r bot/ automation/ tools/ main.py -lll -s B613  # فحص أمني ثابت للكود (SAST)
 python -m pytest -q --cov=bot --cov=main --cov-report=term --cov-report=json:coverage.json  # الاختبارات + قياس تغطية الأسطر
-node --test tests/frontend/*.test.js                       # اختبارات الواجهة
+npm ci && npm run build && npm run lint                     # scaffold الواجهة المتبقي (build/typecheck)
 ```
 
 ## مهلة الاختبارات وسياسة التحذيرات (الحالة الفعلية)
 
-- `pytest.ini` فيه بس `asyncio_mode = auto` و`testpaths = tests` و`pythonpath = .` —
-  **مفيش** `timeout` ولا `filterwarnings` ولا `addopts`.
-- `requirements-dev.txt` **مافيهوش** `pytest-timeout`؛ المثبَّت: `pytest==9.0.3`،
+- `pytest.ini` فيه `asyncio_mode = auto` و`testpaths = tests` و`pythonpath = .`، بالإضافة إلى
+  `timeout = 60` و`timeout_method = thread` و`filterwarnings = error` (سياسة QW-P1).
+- `requirements-dev.txt` بيثبّت `pytest-timeout==2.4.0` مع `pytest==9.0.3`،
   `pytest-asyncio==1.3.0`، `pytest-cov==7.1.0`، `pyflakes==4.0.3`، `pip-audit==2.10.1`،
   `bandit==1.9.4`.
-  ⇒ **مفيش مهلة لكل اختبار**. أي hang بيتحدّد بس بـ `timeout-minutes` بتاع وظيفة CI
+  ⇒ **فيه مهلة لكل اختبار** (60 ثانية، تشمل الـfixtures). أبطأ اختبار مقاس 3.13s، والهامش
+  ~19×؛ وأي hang إضافي بيتحدّد برضه بـ`timeout-minutes` بتاع وظيفة CI
   (`ci.yml`: 10 لكل وظيفة؛ `verify.yml`: 5 لـ `validate` و15 لـ `python`/`frontend`).
-- التحذيرات **مش** بتتحوّل لأخطاء (`-W error` مش مستخدم)؛ بتظهر في ملخّص pytest
-  وبتتسجّل، لكنها **مش** بتفشّل البوابة.
+- أي تحذير جديد **يفشل** الحزمة (`filterwarnings = error`). الاستثناءان الموثّقان محصوران
+  بنص الرسالة وفئة محدّدة، وكلاهما من مكتبة خارجية (`anyio`/`telegram`).
 - `pytest-cov==7.1.0` مثبَّت، وبوابة التغطية بتشتغل بـ **ratchet عددي** (مش
   `--cov-fail-under`) — شوف §«بوابة التغطية (line coverage ratchet)».
-- **غير مُنفَّذ محليًا:** هدف QW-P1 المعتمد (`pytest-timeout==2.4.0` مع `timeout = 120`
-  و`timeout_method = signal`) **مش موجود** في `pytest.ini` ولا `requirements-dev.txt`
-  في هذه الشجرة ⇒ مينفعش يُوصَف كسياسة سارية. تفعيله يحتاج مهمة منفصلة تعدّل الملفين
-  (خارج نطاق توثيق WP-5).
+- استثناء `starlette.testclient` اتشال مع التبعية نفسها (`OHB2-REMOVE-MINI-APP`)، لأن
+  الإشارة لفئة `starlette.exceptions.StarletteDeprecationWarning` كانت بتفشّل قراءة
+  الإعداد كله لو `starlette` مش مثبّتة (وهو الوضع الصحيح بعد الإزالة).
 
 ## بوابة التغطية (line coverage ratchet)
 
@@ -53,8 +53,9 @@ node --test tests/frontend/*.test.js                       # اختبارات ا
 
 1. **فحص ثابت نضيف**: `pyflakes` ما يطلّعش أي تحذير على `bot/` و`automation/`
    و`tools/` و`main.py` و`tests/`.
-2. **كل الاختبارات خضراء**: `pytest` و`node --test` بيعدّوا كامل من غير أي فشل/خطأ،
-   وتغطية الأسطر **ما بتقلّش** عن خط الأساس في `docs/quality/COVERAGE-BASELINE.md`.
+2. **كل الاختبارات خضراء**: `pytest` بيعدّي كامل من غير أي فشل/خطأ، و`npm run build`
+   و`npm run lint` بيعدّوا للـscaffold المتبقي، وتغطية الأسطر **ما بتقلّش** عن خط الأساس
+   في `docs/quality/COVERAGE-BASELINE.md`.
 3. **مفيش ثغرات تبعيات معروفة**: `pip-audit` يرجّع «No known vulnerabilities found».
 4. **مفيش نتائج SAST عالية الخطورة**: `bandit -r bot/ automation/ tools/ main.py -lll -s B613`
    يخرج بصفر (B613 = محارف bidi مقصودة في التعليقات العربية، مش trojan-source). النطاق

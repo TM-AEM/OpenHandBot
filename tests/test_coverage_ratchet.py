@@ -94,6 +94,42 @@ def test_snippet_is_identical_in_both_workflows():
     assert CI_SNIPPET == VERIFY_SNIPPET
 
 
+def _baseline_rows() -> dict[str, tuple[int, int]]:
+    rows: dict[str, tuple[int, int]] = {}
+    for version, covered, total in MARKER_RE.findall(
+        BASELINE_PATH.read_text(encoding="utf-8")
+    ):
+        assert version not in rows, f"duplicate baseline row for Python {version}"
+        rows[version] = (int(covered), int(total))
+    return rows
+
+
+def test_baseline_has_exactly_one_row_per_ci_matrix_version():
+    rows = _baseline_rows()
+    matrix = _matrix_versions(CI_PATH) | _matrix_versions(VERIFY_PATH)
+    assert matrix, "no python-version matrix found in the workflows"
+    assert set(rows) == matrix, f"baseline rows {sorted(rows)} != CI matrix {sorted(matrix)}"
+    for version, (covered, total) in rows.items():
+        assert 0 <= covered <= total, f"invalid baseline for Python {version}: {covered}/{total}"
+
+
+def test_baseline_markers_match_measured_table():
+    rows = _baseline_rows()
+    table: dict[str, tuple[int, int]] = {}
+    for line in BASELINE_PATH.read_text(encoding="utf-8").splitlines():
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) == 5 and re.fullmatch(r"\d+\.\d+\.\d+", cells[0]):
+            covered, total = cells[1], cells[2]
+            if covered.isdigit() and total.isdigit():
+                table[cells[0]] = (int(covered), int(total))
+    assert table, "measured coverage table not found in the baseline document"
+    for version, (covered, total) in rows.items():
+        matches = [pair for py, pair in table.items() if py.startswith(version + ".")]
+        assert matches == [(covered, total)], (
+            f"Python {version}: markers say {covered}/{total}, table rows say {matches}"
+        )
+
+
 def test_equal_coverage_passes(tmp_path):
     proc = _run(
         tmp_path,

@@ -4,6 +4,10 @@ pytest==9.0.3
 pytest-asyncio==1.3.0
 # OHB2-QW-P3-WP01: قياس تغطية الأسطر (line coverage) + بوابة عدم التراجع.
 pytest-cov==7.1.0
+# OHB2-FIX-COVERAGE-VERSION-DRIFT-N01: تثبيت نسخة coverage التي قِيست عليها خطوط الأساس
+# (3.11: 12891/14570، 3.13: 12905/14570). بدون التثبيت، pytest-cov 7.1.0 يسحب أحدث نسخة،
+# و7.18.0 تغيّر تتبّع bot/watcher.py:190 على 3.11 فتفشل بوابة الـratchet بسطر واحد.
+coverage==7.17.5
 # OHB2-QW-P1: مهلة لكل اختبار (حماية من التعليق) + سياسة تحذيرات قابلة للفرض.
 pytest-timeout==2.4.0
 pyflakes==4.0.3

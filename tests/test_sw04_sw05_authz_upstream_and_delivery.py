@@ -21,7 +21,6 @@ import logging
 import pathlib
 import sys
 
-import httpx
 import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -228,55 +227,6 @@ def test_list_files_identity_upstream_not_shown_as_unauthorized(tmp_path):
     asyncio.run(h.list_files(_t55_cb_update(q), ctx))
     assert q.edits and q.edits[-1] != UNAUTH_TEXT
     assert "مش مسموح" not in q.edits[-1]
-
-
-# =====================================================================
-# SW-04 — Mini App API: 502 upstream_error مش 403 unauthorized
-# =====================================================================
-OWNER = 555
-OWNER_UUID = "owner-uuid-123"
-CID = "c1"
-
-
-class _Body(httpx.AsyncByteStream):
-    def __init__(self, data: bytes):
-        self._data = data
-
-    async def __aiter__(self):
-        yield self._data
-
-
-class MiniApi:
-    """`/users/me` بيرجّع 500 (upstream)، الشات موجود ومملوك."""
-
-    def __init__(self, *, me_status=500, me_uuid=OWNER_UUID, conv_owner=OWNER_UUID):
-        self.me_status = me_status
-        self.me_uuid = me_uuid
-        self.conv_owner = conv_owner
-
-    def handler(self, request: httpx.Request) -> httpx.Response:
-        path = request.url.path
-        if path == "/api/v1/users/me":
-            if self.me_status >= 400:
-                return httpx.Response(self.me_status, json={"detail": "boom"})
-            return httpx.Response(200, json={"id": self.me_uuid})
-        if path == "/api/v1/app-conversations":
-            return httpx.Response(200, json=[{"id": CID, "created_by_user_id": self.conv_owner}])
-        if path.endswith("/events/search"):
-            return httpx.Response(200, json={"items": []})
-        if path.endswith("/files"):
-            return httpx.Response(200, json=["a.txt"])
-        return httpx.Response(404, json={"detail": "no"})
-
-
-
-
-
-
-
-
-
-
 
 
 # =====================================================================

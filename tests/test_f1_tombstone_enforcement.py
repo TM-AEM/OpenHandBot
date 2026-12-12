@@ -23,9 +23,7 @@
 from __future__ import annotations
 
 import asyncio
-import json
 
-import httpx
 import pytest
 
 import bot.handlers as h
@@ -36,12 +34,8 @@ from tests import cb_refs
 from tests.test_handlers import FakeMessage, _cb_update, _ctx_with
 from tests.test_b06_file_routing import _seed_files
 
-OWNER = 555
-OTHER = 999
 OWNER_UUID = "owner-uuid-123"
 CID = "c1"
-CID2 = "c2"
-ORIGIN = "https://app.test"
 
 # محتوى حسّاس لازم **مايظهرش أبدًا** في أي رد لشات متشاهد.
 SECRET_TITLE = "TOP_SECRET_TITLE"
@@ -49,105 +43,6 @@ SECRET_REPLY = "TOP_SECRET_REPLY"
 SECRET_FILE = "TOP_SECRET_FILE"
 SAFE_BOT_MESSAGE = "الشات مش موجود."
 SAFE_BOT_FILE_MESSAGE = "الشات أو الملف مش موجود."
-
-
-# ============================================================ Mini App scaffolding
-class _Body(httpx.AsyncByteStream):
-    def __init__(self, data: bytes):
-        self._data = data
-
-    async def __aiter__(self):
-        yield self._data
-
-
-class MockAPI:
-    """معالج MockTransport قابل للضبط + عدّادات لكل نقطة محمية (إثبات صفر نداءات)."""
-
-    def __init__(self):
-        self.owner_uuid = OWNER_UUID
-        self.conv_owner = OWNER_UUID
-        self.convs_present = True
-        self.convs_calls = 0
-        self.events_calls = 0
-        self.files_calls = 0
-        self.file_calls = 0
-        self.delete_calls = 0
-
-    @property
-    def protected_calls(self) -> int:
-        """إجمالي النداءات البعيدة المحمية (تفويض/قراءة محتوى) — لازم 0 بعد الرفض."""
-        return (
-            self.convs_calls
-            + self.events_calls
-            + self.files_calls
-            + self.file_calls
-        )
-
-    def handler(self, request: httpx.Request) -> httpx.Response:
-        path = request.url.path
-        method = request.method
-        if path == "/api/v1/users/me":
-            if self.owner_uuid is None:
-                return httpx.Response(200, json={})
-            return httpx.Response(200, json={"id": self.owner_uuid, "role": "owner"})
-        if path == "/api/v1/app-conversations" and method == "GET":
-            self.convs_calls += 1
-            if not self.convs_present:
-                return httpx.Response(200, json=[])
-            ids = request.url.params.get_list("ids") or [CID]
-            out = []
-            for cid in ids:
-                conv = {"id": cid, "title": SECRET_TITLE, "execution_status": "running"}
-                if self.conv_owner is not None:
-                    conv["created_by_user_id"] = self.conv_owner
-                out.append(conv)
-            return httpx.Response(200, json=out)
-        if path.endswith("/events/search"):
-            self.events_calls += 1
-            kind = request.url.params.get("kind__eq")
-            if kind == "MessageEvent":
-                return httpx.Response(
-                    200,
-                    json={
-                        "items": [
-                            {
-                                "kind": "MessageEvent",
-                                "source": "agent",
-                                "timestamp": "2026-01-01T00:00:02Z",
-                                "llm_message": {"content": [{"type": "text", "text": SECRET_REPLY}]},
-                            }
-                        ]
-                    },
-                )
-            return httpx.Response(200, json={"items": []})
-        if path.endswith("/files"):
-            self.files_calls += 1
-            return httpx.Response(200, json=["a/b/main.py"])
-        if path.endswith("/file"):
-            self.file_calls += 1
-            return httpx.Response(200, stream=_Body(json.dumps(SECRET_FILE).encode()))
-        if method == "DELETE" and "/app-conversations/" in path:
-            self.delete_calls += 1
-            return httpx.Response(200, json={"success": True})
-        return httpx.Response(404, json={"detail": "no"})
-
-
-
-
-
-
-
-
-# مسارات الـ Mini App اللي بتوصل لبيانات محمية (F-1).
-READ_ROUTES = [
-    ("detail", lambda cid: f"/api/v1/conversations/{cid}", {}),
-    ("status", lambda cid: f"/api/v1/conversations/{cid}/status", {}),
-    ("cost", lambda cid: f"/api/v1/conversations/{cid}/cost", {}),
-    ("reply", lambda cid: f"/api/v1/conversations/{cid}/reply", {}),
-    ("files", lambda cid: f"/api/v1/conversations/{cid}/files", {}),
-    ("file", lambda cid: f"/api/v1/conversations/{cid}/file", {"path": "a/b/main.py"}),
-]
-ROUTE_IDS = [r[0] for r in READ_ROUTES]
 
 
 def _seed_tombstone(db: Database, state: str) -> None:
@@ -168,27 +63,6 @@ def _seed_tombstone(db: Database, state: str) -> None:
 
 
 TOMBSTONE_STATES = ["deleted", "deleting", "uncertain", "legacy"]
-
-
-# ============================================================ Mini App: enforcement
-@pytest.mark.parametrize("state", TOMBSTONE_STATES)
-@pytest.mark.parametrize("name, path_fn, params", READ_ROUTES, ids=ROUTE_IDS)
-
-
-@pytest.mark.parametrize("name, path_fn, params", READ_ROUTES, ids=ROUTE_IDS)
-
-
-
-
-
-
-
-
-
-
-# ---------------------------------------- Mini App: lifecycle ops still allowed
-
-
 
 
 # ============================================================ Bot scaffolding

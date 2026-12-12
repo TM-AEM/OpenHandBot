@@ -284,7 +284,7 @@ with only these files):
 main.py
 start.sh        (recommended single entry point — OHB2-N10-23)
 requirements.txt
-bot/            (all *.py + bot/web/static/)
+bot/            (all *.py)
 docs/           (reference only)
 ```
 
