@@ -36,17 +36,19 @@ class FakeClient:
         self.calls: list[str] = []
 
     async def get_current_user(self):
+        self.calls.append("get_me")
         if "me" in self._errors:
             raise self._errors["me"]
-        self.calls.append("me")
         return self._me
 
     async def get_conversations(self, ids):
+        self.calls.append("get_conversations")
         if "convs" in self._errors:
             raise self._errors["convs"]
         return [self._convs[i] for i in ids if i in self._convs]
 
     async def list_files(self, conversation_id, path=""):
+        self.calls.append("list_files")
         if "files" in self._errors:
             raise self._errors["files"]
         return list(self._files.get(conversation_id, []))
@@ -267,6 +269,77 @@ def test_read_preview_rejects_unlisted_but_safe_path():
 def test_read_preview_denies_other_owner_before_any_read():
     res = run(_readable(convs={"c1": _conv(created_by=OTHER)}).read_preview("c1", "a.py"))
     assert res.status == FileStatus.UNAUTHORIZED
+
+
+# ------------------------------------ no protected fetch on rejected requests
+def test_invalid_conversation_id_is_rejected_before_any_client_call():
+    client = FakeClient(convs={"c1": _conv()})
+    service = FileService(client)
+
+    assert run(service.list_files("a/b")).status is FileStatus.NOT_FOUND
+    assert run(service.read_preview("a/b", "a.py")).status is FileStatus.NOT_FOUND
+    assert client.calls == []
+
+
+def test_foreign_owner_never_fetches_files_or_content():
+    client = FakeClient(convs={"c1": _conv(created_by=OTHER)})
+    service = FileService(client)
+
+    assert run(service.list_files("c1")).status is FileStatus.UNAUTHORIZED
+    assert run(service.read_preview("c1", "a.py")).status is FileStatus.UNAUTHORIZED
+    assert "list_files" not in client.calls
+    assert "read_file_text" not in client.calls
+    assert "read_file_text_bounded" not in client.calls
+
+
+def test_missing_owner_never_fetches_files_or_content():
+    client = FakeClient(convs={"c1": {"id": "c1"}})
+    service = FileService(client)
+
+    assert run(service.list_files("c1")).status is FileStatus.UNAUTHORIZED
+    assert run(service.read_preview("c1", "a.py")).status is FileStatus.UNAUTHORIZED
+    assert "list_files" not in client.calls
+    assert "read_file_text" not in client.calls
+    assert "read_file_text_bounded" not in client.calls
+
+
+def test_unknown_identity_never_fetches_files_or_content():
+    client = FakeClient(me={}, convs={"c1": _conv()})
+    service = FileService(client)
+
+    assert run(service.list_files("c1")).status is FileStatus.UNAUTHORIZED
+    assert run(service.read_preview("c1", "a.py")).status is FileStatus.UNAUTHORIZED
+    assert "list_files" not in client.calls
+    assert "read_file_text" not in client.calls
+    assert "read_file_text_bounded" not in client.calls
+
+
+def test_unsafe_path_does_not_list_or_read_files():
+    client = FakeClient(
+        convs={"c1": _conv()},
+        files={"c1": ["a.py"]},
+        contents={"a.py": "print('hi')\n"},
+    )
+
+    res = run(FileService(client).read_preview("c1", "/etc/hostname"))
+    assert res.status is FileStatus.INVALID_PATH
+    assert client.calls == ["get_conversations", "get_me"]
+    assert "list_files" not in client.calls
+    assert "read_file_text_bounded" not in client.calls
+
+
+def test_unlisted_path_lists_files_but_does_not_read_content():
+    client = FakeClient(
+        convs={"c1": _conv()},
+        files={"c1": ["a.py"]},
+        contents={"a.py": "print('hi')\n"},
+    )
+
+    res = run(FileService(client).read_preview("c1", "not_in_list.py"))
+    assert res.status is FileStatus.NOT_FOUND
+    assert "list_files" in client.calls
+    assert "read_file_text" not in client.calls
+    assert "read_file_text_bounded" not in client.calls
 
 
 def test_read_preview_upstream_read_error():
