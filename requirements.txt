@@ -1,8 +1,6 @@
 python-telegram-bot[all]==22.8
 httpx==0.28.1
 python-dotenv==1.2.4
-# OHB2-REMOVE-MINI-APP: `starlette==1.3.1` و`uvicorn==0.34.0` كانوا لتشغيل خادم الـ Mini App
-# (ASGI). مفيش أي استيراد ليهم في `bot/` ولا `main.py` ولا `tests/` بعد الإزالة، فاتشالوا.
 # OHB2-MT-2 (Plan 10 §3.1): `anyio` تبعيّة **مباشرة** لمسار بثّ التنزيل
 # (`bot/attachments.py` و`bot/handlers.py` بيستوردوا `anyio`/`anyio.to_thread` صراحةً)،
 # فمثبَّتة عند النسخة المُختبَرة. ملاحظة: أي تعديل مستقبلي لازم يتحقّق من

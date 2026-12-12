@@ -1,8 +1,7 @@
-"""تنسيق الحذف **البعيد** لشات OpenHands (OHB2-MINIAPP).
+"""تنسيق الحذف **البعيد** لشات OpenHands (OHB2-REMOTE-DELETE).
 
 الهدف: الحذف من OpenHands نفسه (مش إخفاء محلي). دورة حياة واحدة في قاعدة البيانات —
-نفس الشواهد ونفس حالات الحذف البعيد، عشان مايبقاش فيه مسارين متفرقين. (كانت مشتركة
-بين البوت والـ Mini App قبل إزالة الأخير.)
+نفس الشواهد ونفس حالات الحذف البعيد، عشان مايبقاش فيه مسارين متفرقين.
 
 العقد (مطابق لـ `DELETE /api/v1/app-conversations/{id}` الموثّق):
 - 200 `{"success": true}` ⇒ OpenHands أكّد الحذف ⇒ نثبّت 'confirmed' ونسجّل الحذف المحلي.
@@ -75,7 +74,6 @@ class DeletionResult:
     status: str            # STATUS_* فوق
     message: str           # رسالة عربي جاهزة للعرض (مفيش أسرار)
     conversation_id: str
-    http_status: int | None = None   # ترميز HTTP اختياري (استُخدم في ردود الـ Mini App المحذوف)
     code: str | None = None          # ترميز خطأ منظّم للواجهة
 
 
@@ -101,7 +99,7 @@ def _finalize(db, conversation_id: str, now: str) -> DeletionResult:
     فأي محاولة قديمة/أحدث ما تقدرش ترجّع أو تطمس أو تحذف الشاهد المؤكّد ⇒ **لا خطر إحياء**.
     """
     db.delete_conversation(conversation_id, now, remote_confirmed=True)
-    return DeletionResult(STATUS_DELETED, DELETED_MESSAGE, conversation_id, http_status=200)
+    return DeletionResult(STATUS_DELETED, DELETED_MESSAGE, conversation_id)
 
 
 def _restore_snapshot(db, conversation_id: str, attempt_id: str, snapshot) -> None:
@@ -148,13 +146,13 @@ async def _reconcile(
         _restore_snapshot(db, conversation_id, attempt_id, snapshot)
         return DeletionResult(
             STATUS_FAILED, FAILED_MESSAGE, conversation_id,
-            http_status=502, code="remote_delete_failed",
+            code="remote_delete_failed",
         )
     # تعذّر التحقق ⇒ 'pending' (مش نجاح، ومش فشل مؤكّد) — CAS: بس لو لسه إحنا المالك.
     db.revert_remote_deletion_cas(conversation_id, attempt_id, db.REMOTE_UNCERTAIN, pending_ts)
     return DeletionResult(
         STATUS_PENDING, PENDING_MESSAGE, conversation_id,
-        http_status=503, code="remote_delete_pending",
+        code="remote_delete_pending",
     )
 
 
@@ -173,7 +171,6 @@ async def reconcile_pending_deletion(client, db, conversation_id: str) -> Deleti
             STATUS_FAILED,
             "مفيش عملية حذف معلّقة للشات ده.",
             conversation_id,
-            http_status=409,
             code="not_pending",
         )
 
@@ -194,7 +191,6 @@ async def reconcile_pending_deletion(client, db, conversation_id: str) -> Deleti
             STATUS_FAILED,
             FAILED_MESSAGE,
             conversation_id,
-            http_status=502,
             code="remote_delete_failed",
         )
 
@@ -204,7 +200,6 @@ async def reconcile_pending_deletion(client, db, conversation_id: str) -> Deleti
         STATUS_PENDING,
         PENDING_MESSAGE,
         conversation_id,
-        http_status=503,
         code="remote_delete_pending",
     )
 
@@ -253,7 +248,7 @@ async def delete_conversation_remote(client, db, conversation_id: str) -> Deleti
             _restore_snapshot(db, conversation_id, attempt_id, snapshot)
             return DeletionResult(
                 STATUS_FAILED, FAILED_MESSAGE, conversation_id,
-                http_status=code, code="remote_delete_failed",
+                code="remote_delete_failed",
             )
         # 404 (مبهم) / 429 / 5xx / انقطاع / إعادة توجيه / رد مش متوقع ⇒ نتيجة **مش مؤكّدة**
         # ⇒ تسوية بالتحقق من الوجود قبل أي تأكيد. لو كانت إعادة محاولة على شاهد موجود أصلًا

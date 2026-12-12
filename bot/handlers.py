@@ -2090,7 +2090,7 @@ async def unwatch_conversation(update: Update, context: ContextTypes.DEFAULT_TYP
 
 
 async def delete_conversation_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """OHB2-MINIAPP: يعرض تأكيد حذف الشات **من OpenHands**. تفويض الملكية قبل أي حذف."""
+    """OHB2-REMOTE-DELETE: يعرض تأكيد حذف الشات **من OpenHands**. تفويض الملكية قبل أي حذف."""
     q = update.callback_query
     await _invalidate_refresh_target(update, context)
     await _safe_answer(q)
@@ -2127,7 +2127,7 @@ async def delete_conversation_prompt(update: Update, context: ContextTypes.DEFAU
 
 
 async def delete_conversation_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """OHB2-MINIAPP: تأكيد حذف الشات **من OpenHands** ثم محليًا. تفويض الملكية إلزامي."""
+    """OHB2-REMOTE-DELETE: تأكيد حذف الشات **من OpenHands** ثم محليًا. تفويض الملكية إلزامي."""
     q = update.callback_query
     await _invalidate_refresh_target(update, context)
     await _safe_answer(q)

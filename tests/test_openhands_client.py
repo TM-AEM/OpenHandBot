@@ -638,7 +638,7 @@ def test_collect_conversations_distinct_cursors_still_truncate():
     assert out["truncated"] is True           # لسه فيه صفحات ⇒ إعلان صريح
 
 
-# --------------------------------------------------- OHB2-MINIAPP: remote deletion
+# --------------------------------------------------- OHB2-REMOTE-DELETE: remote deletion
 def test_delete_conversation_calls_delete_and_returns_true():
     seen = {}
 

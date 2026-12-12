@@ -2,13 +2,13 @@
 
 OpenHandBot keeps exactly one authoritative SQLite connection owned by the
 event-loop thread (``check_same_thread=False`` but single-owner by discipline).
-A ``Database`` call that runs on an anyio/starlette worker thread would break
+A ``Database`` call that runs on an anyio worker thread would break
 that ownership invariant. This module scans the production runtime (``bot/`` and
 ``main.py``) with the AST and fails if an offload target reaches the database.
 
 Offload patterns recognised (conservative):
   * ``to_thread.run_sync(...)`` / ``anyio.to_thread.run_sync(...)``
-  * ``run_in_threadpool(...)`` (starlette)
+  * ``run_in_threadpool(...)`` (framework threadpool)
   * ``asyncio.to_thread(...)`` / a bare ``to_thread(...)``
 
 Callable resolution (bounded):
@@ -361,7 +361,7 @@ class S:
         await to_thread.run_sync(self._mid)
 """,
     "threadpool_bound_method": """
-from starlette.concurrency import run_in_threadpool
+from example_framework.concurrency import run_in_threadpool
 
 async def run(db):
     await run_in_threadpool(db.list_all_attachment_items)

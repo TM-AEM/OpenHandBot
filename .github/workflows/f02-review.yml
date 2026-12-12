@@ -161,9 +161,9 @@ jobs:
             exit 1
           fi
 
-          # Schema / Mini App / dependency / API surfaces must be untouched.
+          # Schema / dependency / API surfaces must be untouched.
           if git diff --name-only "${BASE}" "${REVIEW_SHA}" \
-              | grep -Eq '^(bot/db\.py|.*schema.*|migrations/|bot/web/|requirements.*|pyproject\.toml)'; then
+              | grep -Eq '^(bot/db\.py|.*schema.*|migrations/|requirements.*|pyproject\.toml)'; then
             echo "::error::diff touches a protected surface"
             exit 1
           fi

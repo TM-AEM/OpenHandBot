@@ -828,7 +828,7 @@ def test_watch_conversation_adds_to_db(tmp_path):
 
 
 def test_watch_foreign_conversation_is_not_added(tmp_path):
-    """OHB2-REMOVE-MINI-APP (نقل من `test_a2_conversation_authz`): عقد الملكية قبل
+    """OHB2-LEGACY-UI-CLEANUP (نقل من `test_a2_conversation_authz`): عقد الملكية قبل
     أي إضافة — شات مملوك لمستخدم تاني مايتضافش للمتابعة، والمستخدم يشوف رسالة رفض."""
     ctx = _ctx_with(
         tmp_path,
@@ -1676,7 +1676,7 @@ class F1ListClient:
         return {"id": F1_OWNER_UUID}
 
     async def delete_conversation(self, conversation_id):
-        # OHB2-MINIAPP: العميل بيرجّع True بس لما OpenHands يأكّد النجاح.
+        # OHB2-REMOTE-DELETE: العميل بيرجّع True بس لما OpenHands يأكّد النجاح.
         self.deleted_remote_calls += 1
         return True
 

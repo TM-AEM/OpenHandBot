@@ -49,11 +49,10 @@ Entry point: `main.py::main()` (run as `python main.py`).
 | 8 | **Telegram polling start** (single owner) | `main.main()` → `bot.polling.run_bot` (custom `getUpdates` loop; `updater(None)`; `deleteWebhook(drop_pending_updates=False)`) | platform-supervised |
 | 9 | **Graceful shutdown** | `bot.app._post_shutdown()` | closes workers, HTTP client, checkpoints + closes DB |
 
-Health/readiness reporting: the bot has **no HTTP surface** (no port, no web server) — the Mini App
-backend that used to expose `/health`, `/ready` and `/status` was removed with the feature
-(`OHB2-REMOVE-MINI-APP`). Readiness is reported by the startup bootstrap status line
-(`bootstrap status: ...`, INFO, no secrets), by `Database.is_healthy()` and by
-`CompletionWorker.health()`, matching `docs/OPERATIONS_RUNBOOK.md` §5 and §8.
+Health/readiness reporting: the bot has **no HTTP surface** (no port, no web server). Readiness is
+reported by the startup bootstrap status line (`bootstrap status: ...`, INFO, no secrets), by
+`Database.is_healthy()` and by `CompletionWorker.health()`, matching `docs/OPERATIONS_RUNBOOK.md`
+§5 and §8.
 
 ---
 
@@ -134,11 +133,11 @@ never values. Verified: `tests/test_security_invariants.py::test_bootstrap_statu
 `tests/test_env_precedence.py::test_no_secret_from_dotenv_leaks_into_status`,
 `tests/test_bootstrap_logging.py`.
 
-### 3.6 No web server in-process (Mini App removed)
+### 3.6 No web server in-process
 `bot.app.build_application()` wires **only** Telegram polling plus the outbox/creation/watcher/
-notifier workers. There is no Uvicorn/ASGI task, no `bot/web/` package and no `MINI_APP_*` setting;
-nothing in the process opens a listening socket. Verified by source inspection and by
-`tests/test_zero_touch_contract.py` (single application, no second process).
+notifier workers. There is no web-server task and nothing in the process opens a listening socket.
+Verified by source inspection and by `tests/test_zero_touch_contract.py` (single application, no
+second process).
 
 ### 3.7 No backup subsystem in the core
 `main.py`, `bot/bootstrap.py`, and `bot/app.py` import **no** backup module and construct **no**
@@ -222,20 +221,13 @@ does **not** silently rewrite history — the superseded items are named explici
   `tests/test_db_maintenance.py`, `tests/test_n1005_operational.py`).
 - Nothing here authorises removing unrelated persistence or recovery functionality.
 
-### 5b.3 Conversation deletion in BOTH interfaces (VERIFIED — historical record)
+### 5b.3 Conversation deletion in the Telegram bot (VERIFIED)
 
-> **Superseded by `OHB2-REMOVE-MINI-APP` (2026-12):** the Mini App / Website interface no longer
-> exists, so the "both interfaces" requirement is satisfied by the Telegram bot alone. The original
-> requirement text is preserved below as the alignment record; the Mini App evidence files
-> (`tests/frontend/delete.test.js`, `docs/MINI_APP.md`) were deleted with the feature.
-
-- Deletion must be available in **both** the Telegram Bot and the Mini App / Website: a visible
-  action, an explicit confirmation step, a cancel path, correct loading/success/error states, UI
-  refresh after success, and correct Arabic RTL on mobile.
-- Both interfaces call the **same** authoritative backend lifecycle
-  (`Database.delete_conversation`), with ownership/authorization enforced **server-side** (never
-  client-side only). Evidence (bot side, still present): `tests/test_conversation_deletion.py`,
-  `tests/test_resurrection_fix.py`.
+- Deletion is available in the Telegram bot: a visible action, an explicit confirmation step, a
+  cancel path, correct loading/success/error states, and correct Arabic RTL on mobile.
+- The bot calls the authoritative backend lifecycle (`Database.delete_conversation`), with
+  ownership/authorization enforced **server-side** (never client-side only). Evidence:
+  `tests/test_conversation_deletion.py`, `tests/test_resurrection_fix.py`.
 
 ### 5b.4 Deletion lifecycle and resurrection protection (VERIFIED)
 
@@ -295,9 +287,8 @@ Excluded: `.env`, `.venv/`, `*.sqlite3` (+ `-wal`/`-shm`), `.git/`, `tests/`, `a
 
 ## 7. Verification (this task)
 
-- Full pytest, pyflakes — see the publication report for exact commands/results. (Node/frontend
-  tests were removed with the Mini App; the remaining React scaffold is checked by `npm run build`
-  and `npm run lint` in CI.)
+- Full pytest, pyflakes — see the publication report for exact commands/results. (The React
+  scaffold is checked by `npm run build` and `npm run lint` in CI; there are no Node tests.)
 - Key tests: `tests/test_zero_touch_contract.py` (fresh env-only startup, feature-neutral status,
   core has no backup references, single app/no second process, no server task, DB preserved, secrets
   safe), `tests/test_zero_touch_lifecycle.py` (core worker lifecycle + shutdown), and

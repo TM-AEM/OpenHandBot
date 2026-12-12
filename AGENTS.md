@@ -26,7 +26,7 @@ Quality gates (offline, stdlib only, no dependencies): run `python3 tools/check_
 
 - Install: `pip install -r requirements-dev.txt` (also installs requirements.txt)
 - Build: none - pure Python app; no build step
-- Test: `python -m pytest -q` (Python; the 60s per-test timeout and the `error` warning policy come from `pytest.ini` — QW-P1 — so no extra flag is needed) and `node --test tests/frontend/*.test.js` (frontend)
+- Test: `python -m pytest -q` (Python; the 60s per-test timeout and the `error` warning policy come from `pytest.ini` — QW-P1 — so no extra flag is needed)
 - Coverage: `python -m pytest -q --cov=bot --cov=main --cov-report=term` (`pytest-cov` is pinned in `requirements-dev.txt`; CI enforces the ratchet against `docs/quality/COVERAGE-BASELINE.md`)
 - Lint / typecheck: `python -m pyflakes bot/ automation/ tools/ main.py tests/`
 - Security: `python -m pip_audit -r requirements-dev.txt` (dependency SCA) and `python -m bandit -r bot/ automation/ tools/ main.py -lll -s B613` (SAST, high severity only)

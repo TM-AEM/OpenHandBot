@@ -30,7 +30,6 @@ REQUIRED_COMMANDS = (
     "python -m bandit -r bot/ automation/ tools/ main.py -lll -s B613",
     "python -m pytest -q",
     "npm ci",
-    "node --test tests/frontend/*.test.js",
     "npm run build",
     "npm run lint",
 )
@@ -284,10 +283,13 @@ def test_python_versions_are_covered():
     assert "3.13" in versions
 
 
-def test_node_tests_are_present():
+def test_frontend_build_and_lint_are_present():
     assert 'node-version: "24"' in VERIFY
-    assert "npm ci" in VERIFY
-    assert "node --test tests/frontend/*.test.js" in VERIFY
+    runs = _all_run_scripts(VERIFY)
+    assert "npm ci" in runs
+    assert "npm run build" in runs
+    assert "npm run lint" in runs
+    assert "node --test" not in runs
 
 
 def test_failures_are_not_silently_ignored():

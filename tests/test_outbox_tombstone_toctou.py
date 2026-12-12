@@ -1,6 +1,6 @@
 """OHB2-OUTBOX-TOMBSTONE-TOCTOU: هل يمكن إرسال محتوى شات بعد أخذه شاهد حذف؟
 
-الخطر الحقيقي (مش نافذة TOCTOU ضيّقة): حذف الـ Mini App بيكتب **الشاهد + 'deleting'**
+الخطر الحقيقي (مش نافذة TOCTOU ضيّقة): حذف الواجهة السابقة بيكتب **الشاهد + 'deleting'**
 **قبل** النداء البعيد (`deletion.delete_conversation_remote` → `db.begin_remote_deletion`)،
 وسجلات الصندوق **ما بتتشطبش** غير في الإنهاء النهائي (`db.delete_conversation`). يعني خلال
 نافذة deleting/uncertain السجل يفضل 'pending'/'claimed'، والـ CAS 'claimed'⇒'sending'
@@ -75,7 +75,7 @@ class RecordingBot:
 
 
 def tombstone_in_progress(db, cid=CID):
-    """يحاكي حذف الـ Mini App الجاري: شاهد + 'deleting'، وسجلات الصندوق **لسه موجودة**."""
+    """يحاكي حذف الواجهة السابقة الجاري: شاهد + 'deleting'، وسجلات الصندوق **لسه موجودة**."""
     attempt = db.begin_remote_deletion(cid, outbox.now_iso())
     assert attempt is not None
     assert db.is_deleted(cid) is True

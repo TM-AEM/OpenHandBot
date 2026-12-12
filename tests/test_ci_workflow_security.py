@@ -96,9 +96,9 @@ def test_bandit_flags_high_severity_in_automation(tmp_path):
     assert "B602" in proc.stdout
 
 
-def test_ci_runs_tests_and_frontend_without_secrets():
+def test_ci_runs_python_tests_without_secrets():
     assert "python -m pytest -q" in CI
-    assert "node --test tests/frontend/*.test.js" in CI
+    assert "node --test" not in _run_commands(CI)
     # مفيش أسرار حقيقية مفعّلة في بيئة CI (الاختبارات بتستخدم mocks/fixtures).
     assert "secrets." not in CI
     assert "TELEGRAM_BOT_TOKEN" not in CI

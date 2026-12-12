@@ -275,7 +275,7 @@ def build_application(config: Config) -> Application:
                 )
         except Exception as exc:  # noqa: BLE001 — التقليم غير حرج
             log.warning("تقليم سجل التحديثات المعالَجة اتخطّى (%s)", type(exc).__name__)
-        # 1.2) OHB2-MINIAPP: تسوية الحذف البعيد المعلّق (شات اتحذف من OpenHands واتقطع
+        # 1.2) OHB2-REMOTE-DELETE: تسوية الحذف البعيد المعلّق (شات اتحذف من OpenHands واتقطع
         #      قبل ما نثبّت، أو العكس). best-effort: ما تمنعش الإقلاع، وما بتخمّنش (تسيب
         #      المجهول معلّق). بتشتغل قبل الـ workers عشان مايحصلش إحياء لشات متشاهد.
         try:

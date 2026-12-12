@@ -338,7 +338,7 @@ def test_f03_review_authorization_transient_read_is_retryable():
     assert info.value.retryable is True
 
 
-# ------------------------------------- F-05: fallback works with Mini App disabled
+# ------------------------------------- F-05: fallback works with الواجهة السابقة disabled
 
 
 
@@ -352,7 +352,6 @@ def test_f05_disabled_text_only_references_registered_commands():
     names = {name for name, _ in BOT_COMMANDS}
     text = kb.long_id_fallback_text("a" * 64)
     assert "/chat" in text and "chat" in names
-    # OHB2-REMOVE-MINI-APP: `/app` اتشال من البوت ⇒ ممنوع يظهر في أي نص بديل.
     assert "/app" not in text
 
 

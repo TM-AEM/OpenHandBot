@@ -108,7 +108,7 @@ def _make_old_schema(path, columns=("conversation_id", "deleted_at", "remote_sta
 
 # ============================================================ A. الترحيل والهُوية المتينة
 def test_migration_from_mid_schema_adds_identity_and_backfills_legacy(tmp_path):
-    """ترحيل من مخطط Mini App (4 أعمدة) ⇒ يضيف أعمدة الهُوية ويوسم الصفوف القديمة 1."""
+    """ترحيل من مخطط الواجهة السابقة (4 أعمدة) ⇒ يضيف أعمدة الهُوية ويوسم الصفوف القديمة 1."""
     p = _path(tmp_path)
     _make_old_schema(p, rows=[
         (CID, LEGACY_TS, None, None),
@@ -510,7 +510,7 @@ def test_lifecycle_single_missing_read_does_not_confirm(tmp_path):
 
 def test_lifecycle_unverifiable_keeps_pending_and_no_resurrection(tmp_path):
     db = Database(_path(tmp_path))
-    # مفيش متابعة مبدئية (زي حالة mini-app/web) ⇒ الشاهد موجود بلا watched.
+    # مفيش متابعة مبدئية (زي حالة legacy-web) ⇒ الشاهد موجود بلا watched.
     _run(FakeClient("404", exists_error=True), db)
     assert db.remote_deletion_state(CID) == db.REMOTE_UNCERTAIN
     # محاولة إعادة إحياء غير صريحة (worker/outbox) ⇒ مرفوضة بسبب الشاهد (ما اتحذفش محليًا).

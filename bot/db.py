@@ -1820,8 +1820,8 @@ class Database:
             -- OHB2-DEF-010 / O-5 (schema 17 → 18): مراجع callback قصيرة العمر. إضافي فقط:
             -- `CREATE TABLE IF NOT EXISTS` ⇒ القواعد القديمة تاخد الجدول فاضي، ولا صفّ
             -- قائم بيتغيّر (لا `ALTER` ولا إعادة كتابة بيانات). الرمز 12 حرفًا (72 بت)،
-            -- مربوط بالمالك/المحادثة/النطاق، ومؤقت (TTL 30 دقيقة، `REAL` epoch زي
-            -- `web_sessions`) ومُستهلك مرّة واحدة. الضمان: **أثر واحد على الأكثر لكل
+            -- مربوط بالمالك/المحادثة/النطاق، ومؤقت (TTL 30 دقيقة، `REAL` epoch)
+            -- ومُستهلك مرّة واحدة. الضمان: **أثر واحد على الأكثر لكل
             -- رمز** — لا ادّعاء exactly-once لتسليم تيليجرام ولا ذرّية SQLite↔تيليجرام.
             CREATE TABLE IF NOT EXISTS callback_refs (
                 token           TEXT PRIMARY KEY,
@@ -2166,7 +2166,7 @@ class Database:
             # عند كل إدراج/تقليم. بنشيله لو موجود (فهرس بس — مفيش أي مساس بالبيانات).
             self._conn.execute("DROP INDEX IF EXISTS idx_inbox_created")
 
-        # OHB2-MINIAPP: حالة الحذف البعيد على الشاهد (deleting ⇒ uncertain/confirmed).
+        # OHB2-REMOTE-DELETE: حالة الحذف البعيد على الشاهد (deleting ⇒ uncertain/confirmed).
         # أعمدة إضافية على قاعدة موجودة (غير مدمّر: الصفوف القديمة تاخد NULL).
         tomb_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(deleted_conversations)")}
         if tomb_cols and "remote_state" not in tomb_cols:
@@ -4074,7 +4074,7 @@ class Database:
             (conversation_id, now),
         )
 
-    # --------------------------------- remote deletion state (OHB2-MINIAPP)
+    # --------------------------------- remote deletion state (OHB2-REMOTE-DELETE)
     # القيم: None (مفيش حذف بعيد) ⇒ 'deleting' (اتطلب حذف بعيد، النتيجة لسه مجهولة)
     # ⇒ 'uncertain' (فشل/انقطاع — محتاج إعادة محاولة/تسوية) أو 'confirmed' (OpenHands أكّد).
     REMOTE_DELETING = "deleting"
@@ -4428,7 +4428,7 @@ class Database:
             # لسه غير محذوف عشان التسجيل الداخلي يكمّل؛ وبعد الـ commit الشاهد فعّال
             # لأي مسار لاحق (ساعتها مستحيل يتخلّل بين الكتابة والـ commit — قفل الكتابة).
             self._tombstone_nocommit(conversation_id, now)
-            # OHB2-MINIAPP: لو المستدعي أكّد نجاح الحذف البعيد، نثبّت الحالة 'confirmed'
+            # OHB2-REMOTE-DELETE: لو المستدعي أكّد نجاح الحذف البعيد، نثبّت الحالة 'confirmed'
             # في **نفس** معاملة الحذف المحلي (ذرّي: مفيش حالة «محذوف محليًا بلا نتيجة بعيدة»).
             if remote_confirmed:
                 conn.execute(

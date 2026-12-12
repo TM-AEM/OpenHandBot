@@ -450,7 +450,7 @@ def test_delete_confirm_remote_failed_records_ambiguous(tmp_path, monkeypatch):
     """
     async def fake_remote(_client, _db, cid):
         return deletion.DeletionResult(
-            deletion.STATUS_FAILED, deletion.FAILED_MESSAGE, cid, http_status=400
+            deletion.STATUS_FAILED, deletion.FAILED_MESSAGE, cid
         )
 
     monkeypatch.setattr(deletion, "delete_conversation_remote", fake_remote)

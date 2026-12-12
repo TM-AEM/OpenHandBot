@@ -116,8 +116,8 @@ python -m pytest -q                                        # كل الاختبا
 CI في `.github/workflows/` فيه سير عملين:
 - `ci.yml` — على `push`/`pull_request` لـ `main` بـ Python **3.11** و**3.13** (مصفوفة)،
   وبيشغّل نفس الفحوص (`pyflakes` على كل وحدات المشروع + `pip-audit` + `bandit` + `pytest`)،
-  بالإضافة لوظيفة «Frontend scaffold» اللي بتبني وتفحص الـscaffold المتبقي (`npm ci` +
-  `npm run build` + `npm run lint`) — مفيش اختبارات واجهة Node بعد إزالة الـ Mini App.
+  بالإضافة لوظيفة «Frontend scaffold» اللي بتبني وتفحص الـscaffold (`npm ci` +
+  `npm run build` + `npm run lint`) — مفيش اختبارات واجهة Node.
 - `verify.yml` — على `push` للفروع `agent/**` و`openhands-workspace-*`، وكمان يدويًا عبر
   `workflow_dispatch` بمدخل `head_sha` (SHA كامل 40 حرفًا)، بنفس فحوص Python/الواجهة.
 

@@ -188,7 +188,7 @@ def test_duplicate_client_ref_records_duplicate_completed(tmp_path):
 
 
 def test_no_update_id_means_no_outcome_row(tmp_path):
-    """مسار Mini App (بدون update_id) ⇒ مفيش صف نتيجة (no-op)."""
+    """مسار الواجهة السابقة (بدون update_id) ⇒ مفيش صف نتيجة (no-op)."""
     db = _db(tmp_path)
     db.add_or_group_outbox(CID_A, 99, "برومت", outbox.now_iso())
     assert db.count_processed_updates() == 0

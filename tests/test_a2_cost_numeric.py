@@ -1,7 +1,7 @@
 """OHB2-09-A2-03: التحقق الرقمي الصارم لقيم التكلفة — طبقة البوت.
 
-تاريخيًا كان الملف بيغطّي وحدة الـ Mini App (`_as_number`/`_cost_dto`) والمسار
-`GET /conversations/{id}/cost`. بعد إزالة الـ Mini App (OHB2-REMOVE-MINI-APP) بقى
+تاريخيًا كان الملف بيغطّي وحدة الواجهة السابقة (`_as_number`/`_cost_dto`) والمسار
+`GET /conversations/{id}/cost`. بعد إزالة الواجهة السابقة (OHB2-LEGACY-UI-CLEANUP) بقى
 التنفيذ الوحيد الحيّ هو `bot/messages.py::_finite_number` + `format_cost`، فالاختبارات
 هنا بتحرس **نفس العقد** على الطبقة اللي البوت بيرسم بيها التكلفة:
 

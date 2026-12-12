@@ -508,11 +508,11 @@ def test_outbox_recover_concurrent_delete_no_new_notice_but_inflight_may_arrive(
     assert db.get_completion_pending(COMPLETION_KIND_OUTBOX, first) is None
 
 
-# ================================ 6) OHB2-AUDIT-FIX-01: سباق برومت الـ Mini App
+# ================================ 6) OHB2-AUDIT-FIX-01: سباق برومت الواجهة السابقة
 
 
 def test_client_ref_prompt_on_active_conversation_still_queues(tmp_path):
-    """تحكّم موجب: على شات نشِط (مفيش شاهد)، برومت الـ Mini App يشتغل عادي."""
+    """تحكّم موجب: على شات نشِط (مفيش شاهد)، برومت الواجهة السابقة يشتغل عادي."""
     db = _db(tmp_path)
     now = outbox.now_iso()
     oid = db.add_or_group_outbox(CID, OWNER, "نص", now, client_ref="r1")

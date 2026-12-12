@@ -406,4 +406,4 @@ def test_accepted_and_duplicate_messages_are_distinct_and_truthful():
     assert "حفظه محليًا" in h.ATTACHMENT_ACCEPTED_TEXT
     assert "مش مرفوع" in h.ATTACHMENT_ACCEPTED_TEXT
     assert "مفيش نسخة جديدة" in h.ATTACHMENT_DUPLICATE_TEXT
-    assert "Mini App" not in h.ATTACHMENT_ACCEPTED_TEXT
+    assert "الواجهة السابقة" not in h.ATTACHMENT_ACCEPTED_TEXT

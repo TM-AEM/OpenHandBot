@@ -3,7 +3,7 @@
 الثغرة الأصلية: `page=2**62` كان بيتضرب في حجم الصفحة ⇒ offset أكبر من نطاق SQLite
 (64-bit) ⇒ `OverflowError` جوّه SQLite ⇒ HTTP 500.
 
-**بعد إزالة الـ Mini App (OHB2-REMOVE-MINI-APP):** طبقة الـ HTTP اللي كانت بتتحقق من
+**بعد إزالة الواجهة السابقة (OHB2-LEGACY-UI-CLEANUP):** طبقة الـ HTTP اللي كانت بتتحقق من
 `page` وترجّع 400 اتشالت مع الميزة، والدفاع الباقي الحيّ هو **طبقة القاعدة** نفسها
 (`bot/db.py`)، اللي بترفض أي `offset`/`page`/`page_size` خارج النطاق بـ`ValueError`
 قبل أي `binding`. الاختبارات هنا بتحرس ده تحديدًا: مفيش `OverflowError` ومفيش تكميم

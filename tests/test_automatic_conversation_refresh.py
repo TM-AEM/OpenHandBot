@@ -575,8 +575,8 @@ def _all_callback_prefixes(markup):
     an observed family can disagree with the authoritative definition. A prefix
     with no ``:`` (e.g. ``list:0`` → ``list``) is still reported.
 
-    A local ``web_app`` button carries no callback data and is skipped; inline
-    buttons in this project that carry data always use ``<action>:<payload>``.
+    Inline buttons in this project that carry data always use
+    ``<action>:<payload>``.
     """
     prefixes = set()
     for row in markup.inline_keyboard:

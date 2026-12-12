@@ -1,4 +1,4 @@
-"""خدمة ملفات آمنة للقراءة فقط للبوت (OHB2-09-01؛ كانت مشتركة مع الـ Mini App قبل إزالته).
+"""خدمة ملفات آمنة للقراءة فقط للبوت (OHB2-09-01).
 
 القواعد الأمنية (fail closed):
 - **ملكية الشات** بتتأكّد قبل أي عملية ملفات: لازم الشات موجود و`created_by_user_id`
@@ -115,8 +115,7 @@ CONVERSATION_ERRORS: dict["FileStatus", tuple[str, int, str]] = {
     FileStatus.UPSTREAM_ERROR: ("upstream_error", 502, "تعذّر الوصول للشات دلوقتي، جرّب تاني."),
 }
 
-# OHB2-09-06: خرائط حالة الملفات لمسار البوت — مصدر واحد للحقيقة (كانت مشتركة مع
-# الـ Mini App قبل إزالته، والخرائط نفسها اتسابت زي ما هي بدون نسخة مكرّرة).
+# OHB2-09-06: خرائط حالة الملفات لمسار البوت — مصدر واحد للحقيقة.
 FILE_STATUS_ERRORS: dict["FileStatus", tuple[str, int]] = {
     FileStatus.UNAUTHORIZED: ("unauthorized", 403),
     FileStatus.NOT_FOUND: ("not_found", 404),

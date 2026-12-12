@@ -336,7 +336,7 @@ def files_only_menu(files_cb: str) -> InlineKeyboardMarkup:
 
 
 def delete_confirm_menu(conversation_id: str) -> InlineKeyboardMarkup:
-    """تأكيد حذف الشات (OHB2-MINIAPP): زر تأكيد صريح + زر إلغاء. الحذف بعيد فعلي (من OpenHands) ثم تثبيت محلي."""
+    """تأكيد حذف الشات (OHB2-REMOTE-DELETE): زر تأكيد صريح + زر إلغاء. الحذف بعيد فعلي (من OpenHands) ثم تثبيت محلي."""
     if not conversation_callbacks_fit(conversation_id):
         return long_id_fallback_menu()
     return InlineKeyboardMarkup(

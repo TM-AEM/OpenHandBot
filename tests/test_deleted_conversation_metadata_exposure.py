@@ -3,8 +3,8 @@
 العيب: `delete_conversation` بتسيّب صفوف `notification_inbox` **كأثر تدقيق** (بس بتوسم
 تسليمها المعلّق `superseded`)، والصفوف دي **بتحمل عنوان الشات + نص الإشعار**. وقبل الحذف
 المؤكّد (نافذة `deleting`/`uncertain`) صف المتابعة كمان بيفضل بعنوانه. قبل الإصلاح،
-`list_inbox`/`count_inbox`/`list_watched` كانت بترجّعها عادي ⇒ واجهة إشعارات الـ Mini App
-وقوايم «متابعاتي» (بوت + Mini App) كانت بتعرض عنوان/محتوى شات **اتحذف** أو بيتم حذفه.
+`list_inbox`/`count_inbox`/`list_watched` كانت بترجّعها عادي ⇒ واجهة إشعارات الواجهة السابقة
+وقوايم «متابعاتي» (بوت + الواجهة السابقة) كانت بتعرض عنوان/محتوى شات **اتحذف** أو بيتم حذفه.
 
 الإصلاح: استبعاد أي `conversation_id` عليه شاهد حذف دائم (`deleted_conversations`) من
 `list_inbox`/`count_inbox` (عبر `_inbox_visibility_clause`) ومن `list_watched` — الصفوف
@@ -114,7 +114,7 @@ SECRET_REPO = "owner/TOP_SECRET_REPO"
 
 
 def test_creation_job_list_hides_pending_remote_deletion(tmp_path):
-    """خلال نافذة deleting (شاهد فعّال، الصف لسه) مايظهرش الطلب في قايمة الـ Mini App."""
+    """خلال نافذة deleting (شاهد فعّال، الصف لسه) مايظهرش الطلب في قايمة الواجهة السابقة."""
     db = Database(str(tmp_path / "t.sqlite3"))
     jid = db.add_creation_job(OWNER, SECRET_REPO, "برومت", NOW)
     db.set_creation_done(jid, NOW, CID)
