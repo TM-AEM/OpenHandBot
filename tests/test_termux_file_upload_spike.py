@@ -6,6 +6,7 @@ local loopback HTTP server that returns 302 and nothing else.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import io
 import json
@@ -15,6 +16,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = ROOT / "tools" / "termux_file_upload_spike.py"
@@ -33,6 +35,17 @@ OPENHANDS_BASE_URL=https://app.all-hands.dev
 UNRELATED_SETTING="ignored value"
 """
 
+# Test-only reserved suffix. It is never added to the production allowlist.
+TEST_SUFFIX = ".test.invalid.test"
+TEST_HOST = "agent.test.invalid.test"
+TEST_CONVERSATION_URL = f"https://{TEST_HOST}/api/conversations/conv-123"
+TEST_ENV = f"""\
+OPENHANDS_API_KEY=test-key-123
+OPENHANDS_AGENT_HOST_SUFFIXES={TEST_SUFFIX}
+SPIKE_CONVERSATION_ID=conv-123
+OPENHANDS_BASE_URL=https://app.all-hands.dev
+"""
+
 
 class SpikeTestBase(unittest.TestCase):
     def setUp(self) -> None:
@@ -47,12 +60,26 @@ class SpikeTestBase(unittest.TestCase):
 
 
 class ConfigParsingTests(SpikeTestBase):
-    def test_valid_configuration(self) -> None:
-        config = spike.load_config(self.write_env(VALID_ENV))
-        self.assertEqual(config.api_key, "test-key-123")
-        self.assertEqual(config.suffixes, (".prod-runtime.all-hands.dev",))
-        self.assertEqual(config.conversation_id, "conv-123")
-        self.assertEqual(config.base_url, "https://app.all-hands.dev")
+    def test_valid_configuration_is_parsed_but_fails_closed(self) -> None:
+        values = spike.parse_env_file(self.write_env(VALID_ENV))
+        self.assertEqual(values["OPENHANDS_API_KEY"], "test-key-123")
+        self.assertEqual(values["OPENHANDS_AGENT_HOST_SUFFIXES"], ".prod-runtime.all-hands.dev")
+        self.assertEqual(values["SPIKE_CONVERSATION_ID"], "conv-123")
+        self.assertEqual(values["OPENHANDS_BASE_URL"], "https://app.all-hands.dev")
+        with self.assertRaisesRegex(spike.SpikeError, "trust boundary"):
+            spike.load_config(self.write_env(VALID_ENV, "fail-closed.env"))
+
+    def test_no_agent_suffix_is_approved(self) -> None:
+        self.assertEqual(spike.APPROVED_AGENT_HOST_SUFFIXES, frozenset())
+
+    def test_arbitrary_suffix_cannot_authorize(self) -> None:
+        env = self.write_env(
+            "OPENHANDS_API_KEY=test-key-123\n"
+            "OPENHANDS_AGENT_HOST_SUFFIXES=.attacker.example.test\n"
+            "SPIKE_CONVERSATION_ID=conv-123\n"
+        )
+        with self.assertRaisesRegex(spike.SpikeError, "trust boundary"):
+            spike.load_config(env)
 
     def test_command_substitution_is_rejected_and_not_executed(self) -> None:
         marker = self.tmp / "pwned"
@@ -89,6 +116,7 @@ class ConfigParsingTests(SpikeTestBase):
     def test_malformed_configuration_values(self) -> None:
         cases = [
             "OPENHANDS_API_KEY=key with space\n",
+            "OPENHANDS_API_KEY=key\x01\n",
             'OPENHANDS_API_KEY="unterminated\n',
             "export OPENHANDS_API_KEY=key\n",
             "OPENHANDS_API_KEY=one\nOPENHANDS_API_KEY=two\n",
@@ -144,10 +172,6 @@ class DestinationValidationTests(unittest.TestCase):
                     spike.validate_cloud_base_url(url)
 
     def test_suffix_validation(self) -> None:
-        self.assertEqual(
-            spike.parse_suffixes(".prod-runtime.all-hands.dev"),
-            (".prod-runtime.all-hands.dev",),
-        )
         invalid = [
             ".com",
             "prod-runtime.all-hands.dev",
@@ -161,37 +185,79 @@ class DestinationValidationTests(unittest.TestCase):
                 with self.assertRaises(spike.SpikeError):
                     spike.parse_suffixes(raw)
 
-    def test_valid_conversation_url(self) -> None:
-        endpoint = spike.validate_conversation_url(
-            "https://agent.prod-runtime.all-hands.dev/api/conversations/conv-123",
-            (".prod-runtime.all-hands.dev",),
-            "conv-123",
-        )
-        self.assertEqual(endpoint.base, "https://agent.prod-runtime.all-hands.dev")
-        self.assertEqual(endpoint.host, "agent.prod-runtime.all-hands.dev")
+        # The official-looking example is not an approved allowlist entry.
+        with self.assertRaisesRegex(spike.SpikeError, "trust boundary"):
+            spike.parse_suffixes(".prod-runtime.all-hands.dev")
+
+        # A test-only reserved suffix can exercise the mechanics after an
+        # explicit test patch; production remains empty.
+        with mock.patch.object(
+            spike, "APPROVED_AGENT_HOST_SUFFIXES", frozenset({TEST_SUFFIX})
+        ):
+            self.assertEqual(spike.parse_suffixes(TEST_SUFFIX), (TEST_SUFFIX,))
+
+    def test_valid_conversation_url_with_test_only_approval(self) -> None:
+        with mock.patch.object(
+            spike, "APPROVED_AGENT_HOST_SUFFIXES", frozenset({TEST_SUFFIX})
+        ):
+            endpoint = spike.validate_conversation_url(
+                TEST_CONVERSATION_URL,
+                (TEST_SUFFIX,),
+                "conv-123",
+            )
+        self.assertEqual(endpoint.base, f"https://{TEST_HOST}")
+        self.assertEqual(endpoint.host, TEST_HOST)
+
+    def test_official_looking_suffix_cannot_authorize(self) -> None:
+        with self.assertRaisesRegex(spike.SpikeError, "trust boundary"):
+            spike.validate_conversation_url(
+                "https://agent.prod-runtime.all-hands.dev/api/conversations/conv-123",
+                (".prod-runtime.all-hands.dev",),
+                "conv-123",
+            )
 
     def test_suffix_confusion_and_path_confusion(self) -> None:
-        suffixes = (".prod-runtime.all-hands.dev",)
+        suffixes = (TEST_SUFFIX,)
         invalid = [
-            "http://agent.prod-runtime.all-hands.dev/api/conversations/conv-123",
-            "https://trusted.example.attacker.test/api/conversations/conv-123",
-            "https://prod-runtime.all-hands.dev/api/conversations/conv-123",
-            "https://agent.prod-runtime.all-hands.dev:8443/api/conversations/conv-123",
-            "https://user:pass@agent.prod-runtime.all-hands.dev/api/conversations/conv-123",
-            "https://agent.prod-runtime.all-hands.dev/api/conversations/conv-123/extra",
-            "https://agent.prod-runtime.all-hands.dev/api/conversation/conv-123",
-            "https://agent.prod-runtime.all-hands.dev/api/conversations/conv-123%2Fextra",
-            "https://agent.prod-runtime.all-hands.dev/api/conversations/conv-123%2e%2e",
-            "https://agent.prod-runtime.all-hands.dev/api/conversations/../conv-123",
-            "https://agent.prod-runtime.all-hands.dev/api/conversations/conv-123?x=1",
-            "https://agent.prod-runtime.all-hands.dev/api/conversations/conv-123#fragment",
+            f"http://{TEST_HOST}/api/conversations/conv-123",
+            f"https://{TEST_HOST}:8443/api/conversations/conv-123",
+            f"https://user:pass@{TEST_HOST}/api/conversations/conv-123",
+            f"https://{TEST_HOST}/api/conversations/conv-123/extra",
+            f"https://{TEST_HOST}/api/conversation/conv-123",
+            f"https://{TEST_HOST}/api/conversations/conv-123%2Fextra",
+            f"https://{TEST_HOST}/api/conversations/conv-123%2e%2e",
+            f"https://{TEST_HOST}/api/conversations/../conv-123",
+            f"https://{TEST_HOST}/api/conversations/conv-123?x=1",
+            f"https://{TEST_HOST}/api/conversations/conv-123#fragment",
+            f"https://{TEST_HOST}/api/conversations/conv-123\x00",
             "https://127.0.0.1/api/conversations/conv-123",
-            "https://agent.prod-runtime.all-hands.dev/api/conversations/other-id",
+            f"https://{TEST_HOST}/api/conversations/other-id",
         ]
-        for url in invalid:
-            with self.subTest(url=url):
-                with self.assertRaises(spike.SpikeError):
-                    spike.validate_conversation_url(url, suffixes, "conv-123")
+        with mock.patch.object(
+            spike, "APPROVED_AGENT_HOST_SUFFIXES", frozenset({TEST_SUFFIX})
+        ):
+            for url in invalid:
+                with self.subTest(url=url):
+                    with self.assertRaises(spike.SpikeError):
+                        spike.validate_conversation_url(url, suffixes, "conv-123")
+
+    def test_suffix_confusion_is_rejected(self) -> None:
+        approved = ".trusted.example.test"
+        with mock.patch.object(
+            spike, "APPROVED_AGENT_HOST_SUFFIXES", frozenset({approved})
+        ):
+            with self.assertRaises(spike.SpikeError):
+                spike.validate_conversation_url(
+                    "https://trusted.example.test.attacker.test/api/conversations/conv-123",
+                    (approved,),
+                    "conv-123",
+                )
+            with self.assertRaises(spike.SpikeError):
+                spike.validate_conversation_url(
+                    "https://trusted.example.test/api/conversations/conv-123",
+                    (approved,),
+                    "conv-123",
+                )
 
 
 class ResponseAndSecretTests(unittest.TestCase):
@@ -206,23 +272,26 @@ class ResponseAndSecretTests(unittest.TestCase):
         valid = json.dumps(
             [
                 {
+                    "id": "conv-123",
                     "conversation_url": "https://agent.prod-runtime.all-hands.dev/api/conversations/conv-123",
                     "session_api_key": "session-secret",
                 }
             ]
         ).encode("utf-8")
-        url, key = spike.parse_conversation_response(valid)
+        url, key = spike.parse_conversation_response(valid, "conv-123")
         self.assertIn("/api/conversations/conv-123", url)
         self.assertEqual(key, "session-secret")
         for body in (
             b"not-json",
             b"[]",
             b'[{"conversation_url": "https://x"}]',
-            b'[{"conversation_url": "https://x", "session_api_key": ""}]',
+            b'[{"id": "other", "conversation_url": "https://x", "session_api_key": "k"}]',
+            b'[{"id": "conv-123", "conversation_url": "https://x", "session_api_key": ""}]',
+            b'[{"id": "conv-123", "conversation_url": "https://x", "session_api_key": "k\\u0001"}]',
         ):
             with self.subTest(body=body):
                 with self.assertRaises(spike.SpikeError):
-                    spike.parse_conversation_response(body)
+                    spike.parse_conversation_response(body, "conv-123")
 
     def test_upload_response_validation(self) -> None:
         self.assertEqual(spike.parse_upload_response(b'{"file_size": 5}'), 5)
@@ -240,18 +309,50 @@ class ResponseAndSecretTests(unittest.TestCase):
             captured.update(url=url, method=method, headers=headers, data=data, timeout=timeout)
             return 200, b'{"file_size": 5}'
 
-        status, size = spike.upload_file(
-            spike.AgentEndpoint("https://agent.prod-runtime.all-hands.dev", "agent.prod-runtime.all-hands.dev"),
-            "session-secret",
-            b"hello",
-            request=fake_request,
-        )
+        with mock.patch.object(
+            spike, "APPROVED_AGENT_HOST_SUFFIXES", frozenset({TEST_SUFFIX})
+        ):
+            status, size = spike.upload_file(
+                spike.AgentEndpoint(f"https://{TEST_HOST}", TEST_HOST),
+                "session-secret",
+                b"hello",
+                request=fake_request,
+            )
         self.assertEqual(status, 200)
         self.assertEqual(size, 5)
         self.assertNotIn("Authorization", captured["headers"])
         self.assertEqual(captured["headers"]["X-Session-API-Key"], "session-secret")
         self.assertIn(b'name="file"', captured["data"])
         self.assertIn(b"hello", captured["data"])
+
+    def test_upload_file_rejects_unapproved_endpoint(self) -> None:
+        def fake_request(*args, **kwargs):
+            raise AssertionError("unapproved upload must not send a request")
+
+        with self.assertRaisesRegex(spike.SpikeError, "trust boundary"):
+            spike.upload_file(
+                spike.AgentEndpoint("https://agent.attacker.example.test", "agent.attacker.example.test"),
+                "session-secret",
+                b"hello",
+                request=fake_request,
+            )
+
+    def test_cloud_bearer_is_not_sent_to_untrusted_base(self) -> None:
+        calls: list[tuple] = []
+
+        def fake_request(*args, **kwargs):
+            calls.append(args)
+            return 200, b"{}"
+
+        config = spike.SpikeConfig(
+            api_key="API_KEY_SENTINEL",
+            suffixes=(TEST_SUFFIX,),
+            conversation_id="conv-123",
+            base_url="https://app.all-hands.dev.evil",
+        )
+        with self.assertRaises(spike.SpikeError):
+            spike.fetch_agent_access(config, request=fake_request)
+        self.assertEqual(calls, [])
 
     def test_session_key_is_redacted_from_runtime_errors(self) -> None:
         calls = 0
@@ -263,7 +364,8 @@ class ResponseAndSecretTests(unittest.TestCase):
                 return 200, json.dumps(
                     [
                         {
-                            "conversation_url": "https://agent.prod-runtime.all-hands.dev/api/conversations/conv-123",
+                            "id": "conv-123",
+                            "conversation_url": TEST_CONVERSATION_URL,
                             "session_api_key": "SESSION_SENTINEL_123",
                         }
                     ]
@@ -272,11 +374,24 @@ class ResponseAndSecretTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             env = Path(tmp) / ".env"
-            env.write_text(VALID_ENV, encoding="utf-8")
-            with self.assertRaises(spike.SpikeError) as caught:
-                spike.run(env, request=fake_request, output=io.StringIO())
+            env.write_text(TEST_ENV, encoding="utf-8")
+            with mock.patch.object(
+                spike, "APPROVED_AGENT_HOST_SUFFIXES", frozenset({TEST_SUFFIX})
+            ):
+                with self.assertRaises(spike.SpikeError) as caught:
+                    spike.run(env, request=fake_request, output=io.StringIO())
         self.assertNotIn("SESSION_SENTINEL_123", str(caught.exception))
         self.assertIn("<redacted>", str(caught.exception))
+
+    def test_keyboard_interrupt_is_sanitized_and_not_retried(self) -> None:
+        stderr = io.StringIO()
+        with mock.patch.object(spike, "run", side_effect=KeyboardInterrupt):
+            with contextlib.redirect_stderr(stderr):
+                code = spike.main([])
+        self.assertEqual(code, 130)
+        output = stderr.getvalue()
+        self.assertIn("no retry attempted", output)
+        self.assertNotIn("Traceback", output)
 
     def test_untrusted_base_prevents_cloud_request(self) -> None:
         calls: list[tuple] = []
@@ -288,14 +403,17 @@ class ResponseAndSecretTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             env = Path(tmp) / ".env"
             env.write_text(
-                "OPENHANDS_API_KEY=test-key\n"
-                "OPENHANDS_AGENT_HOST_SUFFIXES=.prod-runtime.all-hands.dev\n"
-                "SPIKE_CONVERSATION_ID=conv-123\n"
-                "OPENHANDS_BASE_URL=https://app.all-hands.dev.evil\n",
+                TEST_ENV.replace(
+                    "https://app.all-hands.dev",
+                    "https://app.all-hands.dev.evil",
+                ),
                 encoding="utf-8",
             )
-            with self.assertRaises(spike.SpikeError):
-                spike.run(env, request=fake_request, output=io.StringIO())
+            with mock.patch.object(
+                spike, "APPROVED_AGENT_HOST_SUFFIXES", frozenset({TEST_SUFFIX})
+            ):
+                with self.assertRaises(spike.SpikeError):
+                    spike.run(env, request=fake_request, output=io.StringIO())
         self.assertEqual(calls, [])
 
 

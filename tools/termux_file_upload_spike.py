@@ -11,6 +11,7 @@ logic can be tested without network access.
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import json
 import os
@@ -27,6 +28,10 @@ from typing import Callable, Mapping, Sequence
 
 DEFAULT_CLOUD_BASE = "https://app.all-hands.dev"
 TRUSTED_CLOUD_HOSTS = frozenset({"app.all-hands.dev"})
+# Gate G1/B2: no provider-committed, stable Agent Server origin allowlist is
+# documented or derivable from this repository. Do not populate this from .env
+# or guess a hostname; a code change requires authoritative owner evidence.
+APPROVED_AGENT_HOST_SUFFIXES: frozenset[str] = frozenset()
 SUPPORTED_KEYS = frozenset(
     {
         "OPENHANDS_API_KEY",
@@ -71,13 +76,25 @@ def _fail(message: str) -> None:
     raise SpikeError(message)
 
 
+def _has_control(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _require_agent_trust_boundary() -> None:
+    if not APPROVED_AGENT_HOST_SUFFIXES:
+        _fail(
+            "Agent Server trust boundary is not established (Gate G1/B2); "
+            "Phase 0 is blocked"
+        )
+
+
 def _reject_shell_syntax(value: str, line_number: int) -> None:
     if any(ch in FORBIDDEN_VALUE_CHARS for ch in value):
         _fail(f"unsupported shell syntax in .env value on line {line_number}")
 
 
 def _reject_executable_syntax(value: str, line_number: int) -> None:
-    if any(ch in EXECUTABLE_VALUE_CHARS for ch in value):
+    if any(ch in EXECUTABLE_VALUE_CHARS for ch in value) or _has_control(value):
         _fail(f"unsupported shell syntax in .env value on line {line_number}")
 
 
@@ -91,8 +108,8 @@ def _parse_value(value: str, line_number: int) -> str:
         if not value or "'" in value or '"' in value:
             _fail(f"malformed quoted .env value on line {line_number}")
     _reject_shell_syntax(value, line_number)
-    if any(ch.isspace() for ch in value):
-        _fail(f"whitespace in .env value on line {line_number}")
+    if _has_control(value) or any(ch.isspace() for ch in value):
+        _fail(f"whitespace or control character in .env value on line {line_number}")
     return value
 
 
@@ -169,11 +186,20 @@ def parse_suffixes(raw: str) -> tuple[str, ...]:
         suffixes.append("." + host)
     if not suffixes:
         _fail("OPENHANDS_AGENT_HOST_SUFFIXES is empty")
+    _require_agent_trust_boundary()
+    for suffix in suffixes:
+        if suffix not in APPROVED_AGENT_HOST_SUFFIXES:
+            _fail("Agent Server host suffix is not in the fixed trust allowlist")
     return tuple(dict.fromkeys(suffixes))
 
 
 def _url_parts(url: str, *, label: str):
-    if not isinstance(url, str) or not url or any(ch.isspace() for ch in url):
+    if (
+        not isinstance(url, str)
+        or not url
+        or any(ch.isspace() for ch in url)
+        or _has_control(url)
+    ):
         _fail(f"{label} is malformed")
     try:
         parts = urllib.parse.urlsplit(url)
@@ -216,9 +242,14 @@ def validate_conversation_url(
     if expected_conversation_id in {".", ".."}:
         _fail("SPIKE_CONVERSATION_ID has an invalid format")
 
+    _require_agent_trust_boundary()
+    for suffix in suffixes:
+        if suffix not in APPROVED_AGENT_HOST_SUFFIXES:
+            _fail("conversation_url suffix is not in the fixed trust allowlist")
+
     parts, host, _port = _url_parts(url, label="conversation_url")
     if not any(_host_matches_suffix(host, suffix) for suffix in suffixes):
-        _fail("conversation_url host is outside the configured Agent Server suffixes")
+        _fail("conversation_url host is outside the approved Agent Server suffixes")
 
     path = parts.path
     if "\\" in path or "%" in path:
@@ -255,7 +286,9 @@ def load_config(env_file: Path) -> SpikeConfig:
     )
 
 
-def parse_conversation_response(body: bytes) -> tuple[str, str]:
+def parse_conversation_response(
+    body: bytes, expected_conversation_id: str
+) -> tuple[str, str]:
     try:
         data = json.loads(body)
     except (TypeError, ValueError):
@@ -269,14 +302,16 @@ def parse_conversation_response(body: bytes) -> tuple[str, str]:
     if len(items) != 1 or not isinstance(items[0], dict):
         _fail("Cloud API response validation failed")
     item = items[0]
+    returned_id = item.get("id")
     url = item.get("conversation_url")
     session_key = item.get("session_api_key")
     if (
-        not isinstance(url, str)
+        returned_id != expected_conversation_id
+        or not isinstance(url, str)
         or not url
         or not isinstance(session_key, str)
         or not session_key
-        or any(ch in session_key for ch in "\r\n\x00")
+        or _has_control(session_key)
     ):
         _fail("Cloud API response validation failed")
     return url, session_key
@@ -338,7 +373,7 @@ def request_bytes(
     except urllib.error.HTTPError as exc:
         status = exc.code
         body = exc.read(MAX_RESPONSE_BYTES + 1)
-    except (urllib.error.URLError, OSError):
+    except (urllib.error.URLError, OSError, http.client.HTTPException):
         _fail("network request failed")
     if len(body) > MAX_RESPONSE_BYTES:
         _fail("response is too large")
@@ -385,8 +420,9 @@ def fetch_agent_access(
     config: SpikeConfig,
     request: Callable[..., tuple[int, bytes]] = request_bytes,
 ) -> tuple[str, str]:
+    base_url = validate_cloud_base_url(config.base_url)
     status, body = request(
-        build_cloud_url(config.base_url, config.conversation_id),
+        build_cloud_url(base_url, config.conversation_id),
         "GET",
         {"Authorization": f"Bearer {config.api_key}"},
         None,
@@ -394,7 +430,7 @@ def fetch_agent_access(
     )
     if status != 200:
         _fail(f"Cloud API returned HTTP {status}")
-    return parse_conversation_response(body)
+    return parse_conversation_response(body, config.conversation_id)
 
 
 def upload_file(
@@ -403,6 +439,13 @@ def upload_file(
     content: bytes,
     request: Callable[..., tuple[int, bytes]] = request_bytes,
 ) -> tuple[int, int]:
+    _require_agent_trust_boundary()
+    parts, host, _port = _url_parts(endpoint.base, label="Agent Server base")
+    if host != endpoint.host or parts.path not in ("", "/"):
+        _fail("Agent Server base is malformed")
+    if not any(_host_matches_suffix(host, suffix) for suffix in APPROVED_AGENT_HOST_SUFFIXES):
+        _fail("Agent Server endpoint is not in the fixed trust allowlist")
+
     boundary, body = build_multipart(content)
     status, response_body = request(
         build_upload_url(endpoint),
@@ -475,6 +518,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     try:
         run(env_file)
+    except KeyboardInterrupt:
+        print(
+            "SPIKE_FAIL: interrupted; upload outcome is unknown; no retry attempted",
+            file=sys.stderr,
+        )
+        return 130
     except SpikeError as exc:
         print(f"SPIKE_FAIL: {exc}", file=sys.stderr)
         return 1
