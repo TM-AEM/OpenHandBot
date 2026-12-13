@@ -14,8 +14,10 @@
 from __future__ import annotations
 
 import ast
+import os
 import re
 import shutil
+import site
 import subprocess
 import sys
 from pathlib import Path
@@ -117,24 +119,70 @@ def _copy_runtime(tmp_path: Path) -> None:
     shutil.copy2(ROOT / "requirements.txt", tmp_path / "requirements.txt")
 
 
+def _dependency_search_paths() -> list[str]:
+    """يرجّع مسارات التبعيات المتاحة للمفسّر الحالي بدون مسارات المشروع."""
+    root = ROOT.resolve()
+    candidates = [*sys.path, *site.getsitepackages(), site.getusersitepackages()]
+    paths: list[str] = []
+    for raw in candidates:
+        if not raw:
+            continue
+        path = Path(raw).resolve()
+        if not path.is_dir():
+            continue
+        if path == root or root in path.parents or path in root.parents:
+            continue
+        text = str(path)
+        if text not in paths:
+            paths.append(text)
+    return paths
+
+
 def test_documented_manifest_is_import_sufficient(tmp_path):
     """نسخة فيها الملفات المطلوبة بس لازم تستورد `main`."""
     _copy_runtime(tmp_path)
     # نتأكد إن المستودع الحقيقي مش على sys.path (الاختبار لازم يكون معزول فعلاً).
     assert not (tmp_path / "tests").exists()
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "HOME": str(tmp_path),
+    }
+    dependency_paths = _dependency_search_paths()
+    if dependency_paths:
+        # HOME المؤقت يخفي user-site؛ نمرّر مسارات التبعيات الحقيقية صراحةً.
+        env["PYTHONPATH"] = os.pathsep.join(dependency_paths)
+    code = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        f"root = Path({str(ROOT)!r}).resolve()\n"
+        "assert all(Path(p).resolve() != root for p in sys.path if p), 'repo root leaked'\n"
+        "import main, bot, telegram\n"
+        "print(f'MAIN={main.__file__}')\n"
+        "print(f'BOT={bot.__file__}')\n"
+        "print(f'TELEGRAM={telegram.__file__}')\n"
+    )
     proc = subprocess.run(
-        [sys.executable, "-c", "import main"],
+        [sys.executable, "-c", code],
         cwd=str(tmp_path),
         capture_output=True,
         text=True,
-        env={
-            "PATH": "/usr/bin:/bin",
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "HOME": str(tmp_path),
-        },
+        env=env,
         timeout=120,
     )
     assert proc.returncode == 0, f"استيراد main فشل:\n{proc.stdout}\n{proc.stderr}"
+    module_paths = {
+        line.split("=", 1)[0]: Path(line.split("=", 1)[1])
+        for line in proc.stdout.splitlines()
+        if "=" in line
+    }
+    assert {"MAIN", "BOT", "TELEGRAM"} <= module_paths.keys(), (
+        f"مخرجات الاستيراد غير مكتملة:\n{proc.stdout}"
+    )
+    assert module_paths["MAIN"].resolve().is_relative_to(tmp_path)
+    assert module_paths["BOT"].resolve().is_relative_to(tmp_path)
+    assert not module_paths["TELEGRAM"].resolve().is_relative_to(ROOT)
+    assert str(ROOT) not in proc.stdout
 
 
 def test_doc_excludes_dev_only_material():
