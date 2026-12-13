@@ -21,7 +21,12 @@ from .file_browser import BrowserCache
 from .files import IdentityCache
 from .notifier import Notifier
 from .openhands_client import OpenHandsClient
-from .refresh import ConversationRefreshService, ConversationRefreshWorker
+from .refresh import (
+    ConversationListStatusService,
+    ConversationListStatusWorker,
+    ConversationRefreshService,
+    ConversationRefreshWorker,
+)
 from .review.report import ReviewReportService
 from .outbox import (
     CompletionWorker,
@@ -123,6 +128,9 @@ def build_application(config: Config) -> Application:
         exchange_cache=exchange_cache,
         exchange_cache_max=handlers.EXCHANGE_CACHE_MAX,
     )
+    list_status_service = ConversationListStatusService(
+        client, db, app.bot, owner_id=config.owner_id
+    )
 
     # OHB2-MANUAL-POLLING-OUTCOME: معالج أخطاء PTB يسجّل فشل التحديث **بثبات** (غير مؤهّل
     # للإقرار) بدل ما يُبتلع كنجاح. بدونه PTB بيسجّل الاستثناء ويرجّع عاديًّا ⇒ رجوع
@@ -137,6 +145,7 @@ def build_application(config: Config) -> Application:
     app.bot_data["file_browser_cache"] = browser_cache
     app.bot_data["exchange_cache"] = exchange_cache
     app.bot_data["refresh_service"] = refresh_service
+    app.bot_data["list_status_service"] = list_status_service
     # OHB2-POST-PUB-01/F06: سبب فشل الإقلاع الحاجز (أو None). بيتحدّد في _post_init؛
     # الـ readiness بيقراه عشان يعلن الحالة الحقيقية.
     app.bot_data["startup_failed"] = None
@@ -319,6 +328,12 @@ def build_application(config: Config) -> Application:
             refresh_worker = ConversationRefreshWorker(refresh_service)
             application.bot_data["refresh_worker"] = refresh_worker
             refresh_worker.start()
+        if application.bot_data.get("list_status_worker") is None:
+            list_status_worker = ConversationListStatusWorker(
+                application.bot_data["list_status_service"]
+            )
+            application.bot_data["list_status_worker"] = list_status_worker
+            list_status_worker.start()
         if application.bot_data.get("outbox_worker") is None:
             outbox_worker = OutboxWorker(
                 client, db, application.bot, review_owner_id=config.owner_id,
@@ -397,6 +412,11 @@ def build_application(config: Config) -> Application:
         refresh_worker: ConversationRefreshWorker | None = application.bot_data.get("refresh_worker")
         if refresh_worker:
             await refresh_worker.stop()
+        list_status_worker: ConversationListStatusWorker | None = application.bot_data.get(
+            "list_status_worker"
+        )
+        if list_status_worker:
+            await list_status_worker.stop()
         watcher: Watcher | None = application.bot_data.get("watcher")
         if watcher:
             await watcher.stop()

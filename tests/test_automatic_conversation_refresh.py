@@ -2219,3 +2219,20 @@ def test_r05_explicit_reopen_restores_full_button_set(tmp_path, monkeypatch):
     _refresh(db, service)
     assert len(edit_bot.edits) == edits_before
     assert db.count_callback_refs() == refs_before
+
+
+def test_refresh_preserves_message_when_status_update_is_missing(tmp_path):
+    """لا نستبدل حالة معروفة بحالة غائبة؛ الرسالة تفضل كما هي."""
+    client = FakeClient(exchange=("برومت", "رد"))
+    bot = FakeBot()
+    clock = Clock()
+    db, service = make_service(tmp_path, client=client, bot=bot, clock=clock)
+    view = record(service, text="قديم")
+
+    client.conv.pop("execution_status")
+    asyncio.run(service.refresh(view))
+
+    assert bot.edits == []
+    after = db.get_conversation_view(OWNER_ID, CID)
+    assert after is not None
+    assert after.last_fingerprint == view.last_fingerprint

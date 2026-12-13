@@ -29,8 +29,8 @@ def status_payload():
     return build
 
 
-def test_show_status_absent_execution_status_shows_arabic_unknown(tmp_path, status_payload):
-    """محادثة بلا `execution_status` ⇒ «الحالة: غير معروف» (مش «unknown» الخام)."""
+def test_show_status_absent_execution_status_does_not_show_unknown(tmp_path, status_payload):
+    """محادثة بلا `execution_status` ⇒ لا تظهر «غير معروف» ولا «unknown»."""
     client = DetailClient({"id": "c1", "title": "شات"})  # مفيش execution_status خالص
     ctx = _ctx_with(tmp_path, client)
     update = _cb_update(1, status_payload(ctx))
@@ -38,7 +38,8 @@ def test_show_status_absent_execution_status_shows_arabic_unknown(tmp_path, stat
     asyncio.run(h.show_status(update, ctx))
 
     text = update.callback_query.edits[-1]
-    assert "الحالة: غير معروف" in text
+    assert "الحالة:" not in text
+    assert "غير معروف" not in text
     assert "unknown" not in text
 
 
@@ -51,7 +52,7 @@ def test_show_status_normalizes_uppercase_status(tmp_path, status_payload):
     asyncio.run(h.show_status(update, ctx))
 
     text = update.callback_query.edits[-1]
-    assert "الحالة: منتهي" in text
+    assert "الحالة: منتهي بنجاح ✅️" in text
     assert "FINISHED" not in text
 
 
@@ -66,4 +67,4 @@ def test_show_status_sandbox_error_overrides_execution_status(tmp_path, status_p
     asyncio.run(h.show_status(update, ctx))
 
     text = update.callback_query.edits[-1]
-    assert "الحالة: خطأ بيئة" in text
+    assert "الحالة: خطأ في البيئة ❌️" in text

@@ -11,36 +11,37 @@ from bot.messages import (
 
 
 def test_state_labels_arabic():
-    assert state_label("finished") == "منتهي"
-    assert state_label("running") == "شغال"
-    assert state_label(None) == "غير معروف"
-    assert state_label("weird") == "weird"
-    assert state_label(SANDBOX_ERROR) == "خطأ بيئة"
-    # OHB2-WP-06 (DEF-009): المفتاح "unknown" لازم يرجع عربي، مش النص الخام.
-    assert state_label("unknown") == "غير معروف"
+    assert state_label("finished") == "منتهي بنجاح ✅️"
+    assert state_label("running") == "شغال 🟢"
+    assert state_label(None) == ""
+    assert state_label("weird") == ""
+    assert state_label(SANDBOX_ERROR) == "خطأ في البيئة ❌️"
+    # لا نعرض «غير معروف» في الواجهة.
+    assert state_label("unknown") == ""
 
 
 def test_state_label_of_get_status_never_leaks_raw_string():
-    """OHB2-WP-06 (DEF-009): مواقع العرض بتمرّر get_status(conv) ⇒ لازم ترجمة عربية دائمًا."""
-    # execution_status=None ⇒ get_status ⇒ "unknown" ⇒ "غير معروف" (مش "unknown").
-    assert state_label(get_status({})) == "غير معروف"
-    assert state_label(get_status({"execution_status": None})) == "غير معروف"
+    """مواقع العرض بتمرّر get_status(conv) ⇒ ترجمة عربية، والحالة الغائبة لا تُعرض."""
+    assert state_label(get_status({})) == ""
+    assert state_label(get_status({"execution_status": None})) == ""
     # حروف كبيرة ⇒ تُنزَّل ثم تُترجم.
-    assert state_label(get_status({"execution_status": "FINISHED"})) == "منتهي"
-    # sandbox_status ∈ {ERROR, MISSING} ⇒ خطأ بيئة.
-    assert state_label(get_status({"execution_status": "running", "sandbox_status": "ERROR"})) == "خطأ بيئة"
-    assert state_label(get_status({"execution_status": "running", "sandbox_status": "MISSING"})) == "خطأ بيئة"
+    assert state_label(get_status({"execution_status": "FINISHED"})) == "منتهي بنجاح ✅️"
+    # sandbox_status ∈ {ERROR, MISSING} ⇒ خطأ في البيئة.
+    assert state_label(get_status({"execution_status": "running", "sandbox_status": "ERROR"})) == "خطأ في البيئة ❌️"
+    assert state_label(get_status({"execution_status": "running", "sandbox_status": "MISSING"})) == "خطأ في البيئة ❌️"
 
 
 def test_format_conversation_uses_normalized_status():
     """DEF-009: `format_conversation`/`format_conversation_view` يعرضان الحالة المعيارية."""
     conv = {"title": "t", "selected_repository": "o/r", "execution_status": "FINISHED"}
-    assert "الحالة: منتهي" in format_conversation(conv, None)
+    assert "الحالة: منتهي بنجاح ✅️" in format_conversation(conv, None)
     view, _ = format_conversation_view(conv, None, None)
-    assert "الحالة: منتهي" in view
+    assert "الحالة: منتهي بنجاح ✅️" in view
     # sandbox ERROR يتفوّق على execution_status في العرض.
     err = {"title": "t", "execution_status": "running", "sandbox_status": "ERROR"}
-    assert "الحالة: خطأ بيئة" in format_conversation(err, None)
+    assert "الحالة: خطأ في البيئة ❌️" in format_conversation(err, None)
+    assert format_conversation(conv, None).rstrip().endswith("الحالة: منتهي بنجاح ✅️")
+    assert view.rstrip().endswith("الحالة: منتهي بنجاح ✅️")
 
 
 def test_get_status_is_the_single_canonical_derivation():

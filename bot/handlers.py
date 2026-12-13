@@ -67,6 +67,7 @@ from .files import (
 from .message_edit import get_message_edit_coordinator
 from .messages import (
     escape_html,
+    format_status_lines,
     get_status,
     is_terminal,
     pr_url,
@@ -561,6 +562,13 @@ async def _invalidate_refresh_target(update: Update, context: ContextTypes.DEFAU
     q = getattr(update, "callback_query", None)
     message = getattr(q, "message", None) if q is not None else None
     user = getattr(update, "effective_user", None)
+    if message is not None:
+        list_service = context.bot_data.get("list_status_service")
+        if list_service is not None:
+            list_service.invalidate_message(
+                chat_id=getattr(message, "chat_id", None),
+                message_id=getattr(message, "message_id", None),
+            )
     service = context.bot_data.get("refresh_service")
     if service is None or message is None or user is None:
         return True
@@ -1484,11 +1492,25 @@ async def list_conversations(update: Update, context: ContextTypes.DEFAULT_TYPE)
         # OHB2-AUDIT-FIX-05: القايمة أطول من الحد المسموح ⇒ نعلن ده بدل إخفاء صامت.
         header += f"\n(القايمة طويلة — بنعرض أحدث {len(items)} شات.)"
     header += _long_id_note_for_items(chunk)
-    await _safe_edit(
-        q,
-        header,
-        reply_markup=kb.conversations_menu(chunk, page, has_more),
-    )
+    status_block = format_status_lines(chunk)
+    text = header
+    if status_block:
+        text += "\n\nالحالات:\n" + status_block
+    markup = kb.conversations_menu(chunk, page, has_more)
+    await _safe_edit(q, text, reply_markup=markup)
+    service = context.bot_data.get("list_status_service")
+    if service is not None and getattr(q, "message", None) is not None:
+        service.record_view(
+            telegram_id=update.effective_user.id,
+            chat_id=q.message.chat_id,
+            message_id=q.message.message_id,
+            base_text=header,
+            items=chunk,
+            page=page,
+            has_more=has_more,
+            text=text,
+            markup=markup,
+        )
     context.bot_data["db"].clear_awaiting_and_record_outcome(
         update.effective_user.id, _update_id(update), outbox.now_iso(),
         update_outcomes.EXPLICITLY_IGNORED,
@@ -2220,14 +2242,16 @@ async def show_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         # نية دائمة، زي باقي مسارات الرفض) ⇒ الحدّ يتقدّم ⇒ مفيش حجب أبدي.
         mark_explicitly_ignored(update, context)
         return
-    lines = [
-        f"العنوان: {conv.get('title') or 'بدون عنوان'}",
-        f"الحالة: {state_label(get_status(conv))}",
-        f"الـ sandbox: {conv.get('sandbox_status') or 'غير معروف'}",
-    ]
+    lines = [f"العنوان: {conv.get('title') or 'بدون عنوان'}"]
     link = pr_url(conv)
     if link:
         lines.append(f"الـ PR: {link}")
+    sandbox = conv.get("sandbox_status")
+    if sandbox:
+        lines.append(f"الـ sandbox: {sandbox}")
+    label = state_label(get_status(conv))
+    if label:
+        lines.append(f"الحالة: {label}")
     # R-02: البناء محلي ⇒ فشله يعني عدم تسليم مؤكَّد، فالمراجع الصادرة تتسحب.
     with _issued_refs(context, conversation_id, update.effective_user.id) as refs:
         markup = kb.conversation_actions(

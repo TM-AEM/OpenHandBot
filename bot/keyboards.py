@@ -7,7 +7,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from . import features
 from .callback_refs import CallbackRefCapacityExhausted
-from .messages import format_conversation_view, get_status, state_label
+from .messages import format_conversation_view, state_label
 
 CALLBACK_DATA_LIMIT = 64  # حد تيليجرام بالبايت
 
@@ -183,7 +183,8 @@ def watches_menu(items: list, page: int, has_more: bool) -> InlineKeyboardMarkup
     rows: list[list[InlineKeyboardButton]] = []
     for w in items:
         title = (w.title or "بدون عنوان")[:32]
-        label = f"{title} — {state_label(w.last_state)}"
+        state = state_label(w.last_state)
+        label = f"{title} — {state}" if state else title
         rows.append(
             [
                 _btn(label, callback_data=f"open:{w.conversation_id}"),
@@ -207,8 +208,7 @@ def conversations_menu(items: list[dict], page: int, has_more: bool) -> InlineKe
     rows: list[list[InlineKeyboardButton]] = []
     for conv in items:
         title = (conv.get("title") or "بدون عنوان")[:40]
-        label = f"{title} — {state_label(get_status(conv))}"
-        rows.append([_btn(label, callback_data=f"open:{conv['id']}")])
+        rows.append([_btn(title, callback_data=f"open:{conv['id']}")])
     nav: list[InlineKeyboardButton] = []
     if page > 0:
         nav.append(_btn("السابق", callback_data=f"list:{page - 1}"))

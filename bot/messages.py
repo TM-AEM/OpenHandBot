@@ -16,20 +16,19 @@ _ELLIPSIS = " …"
 SANDBOX_ERROR = "sandbox_error"
 
 STATE_LABELS = {
-    "running": "شغال",
-    "idle": "خامل",
-    "paused": "موقوف",
-    "waiting_for_confirmation": "مستني تأكيد",
-    "finished": "منتهي",
-    "error": "خطأ",
-    "stuck": "متعلّق",
-    "cancelled": "اتلغى",
-    "canceled": "اتلغى",
-    SANDBOX_ERROR: "خطأ بيئة",
-    # OHB2-WP-06 (DEF-009): `get_status({})` بترجّع "unknown" (نص)، فالمفتاح ده لازم
-    # يتضاف قبل ما نبدّل مواقع العرض لـ `get_status(conv)` عشان ما تظهرش كلمة إنجليزية.
-    "unknown": "غير معروف",
-    None: "غير معروف",
+    "running": "شغال 🟢",
+    "idle": "خامل ⏸️",
+    "paused": "موقوف ⏸️",
+    "waiting_for_confirmation": "مستني تأكيد ⏳",
+    "finished": "منتهي بنجاح ✅️",
+    "error": "خطأ ❌️",
+    "stuck": "متعلق ⚠️",
+    "cancelled": "اتلغى ⚪",
+    "canceled": "اتلغى ⚪",
+    SANDBOX_ERROR: "خطأ في البيئة ❌️",
+    # لا نعرض «غير معروف» في الواجهة: الحالة الغائبة تُترك كما هي في الرسالة.
+    "unknown": "",
+    None: "",
 }
 
 # OHB2-OPENHANDS-WAIT-UNTIL-TERMINAL-STATUS: الحالات الدلالية المحلية. لا نعتبر
@@ -143,8 +142,26 @@ def state_label(state: str | None) -> str:
     if state is None:
         return STATE_LABELS[None]
     if not isinstance(state, str):
-        return "غير معروف"
-    return STATE_LABELS.get(state, state or "غير معروف")
+        return ""
+    return STATE_LABELS.get(state, "")
+
+
+def status_footer(conversation: dict) -> str:
+    """سطر الحالة النهائي في الرسالة؛ الحالة الغائبة لا تُعرض ولا تُستبدل بـ«غير معروف»."""
+    label = state_label(get_status(conversation))
+    return f"\n\nالحالة: {label}" if label else ""
+
+
+def format_status_lines(conversations: list[dict]) -> str:
+    """بلوك حالات نهاية رسالة قائمة الشاتات؛ يتخطى أي حالة غائبة."""
+    lines = []
+    for conv in conversations:
+        label = state_label(get_status(conv))
+        if not label:
+            continue
+        title = conv.get("title") or "بدون عنوان"
+        lines.append(f"• {title}: {label}")
+    return "\n".join(lines)
 
 
 def split_message(text: str, limit: int = TELEGRAM_LIMIT) -> list[str]:
@@ -188,15 +205,14 @@ def format_conversation(conv: dict, reply: str | None) -> str:
     """نص خام (مش HTML). اللي بيعرضه لازم يهرّبه بـ escape_html."""
     title = conv.get("title") or "بدون عنوان"
     repo = conv.get("selected_repository") or "بدون مستودع"
-    state = state_label(get_status(conv))
-    lines = [title, f"المستودع: {repo}", f"الحالة: {state}"]
+    lines = [title, f"المستودع: {repo}"]
     link = pr_url(conv)
     if link:
         lines.append(f"الـ PR: {link}")
     if reply:
         lines.append("")
         lines.append(reply)
-    return "\n".join(lines)
+    return "\n".join(lines) + status_footer(conv)
 
 
 def truncate(text: str | None, limit: int) -> tuple[str, bool]:
@@ -221,8 +237,8 @@ def format_conversation_view(conv: dict, user_text: str | None, reply: str | Non
     """
     title = conv.get("title") or "بدون عنوان"
     repo = conv.get("selected_repository") or "بدون مستودع"
-    state = state_label(get_status(conv))
-    base = "\n".join([f"المستودع: {repo}", f"الحالة: {state}"])
+    footer = status_footer(conv)
+    base = f"المستودع: {repo}"
     link = pr_url(conv)
     if link:
         base += f"\nالـ PR: {link}"
@@ -232,7 +248,9 @@ def format_conversation_view(conv: dict, user_text: str | None, reply: str | Non
         user_block = "\n\nآخر برومت منك:\n" + preview
     reply_block = _REPLY_LABEL
     total_budget = TELEGRAM_LIMIT - FOOTER_RESERVE
-    header_budget = total_budget - len(user_block) - len(reply_block) - _REPLY_MIN
+    header_budget = (
+        total_budget - len(user_block) - len(reply_block) - _REPLY_MIN - len(footer)
+    )
     if len(title) + len(base) + 1 > header_budget:
         room = header_budget - len(base) - 1
         cut = title[: max(room - len(_ELLIPSIS), 1)].rstrip() + _ELLIPSIS
@@ -240,12 +258,12 @@ def format_conversation_view(conv: dict, user_text: str | None, reply: str | Non
     else:
         header = title + "\n" + base
     head_len = len(header) + len(user_block) + len(reply_block)
-    reply_limit = min(REPLY_PREVIEW, total_budget - head_len)
+    reply_limit = min(REPLY_PREVIEW, total_budget - head_len - len(footer))
     reply_limit = max(reply_limit, _REPLY_MIN)
     if reply:
         preview, cut = truncate(reply, reply_limit)
-        return header + user_block + reply_block + preview, cut
-    return header + user_block + reply_block + _NO_REPLY, False
+        return header + user_block + reply_block + preview + footer, cut
+    return header + user_block + reply_block + _NO_REPLY + footer, False
 
 
 def escape_html(text: str) -> str:

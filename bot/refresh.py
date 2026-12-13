@@ -39,13 +39,21 @@ from .db import (
 from .errors import ApiError
 from .files import FileStatus, IdentityCache, authorize_conversation_detailed
 from .message_edit import MessageEditCoordinator, get_message_edit_coordinator
-from .messages import escape_html, get_status, is_terminal, split_message
+from .messages import (
+    escape_html,
+    format_status_lines,
+    get_status,
+    is_terminal,
+    split_message,
+)
 from .notifier import _retry_after_seconds
 from .outbox import _BaseWorker, is_permanent
 
 log = logging.getLogger(__name__)
 
-REFRESH_INTERVAL_SECONDS = 35
+REFRESH_INTERVAL_SECONDS = 3
+LIST_STATUS_INTERVAL_SECONDS = 3
+LIST_STATUS_KEY_PREFIX = "conversation_list_status:"
 MAX_REFRESH_BACKOFF_SECONDS = 15 * 60
 
 # R-03: مرجع callback صادر من عملية تسليم واحدة — `(scope, token)`.
@@ -437,6 +445,12 @@ class ConversationRefreshService:
                     self._deactivate(target, superseded=True)
                 return
 
+            new_status = get_status(conv)
+            if new_status == "unknown":
+                # لا نستبدل حالة معروفة بحالة غائبة؛ الرسالة تفضل كما هي.
+                self._defer(target, "لا يوجد تحديث للحالة")
+                return
+
             try:
                 user_text, reply = await self.client.get_last_exchange(target.conversation_id)
             except ApiError as exc:
@@ -818,6 +832,221 @@ class ConversationRefreshService:
             isinstance(value, int) and not isinstance(value, bool) and value > 0
             for value in (telegram_id, chat_id, message_id)
         )
+
+
+class ConversationListStatusService:
+    """Persisted status-only refresh for the last rendered conversations list.
+
+    The list message is not a conversation view (it has no single conversation to
+    fetch), so it gets its own small target. Only the status footer is rebuilt;
+    the conversation list itself is not rediscovered or reordered here.
+    """
+
+    def __init__(
+        self,
+        client,
+        db,
+        bot,
+        *,
+        owner_id: int,
+        edit_coordinator: MessageEditCoordinator | None = None,
+    ) -> None:
+        self.client = client
+        self.db = db
+        self.bot = bot
+        self._owner_id = int(owner_id)
+        self._edits = edit_coordinator or get_message_edit_coordinator()
+
+    @property
+    def _key(self) -> str:
+        return f"{LIST_STATUS_KEY_PREFIX}{self._owner_id}"
+
+    def _load(self) -> dict | None:
+        raw = self.db.get_setting(self._key)
+        if not raw:
+            return None
+        try:
+            payload = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        items = payload.get("items")
+        if not isinstance(items, list):
+            return None
+        return payload
+
+    def _save(self, payload: dict) -> None:
+        self.db.set_setting(
+            self._key,
+            json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+        )
+
+    def has_target(self) -> bool:
+        return self._load() is not None
+
+    def invalidate_message(self, *, chat_id, message_id) -> bool:
+        payload = self._load()
+        if payload is None:
+            return False
+        if payload.get("chat_id") != chat_id or payload.get("message_id") != message_id:
+            return False
+        self.db.set_setting(self._key, "")
+        return True
+
+    def record_view(
+        self,
+        *,
+        telegram_id: int,
+        chat_id: int,
+        message_id: int,
+        base_text: str,
+        items: list[dict],
+        page: int,
+        has_more: bool,
+        text: str,
+        markup,
+    ) -> None:
+        if not all(
+            isinstance(value, int) and not isinstance(value, bool) and value > 0
+            for value in (telegram_id, chat_id, message_id)
+        ):
+            return
+        stored_items = []
+        statuses: dict[str, str] = {}
+        for item in items:
+            cid = item.get("id")
+            if not isinstance(cid, str) or not cid:
+                continue
+            status = get_status(item)
+            stored_items.append({"id": cid, "title": item.get("title") or "بدون عنوان"})
+            if status != "unknown":
+                statuses[cid] = status
+        if not stored_items:
+            self.db.set_setting(self._key, "")
+            return
+        self._save(
+            {
+                "telegram_id": telegram_id,
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "base_text": base_text,
+                "items": stored_items,
+                "page": int(page),
+                "has_more": bool(has_more),
+                "statuses": statuses,
+                "fingerprint": view_fingerprint(text, markup),
+            }
+        )
+
+    async def refresh(self) -> bool:
+        payload = self._load()
+        if payload is None:
+            return False
+        items = payload.get("items") or []
+        ids = [item["id"] for item in items if isinstance(item, dict) and item.get("id")]
+        if not ids:
+            return False
+        try:
+            conversations = await self.client.get_conversations(ids)
+        except ApiError:
+            return False
+        by_id = {
+            str(conv.get("id")): conv
+            for conv in conversations
+            if isinstance(conv, dict) and conv.get("id") is not None
+        }
+        statuses = dict(payload.get("statuses") or {})
+        changed = False
+        for cid in ids:
+            conv = by_id.get(cid)
+            if conv is None:
+                continue
+            status = get_status(conv)
+            if status == "unknown" or statuses.get(cid) == status:
+                continue
+            statuses[cid] = status
+            changed = True
+        if not changed:
+            return False
+
+        display_items = [
+            {
+                "id": item["id"],
+                "title": item.get("title") or "بدون عنوان",
+                "execution_status": statuses.get(item["id"]),
+            }
+            for item in items
+        ]
+        status_block = format_status_lines(display_items)
+        text = payload.get("base_text") or ""
+        if status_block:
+            text += "\n\nالحالات:\n" + status_block
+        markup = kb.conversations_menu(
+            display_items,
+            int(payload.get("page") or 0),
+            bool(payload.get("has_more")),
+        )
+        fingerprint = view_fingerprint(text, markup)
+        if fingerprint == payload.get("fingerprint"):
+            payload["statuses"] = statuses
+            self._save(payload)
+            return False
+
+        chat_id = payload.get("chat_id")
+        message_id = payload.get("message_id")
+        async with self._edits.lock(chat_id, message_id):
+            try:
+                await self.bot.edit_message_text(
+                    text=escape_html(text),
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=markup,
+                )
+            except TelegramError as exc:
+                message = str(exc).lower()
+                if "not modified" in message:
+                    payload["statuses"] = statuses
+                    payload["fingerprint"] = fingerprint
+                    self._save(payload)
+                    return False
+                if any(marker in message for marker in _PERMANENT_EDIT_MARKERS):
+                    self.db.set_setting(self._key, "")
+                return False
+        payload["statuses"] = statuses
+        payload["fingerprint"] = fingerprint
+        self._save(payload)
+        return True
+
+
+class ConversationListStatusWorker(_BaseWorker):
+    """Single owner of the last list message's 3-second status refresh."""
+
+    def __init__(self, service: ConversationListStatusService) -> None:
+        super().__init__(
+            service.client,
+            service.db,
+            service.bot,
+            poll_interval=LIST_STATUS_INTERVAL_SECONDS,
+            max_idle=LIST_STATUS_INTERVAL_SECONDS,
+        )
+        self._service = service
+
+    def _claim(self):
+        return object() if self._service.has_target() else None
+
+    async def _process(self, item) -> None:
+        await self._service.refresh()
+
+    def _is_retry_pending(self, item) -> bool:
+        return False
+
+    def _idle_delay(self) -> float:
+        return LIST_STATUS_INTERVAL_SECONDS
+
+    def _next_delay(self) -> float:
+        return LIST_STATUS_INTERVAL_SECONDS
 
 
 class ConversationRefreshWorker(_BaseWorker):

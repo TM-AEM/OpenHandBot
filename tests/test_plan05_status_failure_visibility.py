@@ -144,7 +144,7 @@ def test_e2e_redelivery_recovery_when_callback_query_expired(tmp_path, monkeypat
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("bad_state", [{"nested": 1}, ["running"], 123, True])
 def test_state_label_non_string_unhashable_safe(bad_state):
-    assert state_label(bad_state) == "غير معروف"
+    assert state_label(bad_state) == ""
 
 
 def test_show_status_unhashable_execution_status_displays_safely(tmp_path):
@@ -156,5 +156,6 @@ def test_show_status_unhashable_execution_status_displays_safely(tmp_path):
     update.update_id = 7302
     asyncio.run(h.show_status(update, ctx))
     assert update.callback_query.edits
-    assert "غير معروف" in update.callback_query.edits[-1]
+    assert "غير معروف" not in update.callback_query.edits[-1]
+    assert "unknown" not in update.callback_query.edits[-1]
     assert ctx.bot_data["db"].update_outcome(7302) == uo.EXPLICITLY_IGNORED
