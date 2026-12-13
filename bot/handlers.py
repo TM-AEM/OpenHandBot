@@ -2039,9 +2039,9 @@ async def watch_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE)
     conversation_id = q.data.split(":", 1)[1]
     client = context.bot_data["client"]
     db = context.bot_data["db"]
-    # OHB2-WATCH-EXISTING-ROW-RACE-FIX: نلتقط دورة المتابعة الحالية **قبل** أي انتظار
-    # شبكة. لو Watcher أكمل/حذف الصف أثناء الانتظار، التسجيل مش هيقدر يعيد إنشاءه.
-    initial_watch = db.get_watched(conversation_id)
+    # OHB2-WATCH-CAS-ATOMIC-LIFECYCLE-SNAPSHOT: صف المتابعة وgeneration من SELECT
+    # واحد، قبل أي انتظار شبكة. لا توجد قراءتان منفصلتان يمكن أن يتسلل بينهما تغيير.
+    initial_watch, initial_watch_generation = db.get_watch_snapshot(conversation_id)
     initial_watch_seq = initial_watch.watch_seq if initial_watch is not None else None
     had_initial_watch = initial_watch is not None
     # OHB2-09-06/A2-02: نفس عقد ملكية الشات قبل الإضافة (مفيش شات غير مملوك للمتابعة).
@@ -2090,6 +2090,7 @@ async def watch_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE)
         new_lifecycle=False, reengage=True,
         expected_watch_seq=initial_watch_seq,
         require_existing=had_initial_watch,
+        expected_watch_generation=initial_watch_generation,
     )
     if not registered:
         # لا نعلن نجاحًا لم يحدث. الحالة الأشيع هنا: Watcher أكمل الصف أثناء انتظار

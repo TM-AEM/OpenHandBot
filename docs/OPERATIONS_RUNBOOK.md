@@ -81,8 +81,8 @@ python -m pytest -q
   - `PRAGMA journal_mode=WAL` — يسمح بالقراءة أثناء الكتابة (الـ handlers والمراقب
     بيكتبوا في وقت واحد).
   - `PRAGMA busy_timeout=5000` — بدل ما يرمي `database is locked`، بيستنى لحد 5 ثواني.
-  - `CREATE TABLE IF NOT EXISTS` للجداول (المصدر: `bot/db.py::_init_schema`؛ **28** جدول):
-    `watched`, `user_state`, `conversation_views`, `outbox`, `creation_jobs`, `completion_pending`,
+  - `CREATE TABLE IF NOT EXISTS` للجداول (المصدر: `bot/db.py::_init_schema`؛ **29** جدول):
+    `watched`, `watch_lifecycles`, `user_state`, `conversation_views`, `outbox`, `creation_jobs`, `completion_pending`,
     `settings`, `notification_state`, `notifier_pending`, `notifier_retry_not_before`,
     `notification_inbox`, `deleted_conversations`, `processed_updates`,
     `update_failures`, `update_resolutions`, `attachment_batches`, `attachment_items`,

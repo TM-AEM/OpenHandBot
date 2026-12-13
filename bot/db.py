@@ -1296,6 +1296,15 @@ class Database:
                 poll_failures   INTEGER NOT NULL DEFAULT 0,
                 next_check_at   TEXT
             );
+            -- OHB2-WATCH-CAS-NO-INITIAL-ROW-RACE: دليل دورة متابعة دائم، صف واحد
+            -- لكل محادثة. يبقى بعد حذف صف `watched` (وبعد حذف المحادثة) حتى يستطيع
+            -- handler قديم اكتشاف أن دورة أحدث حدثت أثناء authorization. لا يوجد
+            -- سجل لكل حدث؛ النمو محدود بعدد المحادثات لا بعدد دورات watch/unwatch.
+            CREATE TABLE IF NOT EXISTS watch_lifecycles (
+                conversation_id TEXT PRIMARY KEY,
+                generation      INTEGER NOT NULL DEFAULT 0,
+                updated_at      TEXT
+            );
             CREATE TABLE IF NOT EXISTS user_state (
                 telegram_id INTEGER PRIMARY KEY,
                 awaiting_conversation_id TEXT,
@@ -1946,6 +1955,13 @@ class Database:
         # عشان القراءات المتكرّرة ترجّع نفس المعرّف (مايتولّدش عشوائيًا في كل قراءة).
         self._conn.execute(
             "UPDATE watched SET watch_seq = lower(hex(randomblob(16))) WHERE watch_seq IS NULL"
+        )
+        # OHB2-WATCH-CAS-NO-INITIAL-ROW-RACE: الصفوف الموجودة قبل إضافة الجدول
+        # تاخد دورة أساسية = 1؛ لا تُحذف أي صفوف ولا تتغيّر بيانات المتابعة.
+        self._conn.execute(
+            "INSERT OR IGNORE INTO watch_lifecycles(conversation_id, generation, updated_at) "
+            "SELECT conversation_id, 1, COALESCE(added_at, ?) FROM watched",
+            (datetime.now(timezone.utc).isoformat(),),
         )
         # outbox اتعمل في 04A-4 من غير attempts؛ نضيفه لقواعد موجودة.
         outbox_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(outbox)")}
@@ -3618,6 +3634,29 @@ class Database:
         )
 
     # ----------------------------------------------------------------- watched
+    def get_watch_generation(self, conversation_id: str) -> int:
+        """يرجّع عدّاد دورة المتابعة الدائم (0 لو لا توجد دورة مسجّلة).
+
+        العدّاد محفوظ في `watch_lifecycles`، اللي يبقى موجودًا بعد حذف صف
+        `watched`؛ لذلك يصلح كدليل حياة (lifespan evidence) لا يفقده الـhandler
+        عند إعادة التسجيل من snapshot قديم.
+        """
+        row = self._conn.execute(
+            "SELECT generation FROM watch_lifecycles WHERE conversation_id=?",
+            (conversation_id,),
+        ).fetchone()
+        return int(row["generation"]) if row is not None else 0
+
+    def _bump_watch_generation_nocommit(self, conversation_id: str, now: str) -> None:
+        """يزيد عدّاد دورة المتابعة داخل معاملة المستدعي (بدون commit)."""
+        self._conn.execute(
+            "INSERT INTO watch_lifecycles(conversation_id, generation, updated_at) "
+            "VALUES(?, 1, ?) ON CONFLICT(conversation_id) DO UPDATE SET "
+            "generation=watch_lifecycles.generation+1, "
+            "updated_at=excluded.updated_at",
+            (conversation_id, now),
+        )
+
     def add_watched(
         self, conversation_id: str, title: str = "", chat_id: int | None = None,
         *, new_lifecycle: bool = True, reengage: bool = False,
@@ -3709,6 +3748,7 @@ class Database:
                 "chat_id=COALESCE(excluded.chat_id, watched.chat_id)",
                 (conversation_id, title, chat_id, now),
             )
+        self._bump_watch_generation_nocommit(conversation_id, now)
         return True
 
     def add_watched_and_record_outcome(
@@ -3726,6 +3766,7 @@ class Database:
         reason: str | None = None,
         expected_watch_seq: str | None = None,
         require_existing: bool = False,
+        expected_watch_generation: int | None = None,
     ) -> bool:
         """OHB2-WP-07 (NEW-DEF-03): يضيف المتابعة **و`last_state`** ويسجّل النتيجة ذرّيًّا.
 
@@ -3740,6 +3781,12 @@ class Database:
         إعادة إنشاء صف حذفه Watcher أثناء انتظار الشبكة. في الحالة دي `last_state`
         يفضل `None` عشان ما يكتبش snapshot قديم فوق قرار أحدث.
 
+        `expected_watch_generation` هو شرط دورة المتابعة **الدائم** (في
+        `watch_lifecycles.generation`). يلزم مطابقته قبل أي كتابة، حتى لو
+        `watched` كان غير موجود وقت الالتقاط؛ فدورة أُنشئت أو حُذفت أثناء
+        authorization تغيّر العدّاد وتُبطل العملية القديمة. `None` يحفظ سلوك
+        المستدعين القدامى.
+
         ترجّع True لو الصف اتكتب، وFalse لو الشات محذوف و`reengage=False` أو شرط
         الدورة لم يتحقق (مفيش كتابة، ومفيش نتيجة كمان — المستدعي بيتعامل معاها زي
         `add_watched`).
@@ -3749,6 +3796,17 @@ class Database:
         conn = self._conn
         conn.execute("BEGIN IMMEDIATE")
         try:
+            if expected_watch_generation is not None:
+                gen_row = conn.execute(
+                    "SELECT generation FROM watch_lifecycles WHERE conversation_id=?",
+                    (conversation_id,),
+                ).fetchone()
+                current_generation = (
+                    int(gen_row["generation"]) if gen_row is not None else 0
+                )
+                if current_generation != expected_watch_generation:
+                    conn.rollback()
+                    return False
             if require_existing:
                 row = conn.execute(
                     "SELECT watch_seq FROM watched WHERE conversation_id=?",
@@ -3871,14 +3929,14 @@ class Database:
         """
         if self.on_unwatch is not None:
             self.on_unwatch(conversation_id)
+        now = now or datetime.now(timezone.utc).isoformat()
         conn = self._conn
         conn.execute("BEGIN IMMEDIATE")
         try:
-            self._remove_watched_nocommit(conversation_id)
+            self._remove_watched_nocommit(conversation_id, now)
             if outcome is not None and update_id is not None:
                 self.mark_update_outcome(
-                    update_id, now or datetime.now(timezone.utc).isoformat(), outcome,
-                    reason=reason, commit=False,
+                    update_id, now, outcome, reason=reason, commit=False,
                 )
             conn.commit()
             return True
@@ -3886,11 +3944,12 @@ class Database:
             conn.rollback()
             raise
 
-    def _remove_watched_nocommit(self, conversation_id: str) -> None:
+    def _remove_watched_nocommit(self, conversation_id: str, now: str) -> None:
         """جسم `remove_watched` **داخل معاملة المستدعي** (بدون commit).
 
         بيكمّل تسجيل أي تسليم معلّق (`pending_delivery_state`) ثم يحذف الصف — الاتنين
-        في نفس معاملة المستدعي. الحذف المكرّر no-op (idempotent).
+        في نفس معاملة المستدعي. الحذف المكرّر no-op (idempotent). زيادة عدّاد
+        دورة المتابعة تحدث فقط لو كان هناك صف فعلي، وتبقى في نفس المعاملة.
         """
         conn = self._conn
         row = conn.execute(
@@ -3901,11 +3960,12 @@ class Database:
         if pending:
             # كتابة ضيّقة جوه نفس المعاملة (مفيش commit مستقل)، عشان التسجيل والحذف
             # ينجحوا أو يفشلوا مع بعض.
-            self.record_notification_sent(
-                conversation_id, pending, datetime.now(timezone.utc).isoformat(),
-                _commit=False,
-            )
-        conn.execute("DELETE FROM watched WHERE conversation_id=?", (conversation_id,))
+            self.record_notification_sent(conversation_id, pending, now, _commit=False)
+        deleted = conn.execute(
+            "DELETE FROM watched WHERE conversation_id=?", (conversation_id,)
+        ).rowcount
+        if deleted:
+            self._bump_watch_generation_nocommit(conversation_id, now)
 
     def remove_watched_completing(
         self,
@@ -3965,6 +4025,7 @@ class Database:
         status = row["pending_delivery_state"] or pending_status
         self.record_notification_sent(conversation_id, status, now, _commit=False)
         conn.execute("DELETE FROM watched WHERE conversation_id=?", (conversation_id,))
+        self._bump_watch_generation_nocommit(conversation_id, now)
         return True
 
     def remove_watched_if_seq(self, conversation_id: str, expected_watch_seq: str) -> bool:
@@ -4008,12 +4069,13 @@ class Database:
             if cur.rowcount == 0:
                 conn.rollback()
                 return False  # اتغيّر بين الـ SELECT والـ DELETE ⇒ مفيش أثر
+            now = datetime.now(timezone.utc).isoformat()
             if pending:
                 # التسجيل جوه نفس المعاملة، **بعد** تثبيت الحذف المطابق (مفيش commit مستقل).
                 self.record_notification_sent(
-                    conversation_id, pending, datetime.now(timezone.utc).isoformat(),
-                    _commit=False,
+                    conversation_id, pending, now, _commit=False,
                 )
+            self._bump_watch_generation_nocommit(conversation_id, now)
             conn.commit()
             return True
         except Exception:
@@ -4380,6 +4442,8 @@ class Database:
         - `notification_inbox`: بيتسيب **كأثر** (تدقيق) — بيتم وسم تسليمه المعلّق كـ `superseded`
           ومسح الحجز/موعد الإعادة عشان مايتسلّمش بعد الحذف، من غير حذف الصفوف.
         - `user_state` (توجيه برومت معلّق لنفس الشات): يتفكّك (عشان مايتوجّهش لشات ملغي).
+        - `watch_lifecycles`: **بيتبقى عمدًا** كدليل دورة دائم؛ حذفه كان يسمح لـhandler
+          قديم بإعادة إنشاء متابعة بعد الحذف. صف واحد فقط لكل محادثة، وبلا محتوى.
         - `watcher` hints in-memory: تتنضّف عبر `on_unwatch`.
 
         بترجّع ملخّص عددّي (للأثر). idempotent: شات محذوف مسبقًا ⇒ أصفار (مفيش خطأ).
@@ -4400,6 +4464,7 @@ class Database:
             watched_deleted = conn.execute(
                 "DELETE FROM watched WHERE conversation_id=?", (conversation_id,)
             ).rowcount
+            self._bump_watch_generation_nocommit(conversation_id, now)
             outbox_discarded = conn.execute(
                 "UPDATE outbox SET status=?, error=?, updated_at=? WHERE conversation_id=? "
                 "AND status IN (?, ?)",
@@ -4492,6 +4557,14 @@ class Database:
             for r in rows
         ]
 
+    def _watched_from_row(self, r) -> Watched:
+        return Watched(
+            r["conversation_id"], r["title"], r["last_state"], r["chat_id"],
+            r["submitted_at"], r["added_at"], r["retry_count"], r["pending_delivery_state"],
+            r["watch_seq"], r["last_verified_at"], r["report_state"], r["poll_failures"],
+            r["next_check_at"],
+        )
+
     def get_watched(self, conversation_id: str) -> Watched | None:
         """يجيب صف متابعة واحد (بالحقول الطازجة، خاصة pending_delivery_state) أو None."""
         r = self._conn.execute(
@@ -4500,14 +4573,29 @@ class Database:
             "poll_failures, next_check_at FROM watched WHERE conversation_id=?",
             (conversation_id,),
         ).fetchone()
-        if r is None:
-            return None
-        return Watched(
-            r["conversation_id"], r["title"], r["last_state"], r["chat_id"],
-            r["submitted_at"], r["added_at"], r["retry_count"], r["pending_delivery_state"],
-            r["watch_seq"], r["last_verified_at"], r["report_state"], r["poll_failures"],
-            r["next_check_at"],
-        )
+        return self._watched_from_row(r) if r is not None else None
+
+    def get_watch_snapshot(self, conversation_id: str) -> tuple[Watched | None, int]:
+        """صف المتابعة وعدّاد دورته من **نفس لقطة القراءة** (SELECT واحد).
+
+        القراءتان المنفصلتان كانتا تسمحان بتغيّر بينهما؛ الاستعلام الواحد يقرأ
+        `watched` و`watch_lifecycles` من نفس snapshot، وغياب أي منهما لا يفسد
+        الآخر: صف متابعة قديم بلا lifecycle يرجع generation=0.
+        """
+        r = self._conn.execute(
+            "SELECT w.conversation_id, w.title, w.last_state, w.chat_id, w.submitted_at, "
+            "w.added_at, w.retry_count, w.pending_delivery_state, w.watch_seq, "
+            "w.last_verified_at, w.report_state, w.poll_failures, w.next_check_at, "
+            "COALESCE(l.generation, 0) AS generation "
+            "FROM (SELECT ? AS conversation_id) q "
+            "LEFT JOIN watched w ON w.conversation_id=q.conversation_id "
+            "LEFT JOIN watch_lifecycles l ON l.conversation_id=q.conversation_id",
+            (conversation_id,),
+        ).fetchone()
+        if r is None:  # defensive: the scalar subquery always yields one row
+            return None, 0
+        watched = self._watched_from_row(r) if r["conversation_id"] is not None else None
+        return watched, int(r["generation"])
 
     # ------------------------------------------------------ conversation views
     _VIEW_COLUMNS = (
