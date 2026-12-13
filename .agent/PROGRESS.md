@@ -1,3 +1,53 @@
+# PROGRESS — OHB2-FILE-SENDING-P0 (2026-12-13)
+
+## Status
+`PARTIAL` — قرارات المالك والوثائق وسكربت Termux جاهزون. **المرحلة 0 لم تُنفَّذ بعد**،
+ولا يوجد أي تنفيذ لرفع الملفات أو تعديل قاعدة البيانات/outbox/handlers.
+
+## Goal
+فتح القرارات المانعة لخطة إرسال الملفات والنص معًا، وتجهيز تجربة Termux حقيقية واحدة،
+دون تفعيل التسليم البعيد أو النشر.
+
+## Acceptance criteria
+1. قرارات 2026-12-13 مسجَّلة في سجل P0 مع حفظ التاريخ وتمييز الإحلال داخل نطاق الخطة. ✅
+2. README ووثيقة المعمارية وهذا الملف يعكسون `PHASE_0_PENDING` وحدود التصريح. ✅
+3. `python3 tools/check_quality_gates.py` ينجح فعليًّا. ✅
+4. Commit وثائق فقط، بلا كود تطبيق أو تعديلات قاعدة/outbox/handlers. ✅
+5. سكربت Termux آمن يقرأ `.env` ولا يطبع الأسرار، ولا يعيد المحاولة تلقائيًا. ✅
+6. لا push على `main`، ولا merge/PR/نشر، و`ATTACHMENT_REMOTE_DELIVERY_ENABLED=0`. ✅
+
+## Baseline
+- Branch: `agent/send-files` from `main` @ `2827c96` (يحتوي ملفي المصدر).
+- Worktree قبل التعديل: نظيف.
+- `main` لم يُلمس.
+
+## Changes
+- `docs/decisions/OHB2-P0-OWNER-DECISIONS-REGISTER.md`: §14 جديدة بتاريخ 2026-12-13 (D-09-R3،
+  D-10-R1، D-11-R1، D-14-R1، D-05-R1/D-06-R1، D-24-R1، D-01-R1/D-16-R1، D-02-R1/D-03-R1/D-04-R1،
+  D-22-R1، D-31-R1، D-34-R1/D-34-R2، D-12-R1، D-07-R1/D-08-R1، D-19-R1).
+- `README.md`: حالة P0 الحالية `PHASE_0_PENDING` مع حفظ النص التاريخي.
+- `docs/proposals/OHB2-AGENT-SERVER-FILE-UPLOAD-ARCHITECTURE.md`: ملاحظة 2026-12-13 و§29.
+- `.agent/PROGRESS.md`: هذا القسم.
+- `tools/termux_file_upload_spike.sh`: سكربت المرحلة 0 (غير منفَّذ حيًّا).
+- `docs/spikes/TERMUX-FILE-UPLOAD-SPIKE.md`: تعليمات Termux والتحقق.
+
+## Verification
+- `python3 tools/check_quality_gates.py` → يُسجَّل بعد التعديل.
+- لا pytest مطلوب لتغيير وثائقي، ولا ادّعاء نجاح رفع حقيقي.
+- المرحلة 0: `UNVERIFIED` حتى يرسل المالك نتيجتها.
+
+## Not done / blocked
+- لا `bot/agent_files.py`، ولا migrations، ولا outbox/handlers، ولا تفعيل `ATTACHMENT_REMOTE_DELIVERY_ENABLED`.
+- لا push/merge/PR/deploy.
+- Notion: غير متاح (لا token/MCP)؛ لن يُدَّعى تحديثه.
+
+## Next
+1. المالك ينفّذ سكربت Termux على محادثة اختبار.
+2. يرسل النتيجة المنقّاة: hostname + trusted suffix، نجاح الكتابة/القراءة، البقاء بعد pause/resume.
+3. بعد التحقق فقط تبدأ مرحلة القاعدة/`agent_files.py`/outbox/handlers.
+
+---
+
 # PROGRESS — OHB2-DEF001-POST-AUDIT-HARDENING (2026-12-11)
 
 ## Goal

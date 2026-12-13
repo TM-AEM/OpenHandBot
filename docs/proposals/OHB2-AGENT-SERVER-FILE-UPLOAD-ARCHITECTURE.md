@@ -20,6 +20,14 @@
 - **Date:** 2026-11-11
 - **Repo state when written:** branch `openhands-workspace-3jrWkL2U5fdqzu2fVdxOcW`, HEAD `a29164ff0e5fdc34e35af39b89ff5d8cfa324c3c` (= `origin/main`).
 
+> **تحديث 2026-12-13 — `OHB2-FILE-SENDING-P0`:** الحالة الحالية لهذه الخطة **`PHASE_0_PENDING`**
+> (وثائق فقط). المالك أصرّح بـ **B1–B3** لهذه الخطة فقط على فرع `agent/send-files`؛
+> **`P0_IMPLEMENTATION_AUTHORIZED = YES`** لهذه الخطة فقط، بينما تبقى عبارات **`NO`** التاريخية
+> في §§26–27 محفوظة. **لا تنفيذ بعد**، و`ATTACHMENT_REMOTE_DELIVERY_ENABLED=0`، والمجموعة C
+> والإصدار/القبول ما زالت غير مُصرَّح بها. التفاصيل في §29 وفي
+> `docs/decisions/OHB2-P0-OWNER-DECISIONS-REGISTER.md §14`.
+
+
 > This is a **new proposal**. It does not modify `AGENTS.md`, `docs/PLAN.md`,
 > `docs/plan-openhandBot-2.md`, or any approved decision. It exists to be reviewed and approved,
 > or rejected, before any implementation task.
@@ -934,4 +942,41 @@ Until **B1** and **B2** are resolved (either via a Cloud V1 delegated upload pro
   - **`1` unresolved governance/release-gate decision (`BLOCKED_BY_RELEASE_GATE`)**: **`D-19`**.
   - **Total:** `13 + 21 + 1 = 35` (`22` unresolved total records in the register = `21` non-gate + `1` `D-19`).
 - **Authorized Schema/Runtime Boundary:** Zero remote upload implementation, zero `bot/db.py` schema edits, zero new workers/schedulers/SQLite owners, `MINI_APP_ENABLED=False`, Autopush inactive. See `docs/decisions/OHB2-P0-OWNER-DECISIONS-REGISTER.md §13.5` for the owner decision package (`RECOMMENDATION — NOT OWNER-APPROVED`).
+
+---
+
+## 29) r7 — Owner authorization for the file-sending plan (2026-12-13)
+
+- **Task ID:** `OHB2-FILE-SENDING-P0`. **Branch:** `agent/send-files`.
+- **Current status:** **`PHASE_0_PENDING`** — documentation only. No upload implementation, no
+  database/outbox/handler changes, no deployment, no PR, no push to `main`.
+- **Authorization scope:** `B1–B3` for this plan only. **Group C** and release/acceptance are
+  **not authorized**. `ATTACHMENT_REMOTE_DELIVERY_ENABLED` remains **`0`**.
+- **Historical statements preserved:** the `P0_IMPLEMENTATION_AUTHORIZED = NO` text in §§26–27
+  remains historically accurate. For `OHB2-FILE-SENDING-P0` only, it is superseded by
+  **`P0_IMPLEMENTATION_AUTHORIZED = YES`**.
+- **Owner decisions recorded in the register (§14):**
+  - `D-10-R1`: upload through **Agent Server**.
+  - `D-11-R1`/B1: accept the full `session_api_key` **in memory only**; never persist or log it.
+  - `D-14-R1`/B2: trusted host suffixes from configuration; reject any host outside the allowlist;
+    upload then use the existing `send-message` with file paths; no provider API expansion.
+  - `D-05-R1`/`D-06-R1`: fixed root `/workspace/uploads/{conversation_id}/{batch_id}/`.
+  - `D-24-R1`: file readability is proven in Phase 0 by the agent reading the uploaded file.
+  - `D-01-R1`/`D-16-R1`: no `Idempotency-Key`; re-uploading the same path is allowed;
+    `send-message` is not automatically retried.
+  - `D-02-R1`/`D-03-R1`/`D-04-R1`: success is **2xx + `file_size`** only; `delivered` means the
+    send request was accepted, not that the agent read the file.
+  - `D-22-R1`: approved `outbox.attachment_batch_id`, `attachment_batches.caption_text`, and the
+    outbox→batch status trigger, inside the single existing worker/database.
+  - `D-31-R1`: captions and albums are in scope.
+  - `D-34-R1`/`D-34-R2`: `delivered`/`failed` do not block new text; same-message redelivery stays
+    blocked; `uncertain` may be cancelled with explicit confirmation.
+  - `D-12-R1`: 3 MiB per file; code file types remain rejected.
+  - `D-07-R1`/`D-08-R1`: uploaded files remain until sandbox deletion; no physical-deletion claim.
+  - `D-19-R1`: independent security review is a gate **before merge/production**, not before
+    branch work; self-review does not count.
+- **Phase 0 exception:** one real call on the owner's test conversation with a harmless test file.
+  No production data, no automatic retry, no secret output.
+- **Stop condition:** implementation may proceed only after the owner verifies the actual host
+  suffix, a successful write + agent read, and persistence after pause/resume.
 
