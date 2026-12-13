@@ -166,8 +166,8 @@ def test_r02_site_actions_or_files_success_keeps_refs(tmp_path):
     """بدون فشل: المراجع بتفضل (السلوك الطبيعي مااتغيّرش)."""
     ctx = make_ctx(tmp_path)
     h._conversation_actions_or_files(ctx, CID, files_cb="fbo:tok", telegram_id=OWNER_ID)
-    # بلا رد ⇒ عائلة واحدة فقط (status) — القيمة مقيسة من الباني الحقيقي.
-    assert _count(ctx.bot_data["db"]) == 1
+    # بلا رد ⇒ مفيش أزرار بتحمل مراجع (زر الحالة اتشال).
+    assert _count(ctx.bot_data["db"]) == 0
 
 
 # ------------------------------------------------------------ site 2: open view
@@ -207,7 +207,7 @@ def test_r02_site_open_ambiguous_delivery_retains_refs(tmp_path):
 
 def test_r02_site_open_success_keeps_refs(tmp_path):
     ctx = _open(tmp_path)
-    assert _count(ctx.bot_data["db"]) == 3  # فيه رد ⇒ 3 عائلات
+    assert _count(ctx.bot_data["db"]) == 2  # فيه رد ⇒ copy + txt
     assert ctx.bot.sent
 
 
@@ -229,14 +229,14 @@ def test_r02_site_watch_render_failure_retracts(tmp_path, monkeypatch):
     assert _count(ctx.bot_data["db"]) == 0
 
 
-def test_r02_site_watch_ambiguous_delivery_retains_refs(tmp_path):
+def test_r02_site_watch_ambiguous_delivery_has_no_refs_to_retain(tmp_path):
     ctx = _watch(tmp_path, bot=Bot(fail_delivery=True))
-    assert _count(ctx.bot_data["db"]) > 0
+    assert _count(ctx.bot_data["db"]) == 0
 
 
-def test_r02_site_watch_success_keeps_refs(tmp_path):
+def test_r02_site_watch_success_has_no_refs(tmp_path):
     ctx = _watch(tmp_path)
-    assert _count(ctx.bot_data["db"]) == 1  # لوحة المتابعة بلا رد ⇒ عائلة واحدة
+    assert _count(ctx.bot_data["db"]) == 0  # لوحة المتابعة بلا رد ⇒ مفيش مراجع
 
 
 # ------------------------------------------------------------ site 4: status
@@ -268,17 +268,17 @@ def test_r02_site_status_render_failure_retracts(tmp_path, monkeypatch):
     assert _count(db) == 1
 
 
-def test_r02_site_status_ambiguous_delivery_retains_refs(tmp_path):
+def test_r02_site_status_ambiguous_delivery_retains_consumed_ref(tmp_path):
     ctx, payload = _run_status(tmp_path, bot=Bot(fail_delivery=True))
     db = ctx.bot_data["db"]
-    # المستهلك + المراجع الجديدة اللي اتبنت قبل فشل التسليم.
-    assert _count(db) > 1
+    # مفيش أزرار مراجع جديدة بعد شيل زر الحالة؛ الرمز المستهلك اللي فتح الشاشة باقي.
+    assert _count(db) == 1
 
 
-def test_r02_site_status_success_keeps_refs(tmp_path):
+def test_r02_site_status_success_keeps_consumed_ref(tmp_path):
     ctx, _payload = _run_status(tmp_path)
-    # 1 = الرمز المستهلك اللي فتح الشاشة، 1 = عائلة اللوحة الجديدة (بلا رد).
-    assert _count(ctx.bot_data["db"]) == 2
+    # 1 = الرمز المستهلك اللي فتح الشاشة؛ مفيش أزرار مراجع جديدة (بلا رد).
+    assert _count(ctx.bot_data["db"]) == 1
 
 
 # ------------------------------------------------------- scoped-retraction safety

@@ -51,7 +51,7 @@ def test_core_actions_remain_available_in_menu_and_conversation():
     assert "list:0" in menu and "newchat" in menu  # العمليات الأساسية ظاهرة
     convo = _callbacks(kb.conversation_actions("c1"))
     assert "list:0" in convo
-    assert any(cb.startswith("status:") for cb in convo)
+    assert not any(cb.startswith("status:") for cb in convo)
     assert "open:c1" not in convo
     assert "cancelroute" not in convo
 

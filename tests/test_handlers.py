@@ -309,7 +309,7 @@ class CountingDetailClient(DetailClient):
         return await super().get_conversations(ids)
 
 
-def test_show_status_keyboard_uses_ref_not_raw_conversation_id(tmp_path):
+def test_show_status_keyboard_has_no_status_button(tmp_path):
     client = DetailClient({"id": "c1", "title": "شات", "execution_status": "running"})
     ctx = _ctx_with(tmp_path, client)
     update = _cb_update(1, cb_refs.status_payload(ctx.bot_data["db"], "c1", 1))
@@ -317,10 +317,8 @@ def test_show_status_keyboard_uses_ref_not_raw_conversation_id(tmp_path):
 
     markup = update.callback_query.edits_markup[-1]
     callbacks = [b.callback_data for row in markup.inline_keyboard for b in row]
-    status_cb = next(cb for cb in callbacks if cb.startswith("status:"))
-    assert status_cb != "status:c1"
-    assert len(status_cb.encode()) <= 64
-    assert ctx.bot_data["db"].lookup_callback_ref(status_cb.split(":", 1)[1]) is not None
+    assert not any(cb.startswith("status:") for cb in callbacks)
+    assert "list:0" in callbacks
 
 
 def test_show_status_missing_ref_shows_stale_without_upstream(tmp_path):

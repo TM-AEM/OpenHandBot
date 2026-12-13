@@ -14,7 +14,7 @@ CALLBACK_DATA_LIMIT = 64  # حد تيليجرام بالبايت
 # OHB2-DEF-010/WP-2: العائلات الوحيدة اللي بتحمل مراجع callback في لوحة
 # الشات. ده **المصدر الوحيد للحقيقة**: `bot.refresh` بيستخدم نفس الـtuple وقت
 # تطبيع البصمة، واختبار ثابت بيتأكد إن الباني فعلاً بيصدر العائلات دي بالظبط.
-REF_FAMILIES: tuple[str, ...] = ("status", "copy", "full", "txt")
+REF_FAMILIES: tuple[str, ...] = ("copy", "full", "txt")
 
 
 def preview_ref(_scope: str) -> str:
@@ -35,7 +35,6 @@ _CONVERSATION_CALLBACK_SHAPES: tuple[str, ...] = (
     "open:{id}",
     "txt:{id}",
     "watch:{id}",
-    "status:{id}",
     "unwatch:{id}",
     "delete:{id}",
     "deleteok:{id}",
@@ -137,7 +136,6 @@ NEW_CHAT = "شات جديد"
 NO_REPO = "🚫 بدون مستودع"
 MY_CHATS = "شاتاتي"
 MORE = "المزيد"
-STATUS = "الحالة"
 FILES = "الملفات"
 WATCHES = "متابعاتي"
 DELETE = "🗑 حذف الشات"
@@ -284,24 +282,7 @@ def conversation_actions(
     extra: list[InlineKeyboardButton] = []
     if not features.is_hidden("files"):
         extra.append(_btn(FILES, callback_data=files_cb or f"files:{conversation_id}:0"))
-    # OHB2-DEF-010/WP-2: when an issuer is supplied the status, copy, full,
-    # and txt payloads carry single-use references, never raw conversation ids.
-    # Capacity exhaustion is fail-closed per button: omit only the affected action.
-    status_cb: str | None
-    if refs is None:
-        status_cb = f"status:{conversation_id}"
-    else:
-        try:
-            status_cb = f"status:{refs('status')}"
-        except CallbackRefCapacityExhausted:
-            status_cb = None
-    if status_cb is not None:
-        status_button = _btn(STATUS, callback_data=status_cb)
-        if extra:
-            rows.append([status_button, *extra])
-        else:
-            rows.append([status_button])
-    elif extra:
+    if extra:
         rows.append(extra)
     if not features.is_hidden("followups"):
         rows.append([toggle])

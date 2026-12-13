@@ -678,7 +678,7 @@ def test_existing_keyboard_buttons_preserved():
     cbs = [b.callback_data for row in kb.conversation_actions("A", has_reply=True, reply_cut=True).inline_keyboard for b in row]
     for expected in ("copy:A", "full:A", "list:0", "delete:A"):
         assert expected in cbs
-    assert any(cb.startswith("status:") for cb in cbs)
+    assert not any(cb.startswith("status:") for cb in cbs)
     assert "open:A" not in cbs
     assert "cancelroute" not in cbs
 
