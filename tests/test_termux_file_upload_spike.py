@@ -100,7 +100,7 @@ class ConfigParsingTests(SpikeTestBase):
             f"OPENHANDS_API_KEY=x && touch {marker}",
             f"OPENHANDS_API_KEY=x | touch {marker}",
             f"OPENHANDS_API_KEY=x > {marker}",
-            f"OPENHANDS_API_KEY=${{HOME}}",
+            "OPENHANDS_API_KEY=${HOME}",
         ]
         for value in cases:
             with self.subTest(value=value):
