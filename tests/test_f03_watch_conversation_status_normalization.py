@@ -22,18 +22,18 @@ def _stored_last_state(ctx, conversation_id):
 
 
 def test_watch_conversation_stores_normalized_uppercase_status(tmp_path):
-    """`execution_status="FINISHED"` ⇒ `last_state="finished"` (مش النص الخام)."""
-    client = DetailClient({"id": "c1", "title": "شات", "execution_status": "FINISHED"})
+    """`execution_status="RUNNING"` ⇒ `last_state="running"` (مش النص الخام)."""
+    client = DetailClient({"id": "c1", "title": "شات", "execution_status": "RUNNING"})
     ctx = _ctx_with(tmp_path, client)
     update = _cb_update(1, "watch:c1")
 
     asyncio.run(h.watch_conversation(update, ctx))
 
-    assert _stored_last_state(ctx, "c1") == "finished"
+    assert _stored_last_state(ctx, "c1") == "running"
 
 
-def test_watch_conversation_stores_sandbox_error_status(tmp_path):
-    """`sandbox_status=ERROR` ⇒ `last_state="sandbox_error"` (نفس تفسير `show_status`)."""
+def test_watch_conversation_sandbox_error_is_terminal_without_watch(tmp_path):
+    """`sandbox_status=ERROR` is terminal: return the normalized state, do not watch."""
     client = DetailClient(
         {"id": "c1", "title": "شات", "execution_status": "running", "sandbox_status": "ERROR"}
     )
@@ -42,4 +42,7 @@ def test_watch_conversation_stores_sandbox_error_status(tmp_path):
 
     asyncio.run(h.watch_conversation(update, ctx))
 
-    assert _stored_last_state(ctx, "c1") == "sandbox_error"
+    assert ctx.bot_data["db"].list_watched() == []
+    text = update.callback_query.edits[-1]
+    assert "خطأ في البيئة" in text
+    assert "مفيش متابعة جديدة اتسجلت" in text

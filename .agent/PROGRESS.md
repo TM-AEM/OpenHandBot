@@ -7264,3 +7264,77 @@ L2 ⇒ **صفر nodeid لـL2**. pytest **UNVERIFIED**.
 **Working commands:** `.venv/bin/python -m pytest -q --tb=line -rf` · `.venv/bin/python -m pyflakes bot/ automation/ tools/ main.py tests/` · `python3 tools/check_quality_gates.py` · `git diff --check` · `.venv/bin/python -m pip_audit -r requirements-dev.txt` · `.venv/bin/python -m bandit -q -r bot/ automation/ tools/ main.py -lll -s B613`.
 
 **Final update (2026-12-11):** الحزمة النهائية على الشجرة الحالية `4159 passed, 1 skipped in 1216.37s`, `EXITCODE=0` (صفر فشل، تغطية 88%) · regression بوتية مركّزة `1082 passed in 302.90s`, `EXITCODE=0` · صفر `skip/xfail` مُضافة. الحكم **`PARTIAL`** محليًا لأن تحديث صفحة Notion «قائمة» ما حصلش (لا أداة/توكن/CLI) وباقي E5–E8. التقرير: `docs/reviews/OHB2-REMOVE-MINI-APP-CLEANUP-AND-TEST-REPAIR-REPORT-20261211.md`.
+
+## OHB2-WATCH-TERMINAL-STATE-HANDLING (2026-12-11)
+
+**Status:** `PARTIAL` — code fix and focused/full local tests are implemented; Notion update is
+blocked because no Notion token/CLI/MCP is available, and no independent reviewer is available.
+
+**Baseline:** branch `agent/watch-terminal-state-handling` (created from dirty `main` without
+discarding pre-existing Termux-spike changes) · HEAD `e6fe46d2e72a20894e3ad678ae39048875209396` ·
+upstream `origin/main` at the same commit · pre-existing modified files preserved.
+
+**Root cause:** `watch_conversation` always called `add_watched_and_record_outcome(...,
+get_status(conv), ...)`. For an already-terminal conversation this stored the terminal value in
+`watched.last_state`; the legacy watcher only notifies when `is_terminal(state)` and
+`not is_terminal(w.last_state)`, so no transition was ever observed and the row stayed silent.
+
+**Fix:** `watch_conversation` now checks the authoritative `bot.messages.is_terminal()` after
+authorization. For a terminal conversation it records an `EXPLICITLY_IGNORED` update outcome,
+returns an immediate state-specific message, and creates no watch row. Non-terminal conversations
+still use the existing atomic `add_watched_and_record_outcome` path with `new_lifecycle=False`;
+automatic prompt-submission watches are untouched. If registration returns false, the handler no
+longer claims success. A non-terminal snapshot persisted before a concurrent terminal transition
+keeps a non-terminal `last_state`, so the next watcher tick observes and delivers the transition.
+
+**Tests:** `tests/test_watch_terminal_state_handling.py` (17 tests) covers finished/error/stuck/
+cancelled/canceled/waiting_for_confirmation/sandbox_error, non-terminal registration, repeated
+presses, lookup failure, registration false, concurrent transition, no duplicate notification, and
+message distinction. `tests/test_f03_watch_conversation_status_normalization.py` updated for the
+new terminal behavior. Focused suite: 56 passed. Full suite: 4209 passed, 1 unrelated environment failure
+(`test_deploy_manifest` cannot import the user-site `telegram` package in its isolated temp HOME). No production API or Telegram call was made.
+
+**Independent review:** `INDEPENDENT_REVIEW_NOT_ESTABLISHED` (no separate identity/session).
+**Notion:** `NOTION_BLOCKED` (no token/CLI/MCP). **Git:** no commit, push, merge, PR, or deployment.
+
+## OHB2-WATCH-EXISTING-ROW-RACE-FIX (2026-12-11)
+
+**Status:** `PARTIAL` — code fix, regression tests, and local verification are complete; Notion
+update is blocked because no Notion token/CLI/MCP is available.
+
+**Baseline:** branch `agent/watch-terminal-state-handling` · HEAD
+`e6fe46d2e72a20894e3ad678ae39048875209396` · no upstream for the branch · pre-existing Termux
+changes preserved.
+
+**Root cause (F-01):** `watch_conversation` read a non-terminal snapshot, awaited authorization,
+then registered with `new_lifecycle=False`. If the Watcher completed and removed the existing row
+during that await, the handler's `INSERT` recreated it with the stale `last_state`, causing a
+second terminal notification on the next tick.
+
+**Invariant:** before authorization, the handler captures the current watch lifecycle
+(`watch_seq`). Registration is a compare-and-swap inside the existing `BEGIN IMMEDIATE`
+transaction: if a watch existed, the row must still exist with the same `watch_seq`; otherwise no
+write occurs. For an existing active watch, `last_state` is not overwritten by the stale snapshot.
+A new watch with no prior lifecycle still inserts normally.
+
+**Files changed:**
+- `bot/handlers.py`: capture lifecycle, conditional registration, accurate stale-race message.
+- `bot/db.py`: optional `expected_watch_seq`/`require_existing` CAS guard in
+  `add_watched_and_record_outcome`; no schema migration.
+- `tests/test_watch_terminal_state_handling.py`: deterministic race, lifecycle replacement,
+  newer-state preservation, and existing-watch tests.
+- `README.md`: behavior note.
+- `.agent/PROGRESS.md`: this record.
+
+**Verification:**
+- Before-fix regression test failed with `assert True is False` (`db.is_watched` recreated).
+- New tests: `21 passed`.
+- Focused watch suite: `60 passed, 117 deselected`.
+- DB atomicity + watcher/retry suites: `208 passed`.
+- Automatic prompt-submission tests: `3 passed`.
+- Full suite: `4213 passed, 1 failed, 60 subtests passed`; only
+  `tests/test_deploy_manifest.py::test_documented_manifest_is_import_sufficient` fails due
+  `telegram` user-site isolation (temporary `HOME`), unrelated to this diff.
+- `pyflakes`, `compileall`, `git diff --check`, and `tools/check_quality_gates.py` all exit 0.
+
+**Notion:** `NOTION_BLOCKED` (no token/CLI/MCP). **Git:** no commit, push, merge, PR, or deployment.

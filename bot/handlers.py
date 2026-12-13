@@ -2015,6 +2015,19 @@ async def list_watches(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     )
 
 
+def _terminal_watch_message(conv: dict) -> str:
+    """رسالة صريحة عند طلب متابعة شات وصل لحالة نهائية بالفعل."""
+    state = get_status(conv)
+    label = state_label(state) or "حالة نهائية"
+    text = (
+        "الشات ده وصل لحالة نهائية بالفعل — مفيش متابعة جديدة اتسجلت."
+        f"\nالحالة: {label}"
+    )
+    if state == "waiting_for_confirmation":
+        text += "\nالشات مستني تأكيدك، افتح الموقع للمتابعة."
+    return text
+
+
 async def watch_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     q = update.callback_query
     await _invalidate_refresh_target(update, context)
@@ -2026,6 +2039,11 @@ async def watch_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE)
     conversation_id = q.data.split(":", 1)[1]
     client = context.bot_data["client"]
     db = context.bot_data["db"]
+    # OHB2-WATCH-EXISTING-ROW-RACE-FIX: نلتقط دورة المتابعة الحالية **قبل** أي انتظار
+    # شبكة. لو Watcher أكمل/حذف الصف أثناء الانتظار، التسجيل مش هيقدر يعيد إنشاءه.
+    initial_watch = db.get_watched(conversation_id)
+    initial_watch_seq = initial_watch.watch_seq if initial_watch is not None else None
+    had_initial_watch = initial_watch is not None
     # OHB2-09-06/A2-02: نفس عقد ملكية الشات قبل الإضافة (مفيش شات غير مملوك للمتابعة).
     # F-1: `allow_deleted=True` — زر «متابعة» إعادة تفاعل صريح (طبقة القاعدة بتشيل الشاهد
     # عبر `reengage=True`)، فمش مسار قراءة.
@@ -2041,17 +2059,48 @@ async def watch_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE)
             return
         mark_explicitly_ignored(update, context)
         return
+
+    state = get_status(conv)
+    if is_terminal(state):
+        # الحالة النهائية موجودة بالفعل: لا ننشئ صفًا لا يستطيع legacy watcher رؤية
+        # انتقاله (لأن last_state سيساوي الحالة النهائية نفسها). نعرض النتيجة فورًا
+        # ونترك أي صف قديم كما هو؛ الضغطة لا تدّعي تسجيل متابعة جديدة.
+        mark_explicitly_ignored(update, context)
+        watched = db.is_watched(conversation_id)
+        with _issued_refs(context, conversation_id, update.effective_user.id) as refs:
+            markup = kb.conversation_actions(
+                conversation_id,
+                watched,
+                files_cb=_files_open_cb(context, conversation_id),
+                refs=refs.issue,
+            )
+        await _safe_edit(q, _terminal_watch_message(conv), reply_markup=markup)
+        return
+
     # NTF-19: لو الشات متابَع بالفعل، الضغطة دي إعادة نداء مكرّرة (double-tap) ⇒ نحافظ على
     # المعرّف والعلامة المعلّقة (new_lifecycle=False). لو مش متابَع، الصف مش موجود فالـ INSERT
     # بيعمل دورة جديدة بمعرّف جديد تلقائيًا.
     # OHB2-WP-07 (NEW-DEF-03): الإضافة + `last_state` + نتيجة `durable_completed` في
     # **معاملة واحدة** (كانوا 3 commits منفصلة ⇒ عطل بينهم يسيب متابعة بلا نتيجة).
-    db.add_watched_and_record_outcome(
+    registered = db.add_watched_and_record_outcome(
         conversation_id, conv.get("title", ""), q.message.chat_id,
-        get_status(conv), _update_id(update), outbox.now_iso(),
+        None if had_initial_watch else state,
+        _update_id(update), outbox.now_iso(),
         update_outcomes.DURABLE_COMPLETED,
         new_lifecycle=False, reengage=True,
+        expected_watch_seq=initial_watch_seq,
+        require_existing=had_initial_watch,
     )
+    if not registered:
+        # لا نعلن نجاحًا لم يحدث. الحالة الأشيع هنا: Watcher أكمل الصف أثناء انتظار
+        # الشبكة (أو تغيّرت دورة المتابعة)، فلا يجوز إعادة إنشائه من snapshot قديم.
+        if had_initial_watch:
+            text = "المتابعة دي خلصت أو اتغيّرت أثناء التسجيل — مفيش متابعة جديدة اتسجلت."
+        else:
+            text = "تعذّر تسجيل المتابعة — الشات مش متاح دلوقتي."
+        await _safe_edit(q, text)
+        mark_explicitly_ignored(update, context)
+        return
     # R-02: بناء اللوحة عمل محلي — لو فشل، المراجع الصادرة تتسحب قبل أي تسليم.
     with _issued_refs(context, conversation_id, update.effective_user.id) as refs:
         markup = kb.conversation_actions(

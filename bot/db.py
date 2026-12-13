@@ -3724,6 +3724,8 @@ class Database:
         new_lifecycle: bool = True,
         reengage: bool = False,
         reason: str | None = None,
+        expected_watch_seq: str | None = None,
+        require_existing: bool = False,
     ) -> bool:
         """OHB2-WP-07 (NEW-DEF-03): يضيف المتابعة **و`last_state`** ويسجّل النتيجة ذرّيًّا.
 
@@ -3733,14 +3735,28 @@ class Database:
         واحدة** (`BEGIN IMMEDIATE`): إما كلهم يتحفظوا أو كلهم يتراجعوا. تعديل تيليجرام
         يفضل **برّه** المعاملة (SQLite وتيليجرام مش معاملة موزّعة — عقد OHB2 §F.1).
 
-        ترجّع True لو الصف اتكتب، وFalse لو الشات محذوف و`reengage=False` (مفيش كتابة،
-        ومفيش نتيجة كمان — المستدعي بيتعامل معاها زي `add_watched`).
+        `require_existing=True` يضيف شرط دورة متابعة (compare-and-swap) داخل نفس
+        المعاملة: لازم الصف الحالي موجود و`watch_seq` مطابق. ده يمنع handler قديم من
+        إعادة إنشاء صف حذفه Watcher أثناء انتظار الشبكة. في الحالة دي `last_state`
+        يفضل `None` عشان ما يكتبش snapshot قديم فوق قرار أحدث.
+
+        ترجّع True لو الصف اتكتب، وFalse لو الشات محذوف و`reengage=False` أو شرط
+        الدورة لم يتحقق (مفيش كتابة، ومفيش نتيجة كمان — المستدعي بيتعامل معاها زي
+        `add_watched`).
         """
         if new_lifecycle and self.on_new_watch_lifecycle is not None:
             self.on_new_watch_lifecycle(conversation_id)
         conn = self._conn
         conn.execute("BEGIN IMMEDIATE")
         try:
+            if require_existing:
+                row = conn.execute(
+                    "SELECT watch_seq FROM watched WHERE conversation_id=?",
+                    (conversation_id,),
+                ).fetchone()
+                if row is None or row["watch_seq"] != expected_watch_seq:
+                    conn.rollback()
+                    return False
             if not self._add_watched_nocommit(
                 conversation_id, title, chat_id, new_lifecycle=new_lifecycle,
                 reengage=reengage, now=now,
