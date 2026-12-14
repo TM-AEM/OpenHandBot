@@ -242,3 +242,18 @@ def test_retry_after_is_not_scheduled_on_stale_generation(tmp_path):
     watcher._schedule_retry_after(stale, RetryAfter(30))
 
     assert db.get_retry_not_before(CID) is None
+
+
+def test_owner_delivery_is_not_recorded_on_stale_generation(tmp_path):
+    db = Database(str(tmp_path / "owner.sqlite3"))
+    db.add_watched(CID, "chat", chat_id=CHAT)
+    stale = db.get_watched(CID)
+    assert stale is not None
+    db.add_watched(CID, "chat", new_lifecycle=False)
+
+    calls: list[tuple] = []
+    watcher = Watcher(_Client(), db, _Bot(), chat_id=CHAT)
+    watcher.set_owner_delivery(lambda *args: calls.append(args))
+
+    assert watcher._persist_delivery(stale, "finished") is False
+    assert calls == []
