@@ -1,8 +1,10 @@
 # Task: OHB2-WATCH-WATCHER-SIDE-CAS-REMEDIATION
 
 Repository: TM-AEM/OpenHandBot
-Base: `main` @ `26127898cab42ceb4ac5a73865492f22db494fc5` (contains `21987bd`).
-If main has moved, report it and inspect the difference before editing.
+Base: current `main`. The reviewed code is `26127898cab42ceb4ac5a73865492f22db494fc5`
+(contains `21987bd`); later commits should only add this prompt and the probes.
+If any file under `bot/` or `tests/` differs from it, report that and inspect
+the difference before editing.
 
 ## Context
 
@@ -11,8 +13,7 @@ An independent review returned FAIL. The handler-side atomic snapshot
 The defects are on the Watcher side: decisions and writes made after an
 `await` are applied to a watch that changed during that `await`.
 
-Reproduction scripts from the review are on branch
-`agent/watcher-cas-remediation-prompt`, in
+Reproduction scripts from the review are in
 `docs/reviews/OHB2-WATCH-WATCHER-SIDE-CAS/probes/`.
 
 ## Step 1 - Reproduce first
