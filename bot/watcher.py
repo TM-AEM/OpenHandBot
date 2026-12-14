@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 from telegram.error import RetryAfter, TelegramError
@@ -123,6 +124,70 @@ class Watcher:
         # مايعرفش المراقب. كده دليل تسليم in-memory مايتسيّبش معلّق ⇒ مايحصلش إشعار مكرّر.
         db.on_unwatch = self._on_unwatch
 
+    # ------------------------------------------------------------------ lifecycle guards
+    # Every watcher mutation below is conditional on the watch_seq and lifecycle
+    # generation captured before the await. These helpers keep the SQL CAS in one
+    # place so no caller falls back to an unconditional write.
+    def _set_report_state(self, w, state: str) -> bool:
+        return self._db.set_report_state_if_current(
+            w.conversation_id, state, w.watch_seq, w.generation
+        )
+
+    def _advance_state(self, w, state: str) -> bool:
+        return self._db.advance_watched_state_if_current(
+            w.conversation_id, state, w.watch_seq, w.generation
+        )
+
+    def _set_pending_delivery(self, w, state: str) -> bool:
+        return self._db.set_pending_delivery_if_current(
+            w.conversation_id, state, w.watch_seq, w.generation
+        )
+
+    def _clear_pending_delivery(self, w) -> bool:
+        return self._db.clear_pending_delivery_if_current(
+            w.conversation_id, w.watch_seq, w.generation
+        )
+
+    def _remove_watched(self, w) -> bool:
+        return self._db.remove_watched_if_seq(
+            w.conversation_id, w.watch_seq, expected_generation=w.generation
+        )
+
+    def _increment_retry(self, w) -> int:
+        return self._db.increment_watched_retry_if_current(
+            w.conversation_id, w.watch_seq, w.generation
+        )
+
+    def _mark_verified(self, w, verified_at: str, next_check_at: str) -> bool:
+        return self._db.mark_watched_verified_if_current(
+            w.conversation_id, verified_at, next_check_at, w.watch_seq, w.generation
+        )
+
+    def _refresh_title_guarded(self, w, title: str) -> bool:
+        return self._db.update_watched_title_if_current(
+            w.conversation_id, title, w.watch_seq, w.generation
+        )
+
+    def _clear_retry_deadline(self, w) -> bool:
+        return self._db.clear_retry_not_before_if_current(
+            w.conversation_id, w.watch_seq, w.generation
+        )
+
+    def _set_retry_deadline(self, w, deadline: str) -> bool:
+        return self._db.set_retry_not_before_if_current(
+            w.conversation_id, deadline, w.watch_seq, w.generation
+        )
+
+    def _hint_matches(self, conversation_id: str, w) -> bool:
+        hint = self._marker_pending.get(conversation_id)
+        return hint is not None and hint[1] == w.watch_seq
+
+    def _store_marker(self, conversation_id: str, state: str, watch_seq: str) -> None:
+        self._marker_pending[conversation_id] = (state, watch_seq)
+
+    def _drop_marker(self, conversation_id: str) -> None:
+        self._marker_pending.pop(conversation_id, None)
+
     def _on_new_watch_lifecycle(self, conversation_id: str) -> None:
         """NTF-20: hook بيتنادى من `Database.add_watched` قبل بدء دورة متابعة جديدة.
 
@@ -137,9 +202,9 @@ class Watcher:
         self._misses.pop(conversation_id, None)
         if hint is None:
             return
-        if w is not None and hint[1] == w.watch_seq:
-            self._db.set_pending_delivery(conversation_id, hint[0])
-        self._marker_pending.pop(conversation_id, None)
+        if w is not None and self._hint_matches(conversation_id, w):
+            self._set_pending_delivery(w, hint[0])
+        self._drop_marker(conversation_id)
 
     def _on_unwatch(self, conversation_id: str) -> None:
         """OHB2-08-03: hook بيتنادى من `Database.remove_watched*` قبل حذف الصف.
@@ -157,8 +222,8 @@ class Watcher:
         """
         w = self._db.get_watched(conversation_id)
         hint = self._marker_pending.get(conversation_id)
-        if hint is not None and w is not None and hint[1] == w.watch_seq:
-            self._db.set_pending_delivery(conversation_id, hint[0])
+        if hint is not None and w is not None and self._hint_matches(conversation_id, w):
+            self._set_pending_delivery(w, hint[0])
 
     def start(self) -> None:
         self._task = asyncio.create_task(self._run())
@@ -241,10 +306,25 @@ class Watcher:
             failures = 1
             next_check = self._deadline_iso(self._backoff_delay(1))
             try:
-                failures = self._db.mark_poll_failure(ids, next_check)
+                observed = 0
+                for current in watched:
+                    count = self._db.mark_poll_failure_if_current(
+                        current.conversation_id,
+                        next_check,
+                        current.watch_seq,
+                        current.generation,
+                    )
+                    observed = max(observed, count)
+                failures = observed or 1
                 if failures > 1:
                     next_check = self._deadline_iso(self._backoff_delay(failures))
-                    self._db.set_poll_next_check(ids, next_check)
+                    for current in watched:
+                        self._db.set_poll_next_check_if_current(
+                            current.conversation_id,
+                            next_check,
+                            current.watch_seq,
+                            current.generation,
+                        )
             except Exception as db_exc:  # noqa: BLE001
                 log.warning(
                     "تعذّر تسجيل فشل الاستطلاع (%s)؛ هنسيب الموعد في الذاكرة",
@@ -267,7 +347,13 @@ class Watcher:
                 if deadline is not None and self._clock() < deadline:
                     continue
                 try:
-                    self._db.clear_retry_not_before(w.conversation_id)
+                    if not self._clear_retry_deadline(w):
+                        # الصف تغيّر/اتشال أثناء الانتظار: لا نمسح موعد دورة أحدث.
+                        log.warning(
+                            "تغيّرت دورة المتابعة للشات %s أثناء مسح موعد إعادة المحاولة؛ هيتخطّى",
+                            w.conversation_id,
+                        )
+                        continue
                 except Exception as exc:  # noqa: BLE001
                     log.warning(
                         "تعذّر مسح موعد إعادة محاولة الشات %s (%s)، هيتخطّى",
@@ -282,13 +368,18 @@ class Watcher:
                 await self._handle_missing(w)
                 continue
             self._misses.pop(w.conversation_id, None)
-            self._refresh_title(w, conv)
+            self._refresh_title_guarded(w, conv.get("title") or "")
             # آخر استطلاع ناجح وموعد المحاولة القادمة. فشل كتابته لا يغيّر حالة المهمة
             # ولا يسمح بإنهاء المتابعة؛ نتخطّى الدورة ونعيد المحاولة لاحقًا.
             try:
-                self._db.mark_watched_verified(
-                    w.conversation_id, self._now_iso(), self._deadline_iso(self._interval)
-                )
+                if not self._mark_verified(
+                    w, self._now_iso(), self._deadline_iso(self._interval)
+                ):
+                    log.warning(
+                        "تغيّرت دورة المتابعة للشات %s أثناء تسجيل الاستطلاع؛ هيتخطّى",
+                        w.conversation_id,
+                    )
+                    continue
             except Exception as exc:  # noqa: BLE001
                 log.warning(
                     "تعذّر تسجيل آخر استطلاع ناجح للشات %s (%s)؛ هيتخطّى",
@@ -419,7 +510,7 @@ class Watcher:
     def _refresh_title(self, w, conv: dict) -> None:
         """يخزّن العنوان الطازج للشات المتابَع (لو اتغيّر). معزول: أي خطأ ما يوقفش الدورة."""
         try:
-            self._db.update_watched_title(w.conversation_id, conv.get("title") or "")
+            self._refresh_title_guarded(w, conv.get("title") or "")
         except Exception as exc:  # noqa: BLE001
             log.warning(
                 "تعذّر تحديث عنوان الشات %s (%s)", w.conversation_id, type(exc).__name__
@@ -434,7 +525,7 @@ class Watcher:
         text = f"الشات «{w.title or 'بدون عنوان'}» لم يعد موجوداً على OpenHands، وتم إيقاف متابعته."
         if await self._deliver(w, text, kind=INBOX_KIND_MISSING):
             self._misses.pop(w.conversation_id, None)
-            self._db.remove_watched_if_seq(w.conversation_id, w.watch_seq)
+            self._remove_watched(w)
 
     async def _process_legacy(self, w, conv: dict, state: str | None) -> None:
         """متابعة بدون برومبت مسجّل: الإشعار على انتقال حقيقي من حالة غير منتهية لمنتهية."""
@@ -446,12 +537,12 @@ class Watcher:
                 return
             if not delivered:
                 return  # اتسلّم لتليجرام بس التسجيل فشل: هنسيبه متابَع ومانشيلوش
-            self._db.remove_watched_if_seq(w.conversation_id, w.watch_seq)
+            self._remove_watched(w)
             return
         if self._expired(w.added_at, FOLLOW_TIMEOUT) and not is_terminal(state):
             if await self._notify_timeout(w, conv, state):
                 return
-        self._db.advance_watched_state(w.conversation_id, state or "")
+        self._advance_state(w, state or "")
 
     def _terminal_transition(self, w, state: str | None) -> bool:
         """انتقال نهائي جديد: من غير نهائي إلى نهائي، أو بين نهايتين مختلفتين.
@@ -483,10 +574,10 @@ class Watcher:
             if event.transition_status and state and event.transition_status != state:
                 return False
             if event.delivery_status == INBOX_DELIVERY_DELIVERED:
-                self._db.set_report_state(w.conversation_id, REPORT_STATE_DELIVERED)
-                self._db.remove_watched_if_seq(w.conversation_id, w.watch_seq)
+                self._set_report_state(w, REPORT_STATE_DELIVERED)
+                self._remove_watched(w)
                 return True
-            self._db.set_report_state(w.conversation_id, REPORT_STATE_UNCERTAIN)
+            self._set_report_state(w, REPORT_STATE_UNCERTAIN)
             log.warning(
                 "تسليم تقرير الشات %s غير مؤكد (حدث %s بحالة %s)؛ لن نعيد الإرسال تلقائيًا",
                 w.conversation_id, event.id, event.delivery_status,
@@ -508,7 +599,7 @@ class Watcher:
                 return
             if w.report_state == REPORT_STATE_SENDING:
                 try:
-                    self._db.set_report_state(w.conversation_id, REPORT_STATE_UNCERTAIN)
+                    self._set_report_state(w, REPORT_STATE_UNCERTAIN)
                 except Exception as exc:  # noqa: BLE001
                     log.warning(
                         "تعذّر وسم تسليم تقرير الشات %s كغير مؤكد (%s)",
@@ -519,7 +610,7 @@ class Watcher:
             return
         # إن كان التقرير اتسلّم بالفعل لكن حذف صف المتابعة فشل سابقًا، لا نعيد الإرسال.
         if w.report_state == REPORT_STATE_DELIVERED:
-            self._db.remove_watched_if_seq(w.conversation_id, w.watch_seq)
+            self._remove_watched(w)
             return
         transition = self._terminal_transition(w, state)
         if is_terminal(state):
@@ -535,14 +626,16 @@ class Watcher:
                 try:
                     # علامة write-ahead دائمة قبل الإرسال: لو وقعت العملية بعد قبول
                     # تيليجرام وقبل `delivered`، الدورة الجاية لا ترسل مرة أخرى أعمى.
-                    self._db.set_report_state(w.conversation_id, REPORT_STATE_SENDING)
+                    # لو الدورة اتغيّرت أثناء الجلب، نرسل تقرير الدورة القديمة لكن
+                    # من غير أي كتابة على الصف الجديد.
+                    self._set_report_state(w, REPORT_STATE_SENDING)
                     delivered = await self._notify(
                         w, conv, state, report=report, fresh_only=True
                     )
                 except TelegramError as exc:
                     # رفض مؤكد قبل القبول: نرجع لـ pending حتى تُعاد المحاولة بأمان.
                     try:
-                        self._db.set_report_state(w.conversation_id, REPORT_STATE_PENDING)
+                        self._set_report_state(w, REPORT_STATE_PENDING)
                     except Exception as marker_exc:  # noqa: BLE001
                         log.warning(
                             "تعذّر إرجاع حالة تقرير الشات %s إلى pending (%s)",
@@ -554,17 +647,17 @@ class Watcher:
                     # اتسلّم لتليجرام بس التسجيل فشل، أو عامل آخر يملك نفس الحدث.
                     # `report_state=sending` تمنع أي إعادة إرسال أعمى في الدورة الجاية.
                     return
-                self._db.set_report_state(
-                    w.conversation_id,
+                self._set_report_state(
+                    w,
                     REPORT_STATE_DELIVERED if report is not None else REPORT_STATE_NOT_REQUIRED,
                 )
-                self._db.remove_watched_if_seq(w.conversation_id, w.watch_seq)
+                self._remove_watched(w)
                 return
             # OpenHands أكّد حالة نهائية، لكن التقرير النهائي لم يظهر بعد. هذه ليست
             # «مكتملة»: نسجّل الحالة النهائية وحالة التقرير للاستعادة ونستمر في محاولة
             # جلب التقرير حتى يظهر أو تنتهي مهلة الانتظار المحلية.
-            self._db.set_report_state(w.conversation_id, REPORT_STATE_PENDING)
-            self._db.advance_watched_state(w.conversation_id, state)
+            self._set_report_state(w, REPORT_STATE_PENDING)
+            self._advance_state(w, state)
             if self._expired(w.submitted_at, FOLLOW_TIMEOUT):
                 await self._notify_terminal_timeout(w, conv, state)
             return
@@ -573,32 +666,32 @@ class Watcher:
                 return
         if w.report_state == REPORT_STATE_PENDING:
             # المزود رجع غير نهائي بعد terminal مؤقت؛ لا نترك حالة تقرير قديمة.
-            self._db.set_report_state(w.conversation_id, REPORT_STATE_NOT_REQUESTED)
-        self._db.advance_watched_state(w.conversation_id, state or "")
+            self._set_report_state(w, REPORT_STATE_NOT_REQUESTED)
+        self._advance_state(w, state or "")
 
     async def _notify_terminal_timeout(self, w, conv: dict, state: str | None) -> bool:
         """مهلة انتظار التقرير بعد تأكيد حالة نهائية (TIMED_OUT، ليست COMPLETED)."""
         title = conv.get("title") or w.title or "بدون عنوان"
-        self._db.set_report_state(w.conversation_id, REPORT_STATE_TIMED_OUT)
+        self._set_report_state(w, REPORT_STATE_TIMED_OUT)
         text = (
             f"انتهت مهلة انتظار التقرير النهائي للشات «{title}» (24 ساعة). "
             f"OpenHands أكّد الحالة النهائية: {state_label(state)}، لكن التقرير لم يظهر. "
             "لم يتم اعتبار المهمة مكتملة. راجع الشات من الموقع."
         )
         if await self._deliver(w, text, kind=INBOX_KIND_TIMEOUT, title=title):
-            self._db.remove_watched_if_seq(w.conversation_id, w.watch_seq)
+            self._remove_watched(w)
             return True
         return False
 
     async def _notify_timeout(self, w, conv: dict, state: str | None) -> bool:
         title = conv.get("title") or w.title or "بدون عنوان"
-        self._db.set_report_state(w.conversation_id, REPORT_STATE_TIMED_OUT)
+        self._set_report_state(w, REPORT_STATE_TIMED_OUT)
         text = (
             f"انتهت مهلة متابعة الشات «{title}» (24 ساعة) والشات لسه مش منتهي "
             f"(الحالة: {state_label(state)}). تم إيقاف المتابعة، راجعه من الموقع."
         )
         if await self._deliver(w, text, kind=INBOX_KIND_TIMEOUT, title=title):
-            self._db.remove_watched_if_seq(w.conversation_id, w.watch_seq)
+            self._remove_watched(w)
             return True
         return False
 
@@ -611,7 +704,7 @@ class Watcher:
         except RetryAfter as exc:
             # OHB2-08-02R: 429 على مسار التسليم (مهلة/شات مفقود): نجدول إعادة محاولة
             # دائمة للمحادثة (من غير عدّاد، من غير إزالة) ونرجّع False — ما بنصنّفه فشل.
-            self._schedule_retry_after(w.conversation_id, exc)
+            self._schedule_retry_after(w, exc)
             if event_id is not None:
                 self._db.set_inbox_retry_deadline(
                     event_id, self._deadline_iso(_retry_after_seconds(exc))
@@ -684,7 +777,9 @@ class Watcher:
         دلالات الأنواع غير الانتقالية.
         """
         if transition_seq is not None:
-            return f"{w.conversation_id}|{kind}|{w.watch_seq}|{transition_seq}"
+            return (
+                f"{w.conversation_id}|{kind}|{w.watch_seq}|{w.generation}|{transition_seq}"
+            )
         return f"{w.conversation_id}|{kind}|{w.watch_seq}|{w.last_state or ''}"
 
     def _record_inbox(
@@ -720,7 +815,7 @@ class Watcher:
         """موعد إعادة محاولة مطلق (UTC ISO) = ساعة المراقب + المدة (OHB2-08-02R)."""
         return (self._clock() + timedelta(seconds=delay_seconds)).isoformat()
 
-    def _schedule_retry_after(self, conversation_id: str, exc: RetryAfter) -> None:
+    def _schedule_retry_after(self, w, exc: RetryAfter) -> None:
         """يسجّل موعد إعادة محاولة **دائم** للمحادثة بعد RetryAfter (429) (OHB2-08-02R).
 
         ما بيستهلكش عدّاد محاولات، وما بيشيلش المتابعة، وما بيصنّف 429 فشل دائم. بيوقف
@@ -728,15 +823,21 @@ class Watcher:
         """
         delay = _retry_after_seconds(exc)
         try:
-            self._db.set_retry_not_before(conversation_id, self._deadline_iso(delay))
+            scheduled = self._set_retry_deadline(w, self._deadline_iso(delay))
+            if not scheduled:
+                log.warning(
+                    "تغيّرت دورة المتابعة للشات %s أثناء جدولة إعادة المحاولة؛ مش هنسجّلها",
+                    w.conversation_id,
+                )
+                return
         except Exception as exc2:  # noqa: BLE001
             log.warning(
                 "تعذّر تسجيل موعد إعادة محاولة الشات %s (%s)؛ هنحاول الدورة الجاية",
-                conversation_id, type(exc2).__name__,
+                w.conversation_id, type(exc2).__name__,
             )
         log.warning(
             "تليجرام طلب انتظار %.0f ثانية لإشعار الشات %s (429)، هنعيد بعد كده",
-            delay, conversation_id,
+            delay, w.conversation_id,
         )
 
     @staticmethod
@@ -771,9 +872,9 @@ class Watcher:
         للمحادثة (من غير ما نزوّد العدّاد ولا نصنّفه فشل)، فباقي المتابعات ما بتتأثّرش.
         """
         if isinstance(exc, RetryAfter):
-            self._schedule_retry_after(w.conversation_id, exc)
+            self._schedule_retry_after(w, exc)
             return
-        count = self._db.increment_watched_retry_if_seq(w.conversation_id, w.watch_seq)
+        count = self._increment_retry(w)
         if count == 0:
             return  # الدورة اتغيّرت/الصف مش موجود ⇒ قرار قديم ما يتطبّقش
         if count >= MAX_WATCH_NOTIFY_RETRIES:
@@ -781,7 +882,7 @@ class Watcher:
                 "استسلمنا من إشعار انتهاء الشات %s بعد %d محاولة فاشلة (%s)؛ هنوقف المتابعة",
                 w.conversation_id, count, type(exc).__name__,
             )
-            self._db.remove_watched_if_seq(w.conversation_id, w.watch_seq)
+            self._remove_watched(w)
         else:
             self._log_delivery_failure(w, exc)
 
@@ -812,23 +913,36 @@ class Watcher:
         # Batch 3R-FIX2: الهوية = عصر الانتقال (`note_transition`، idempotent ومشترك مع
         # المُبلّل)، والوصف `transition_status=state`.
         seq = self._db.note_transition(
-            w.conversation_id, state, terminal=True, now=self._now_iso()
+            w.conversation_id,
+            state,
+            terminal=True,
+            now=self._now_iso(),
+            expected_watch_seq=w.watch_seq,
+            expected_generation=w.generation,
         )
-        event_id = self._record_event(
-            w, title, INBOX_KIND_TERMINAL, text, transition_status=state, transition_seq=seq
-        )
-        if event_id is None:
-            # القيد الموحّد رفض صفًا منافسًا: فيه صف انتقال مشترك بنفس الهوية (نفس العصر)
-            # سجّله عامل تاني (المُبلّل). مانبعتش (التاني هيسلّمه مرة واحدة) ومانعلّمش
-            # الحالة مسجّلة (عشان ما نحجبش إشعار انتقال حقيقي). بنرجّع False (مفيش تسليم
-            # مسجّل من هنا) عشان المستدعي ما يشيلش المتابعة.
-            shared = self._db.find_pending_transition(w.conversation_id, seq)
-            if shared is not None:
-                log.info(
-                    "الشات %s: انتقال %s (عصر %d) مسجّل بالفعل من عامل تاني (حدث %d)؛ المراقب هيتخطّى",
-                    w.conversation_id, state, seq, shared.id,
-                )
-                return False
+        event_id = None
+        if seq > 0:
+            event_id = self._record_event(
+                w, title, INBOX_KIND_TERMINAL, text,
+                transition_status=state, transition_seq=seq,
+            )
+            if event_id is None:
+                # القيد الموحّد رفض صفًا منافسًا: فيه صف انتقال مشترك بنفس الهوية (نفس العصر)
+                # سجّله عامل تاني (المُبلّل). مانبعتش (التاني هيسلّمه مرة واحدة) ومانعلّمش
+                # الحالة مسجّلة (عشان ما نحجبش إشعار انتقال حقيقي). بنرجّع False (مفيش تسليم
+                # مسجّل من هنا) عشان المستدعي ما يشيلش المتابعة.
+                shared = self._db.find_pending_transition(w.conversation_id, seq)
+                if shared is not None:
+                    log.info(
+                        "الشات %s: انتقال %s (عصر %d) مسجّل بالفعل من عامل تاني (حدث %d)؛ المراقب هيتخطّى",
+                        w.conversation_id, state, seq, shared.id,
+                    )
+                    return False
+        else:
+            log.info(
+                "الشات %s: دورة المتابعة اتغيّرت قبل تسجيل الانتقال %s؛ هنبعت التقرير القديم بلا كتابة حالة جديدة",
+                w.conversation_id, state,
+            )
         try:
             await send_long(self._destination(w), text, self._bot)
         except RetryAfter as exc:
@@ -846,38 +960,63 @@ class Watcher:
         if event_id is not None:
             self._db.mark_inbox_delivered(event_id, self._now_iso())
         # NTF-13/15: تليجرام أكّد التسليم ⇒ نكتب **علامة التسليم المعلّق** على الصف أول
-        # (قبل التسجيل الدائم). لو الكتابة نفسها فشلت، بنسيب المتابعة ونسجّل تلميح in-memory
-        # عشان الدورة الجاية تعيد كتابة العلامة **قبل أي إرسال** بدل ما تعيد الإرسال.
+        # (قبل التسجيل الدائم). لو الدورة اتغيّرت أثناء الإرسال، التسليم القديم لازم
+        # يتسجّل في `notification_state`، لكن ممنوع نلمس الصف الجديد.
         try:
-            self._db.set_pending_delivery(w.conversation_id, state)
+            marker_written = self._set_pending_delivery(w, state)
         except Exception as exc:  # noqa: BLE001
             row = self._db.get_watched(w.conversation_id)
-            self._marker_pending[w.conversation_id] = (state, row.watch_seq if row else "")
+            if (
+                row is not None
+                and row.watch_seq == w.watch_seq
+                and row.generation == w.generation
+            ):
+                self._store_marker(w.conversation_id, state, row.watch_seq)
             log.warning(
                 "تعذّر تسجيل علامة تسليم الشات %s (%s)، هنعيد المحاولة قبل أي إرسال",
                 w.conversation_id, type(exc).__name__,
             )
             return False
-        self._marker_pending.pop(w.conversation_id, None)
+        if not marker_written:
+            # الدورة القديمة انتهت أثناء الإرسال. نسجّل التسليم القديم فقط، بلا
+            # pending_delivery_state ولا marker على الدورة الجديدة.
+            try:
+                self._persist_delivery(w, state)
+            except Exception as exc:  # noqa: BLE001
+                self._on_persist_failure(w, state, exc)
+                return False
+            return True
+        self._drop_marker(w.conversation_id)
         try:
-            self._persist_delivery(w.conversation_id, state)
+            persisted = self._persist_delivery(w, state)
         except Exception as exc:  # noqa: BLE001
             self._on_persist_failure(w, state, exc)
             return False
-        self._db.clear_pending_delivery(w.conversation_id)
+        if not persisted:
+            return False
+        self._clear_pending_delivery(w)
         return True
 
-    def _persist_delivery(self, conversation_id: str, state: str) -> None:
+    def _persist_delivery(self, w, state: str) -> bool:
         """تسجيل تسليم حالة نهائية اتّبع فعلًا (تليجرام أكّد). بيرمي لو التسجيل فشل.
 
         بنسجّل عبر الـ hook لو موجود (نقطة التنسيق الصريحة مع المُبلّغ)، وإلا مباشرةً في
-        القاعدة (استخدام المراقب المستقل). النداء بيحصل **قبل** ما المتابعة تتشال.
+        القاعدة (استخدام المراقب المستقل) بشرط أن الدورة الحالية هي نفس الدورة الملتقَطة.
         """
         now = datetime.now(timezone.utc).isoformat()
         if self._on_owner_delivery is not None:
-            self._on_owner_delivery(conversation_id, state, now)
-        else:
-            self._db.record_notification_sent(conversation_id, state, now)
+            row = self._db.get_watched(w.conversation_id)
+            if (
+                row is None
+                or row.watch_seq != w.watch_seq
+                or row.generation != w.generation
+            ):
+                return False
+            self._on_owner_delivery(w.conversation_id, state, now)
+            return True
+        return self._db.record_notification_sent_if_current(
+            w.conversation_id, state, now, w.watch_seq, w.generation
+        )
 
     def unwatch(
         self, conversation_id: str, *,
@@ -898,16 +1037,16 @@ class Watcher:
         reconciled = self._db.reconcile_pending_delivery(conversation_id)
         w = self._db.get_watched(conversation_id)
         hint = self._marker_pending.get(conversation_id)
-        if reconciled is None and w is not None and hint is not None and hint[1] == w.watch_seq:
+        if reconciled is None and w is not None and self._hint_matches(conversation_id, w):
             # مفيش علامة دائمة، بس فيه تلميح لنفس الدورة ⇒ نكمّل التسجيل الذرّي.
             # بنكمّل التسجيل الأول؛ لو فشل، الاستثناء بيطلع والتلميح بيفضل (retry آمن).
             self._db.remove_watched_completing(
                 conversation_id, hint[0], now=now, update_id=update_id, outcome=outcome,
             )
-            self._marker_pending.pop(conversation_id, None)
+            self._drop_marker(conversation_id)
         else:
             # تسليم اتسوّى بالفعل، أو تلميح قديم/مفيش تلميح ⇒ إزالة عادية (مافيش إرسال مكرّر).
-            self._marker_pending.pop(conversation_id, None)
+            self._drop_marker(conversation_id)
             self._db.remove_watched(
                 conversation_id, update_id=update_id, now=now, outcome=outcome,
             )
@@ -939,20 +1078,19 @@ class Watcher:
           شات (M-1).
         """
         if w.pending_delivery_state is None and w.conversation_id in self._marker_pending:
-            hint_state, hint_seq = self._marker_pending[w.conversation_id]
-            if hint_seq == w.watch_seq:  # التلميح يخص نفس دورة المتابعة (مش دورة جديدة)
-                self._db.set_pending_delivery(w.conversation_id, hint_state)
-                self._marker_pending.pop(w.conversation_id, None)
-                w = self._db.get_watched(w.conversation_id)
-                if w is None:
+            hint_state, _hint_seq = self._marker_pending[w.conversation_id]
+            if self._hint_matches(w.conversation_id, w):
+                if not self._set_pending_delivery(w, hint_state):
                     return False
+                self._drop_marker(w.conversation_id)
+                w = replace(w, pending_delivery_state=hint_state)
             else:
-                self._marker_pending.pop(w.conversation_id, None)  # تلميح قديم: نتجاهله
+                self._drop_marker(w.conversation_id)  # تلميح قديم: نتجاهله
         if w.pending_delivery_state is not None:
             if not self._recover_pending_delivery(w):
                 return False
             if state == w.pending_delivery_state:
-                self._db.remove_watched_if_seq(w.conversation_id, w.watch_seq)
+                self._remove_watched(w)
                 return False
         return True
 
@@ -965,12 +1103,13 @@ class Watcher:
         تفضل مكانها (مافيش إعادة إرسال أعمى، ولسه هنعيد المحاولة الدورة الجاية).
         """
         try:
-            self._persist_delivery(w.conversation_id, w.pending_delivery_state)
+            persisted = self._persist_delivery(w, w.pending_delivery_state)
         except Exception as exc:  # noqa: BLE001
             log.warning(
                 "تعذّر تسجيل تسليم الشات %s (%s)، هنعيد المحاولة في الدورة الجاية",
                 w.conversation_id, type(exc).__name__,
             )
             return False
-        self._db.clear_pending_delivery(w.conversation_id)
-        return True
+        if not persisted:
+            return False
+        return self._clear_pending_delivery(w)

@@ -784,6 +784,9 @@ class Watched:
     # عدد محاولات الاستطلاع الفاشلة المتتالية وموعد المحاولة القادمة (UTC ISO).
     poll_failures: int = 0
     next_check_at: str | None = None
+    # Transient lifecycle generation captured with the row in one read. It is not
+    # persisted on `watched`; every watcher write must match this value atomically.
+    generation: int = 0
 
 
 @dataclass
@@ -3881,6 +3884,28 @@ class Database:
         )
         self._conn.commit()
 
+    def set_pending_delivery_if_current(
+        self,
+        conversation_id: str,
+        state: str,
+        expected_watch_seq: str,
+        expected_generation: int,
+    ) -> bool:
+        """CAS: يكتب علامة التسليم فقط لو الدورة والـgeneration ما زالوا مطابقين."""
+        conn = self._conn
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if not self._watch_current_nocommit(
+                conn, conversation_id, expected_watch_seq, expected_generation
+            ):
+                conn.rollback()
+                return False
+            self.set_pending_delivery(conversation_id, state)
+            return True
+        except Exception:
+            conn.rollback()
+            raise
+
     def clear_pending_delivery(self, conversation_id: str) -> None:
         """NTF-13: يمسح علامة التسليم المعلّق (بعد نجاح التسجيل الدائم)."""
         self._conn.execute(
@@ -3888,6 +3913,27 @@ class Database:
             (conversation_id,),
         )
         self._conn.commit()
+
+    def clear_pending_delivery_if_current(
+        self,
+        conversation_id: str,
+        expected_watch_seq: str,
+        expected_generation: int,
+    ) -> bool:
+        """CAS: يمسح علامة التسليم فقط لو الدورة والـgeneration ما زالوا مطابقين."""
+        conn = self._conn
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if not self._watch_current_nocommit(
+                conn, conversation_id, expected_watch_seq, expected_generation
+            ):
+                conn.rollback()
+                return False
+            self.clear_pending_delivery(conversation_id)
+            return True
+        except Exception:
+            conn.rollback()
+            raise
 
     def mark_submitted(self, conversation_id: str, submitted_at: str) -> None:
         """يسجّل وقت إرسال آخر برومبت للشات (بيتحدّث مع كل برومبت جديد).
@@ -4028,7 +4074,13 @@ class Database:
         self._bump_watch_generation_nocommit(conversation_id, now)
         return True
 
-    def remove_watched_if_seq(self, conversation_id: str, expected_watch_seq: str) -> bool:
+    def remove_watched_if_seq(
+        self,
+        conversation_id: str,
+        expected_watch_seq: str,
+        *,
+        expected_generation: int | None = None,
+    ) -> bool:
         """NTF-23: إزالة ذرّية **مشروطة** بمعرّف دورة المتابعة (compare-and-swap).
 
         بتحذف الصف بس لو `watch_seq` لسه مطابق للمعرّف الملتقَط (`expected_watch_seq`)،
@@ -4036,8 +4088,12 @@ class Database:
         M-1): لو دورة جديدة اتعملت أثناء `await` الشبكة، الـ `DELETE ... AND watch_seq=?`
         بيفشل (صفري) فالدورة الجديدة تفضل سليمة.
 
-        القرار كله في جملة `DELETE` ذرّية واحدة (مفيش SELECT ثم DELETE). لو الدورة اتغيّرت
-        (أو الصف مش موجود)، بنرجّع False **بدون أي أثر** — مفيش لمس للعلامة المعلّقة ولا
+        OHB2-WATCH-WATCHER-SIDE-CAS: لو `expected_generation` متمرّر، الشرط بيشمل
+        `watch_lifecycles.generation` كذلك. `watch_seq` وحده ما بيكفيش لإعادة النداء
+        المكرّرة (double-tap) اللي بتحافظ على نفس `watch_seq` وتغيّر الـgeneration.
+
+        القرار كله في معاملة `BEGIN IMMEDIATE` واحدة؛ لو الدورة اتغيّرت (أو الصف مش
+        موجود)، بنرجّع False **بدون أي أثر** — مفيش لمس للعلامة المعلّقة ولا
         `notification_state` (ما نكمّلش/نمسحش دليل دورة تانية).
 
         بيرجّع True لو الصف المطابق اتشال، وFalse لو الصف مش موجود أو الدورة اتغيّرت.
@@ -4053,18 +4109,26 @@ class Database:
         conn = self._conn
         conn.execute("BEGIN IMMEDIATE")
         try:
+            guard_sql = ""
+            guard_params: tuple = ()
+            if expected_generation is not None:
+                guard_sql = (
+                    " AND COALESCE((SELECT l.generation FROM watch_lifecycles l "
+                    "WHERE l.conversation_id=?), 0)=?"
+                )
+                guard_params = (conversation_id, int(expected_generation))
             row = conn.execute(
                 "SELECT pending_delivery_state FROM watched "
-                "WHERE conversation_id=? AND watch_seq=?",
-                (conversation_id, expected_watch_seq),
+                "WHERE conversation_id=? AND watch_seq=?" + guard_sql,
+                (conversation_id, expected_watch_seq, *guard_params),
             ).fetchone()
             if row is None:
                 conn.commit()
                 return False  # الصف مش موجود أو الدورة اتغيّرت ⇒ مفيش أثر
             pending = row["pending_delivery_state"]
             cur = conn.execute(
-                "DELETE FROM watched WHERE conversation_id=? AND watch_seq=?",
-                (conversation_id, expected_watch_seq),
+                "DELETE FROM watched WHERE conversation_id=? AND watch_seq=?" + guard_sql,
+                (conversation_id, expected_watch_seq, *guard_params),
             )
             if cur.rowcount == 0:
                 conn.rollback()
@@ -4541,36 +4605,34 @@ class Database:
         الصريح يفضلوا شغالين)، بنستبعدها من العرض بس.
         """
         rows = self._conn.execute(
-            "SELECT conversation_id, title, last_state, chat_id, submitted_at, added_at, "
-            "retry_count, pending_delivery_state, watch_seq, last_verified_at, report_state, "
-            "poll_failures, next_check_at FROM watched "
+            "SELECT w.conversation_id, w.title, w.last_state, w.chat_id, w.submitted_at, "
+            "w.added_at, w.retry_count, w.pending_delivery_state, w.watch_seq, "
+            "w.last_verified_at, w.report_state, w.poll_failures, w.next_check_at, "
+            "COALESCE(l.generation, 0) AS generation "
+            "FROM watched w LEFT JOIN watch_lifecycles l "
+            "ON l.conversation_id = w.conversation_id "
             "WHERE NOT EXISTS (SELECT 1 FROM deleted_conversations d "
-            "WHERE d.conversation_id = watched.conversation_id)"
+            "WHERE d.conversation_id = w.conversation_id)"
         ).fetchall()
-        return [
-            Watched(
-                r["conversation_id"], r["title"], r["last_state"], r["chat_id"],
-                r["submitted_at"], r["added_at"], r["retry_count"],
-                r["pending_delivery_state"], r["watch_seq"], r["last_verified_at"],
-                r["report_state"], r["poll_failures"], r["next_check_at"],
-            )
-            for r in rows
-        ]
+        return [self._watched_from_row(r) for r in rows]
 
     def _watched_from_row(self, r) -> Watched:
         return Watched(
             r["conversation_id"], r["title"], r["last_state"], r["chat_id"],
             r["submitted_at"], r["added_at"], r["retry_count"], r["pending_delivery_state"],
             r["watch_seq"], r["last_verified_at"], r["report_state"], r["poll_failures"],
-            r["next_check_at"],
+            r["next_check_at"], int(r["generation"]),
         )
 
     def get_watched(self, conversation_id: str) -> Watched | None:
         """يجيب صف متابعة واحد (بالحقول الطازجة، خاصة pending_delivery_state) أو None."""
         r = self._conn.execute(
-            "SELECT conversation_id, title, last_state, chat_id, submitted_at, added_at, "
-            "retry_count, pending_delivery_state, watch_seq, last_verified_at, report_state, "
-            "poll_failures, next_check_at FROM watched WHERE conversation_id=?",
+            "SELECT w.conversation_id, w.title, w.last_state, w.chat_id, w.submitted_at, "
+            "w.added_at, w.retry_count, w.pending_delivery_state, w.watch_seq, "
+            "w.last_verified_at, w.report_state, w.poll_failures, w.next_check_at, "
+            "COALESCE(l.generation, 0) AS generation "
+            "FROM watched w LEFT JOIN watch_lifecycles l "
+            "ON l.conversation_id = w.conversation_id WHERE w.conversation_id=?",
             (conversation_id,),
         ).fetchone()
         return self._watched_from_row(r) if r is not None else None
@@ -4961,6 +5023,23 @@ class Database:
         self._conn.commit()
         return int(row["retry_count"]) if row else 0
 
+    def increment_watched_retry_if_current(
+        self,
+        conversation_id: str,
+        expected_watch_seq: str,
+        expected_generation: int,
+    ) -> int:
+        """يزوّد العدّاد فقط لو الصف ما زال بنفس دورة المتابعة والـgeneration."""
+        row = self._conn.execute(
+            "UPDATE watched SET retry_count=retry_count+1 "
+            "WHERE conversation_id=? AND watch_seq=? AND COALESCE(("
+            "SELECT l.generation FROM watch_lifecycles l WHERE l.conversation_id=?), 0)=? "
+            "RETURNING retry_count",
+            (conversation_id, expected_watch_seq, conversation_id, int(expected_generation)),
+        ).fetchone()
+        self._conn.commit()
+        return int(row["retry_count"]) if row else 0
+
     def advance_watched_state(self, conversation_id: str, state: str) -> None:
         """يسجّل الحالة المسجَّلة ويصفّر عدّاد المحاولات (TASK 54).
 
@@ -4974,6 +5053,28 @@ class Database:
         )
         self._conn.commit()
 
+    def advance_watched_state_if_current(
+        self,
+        conversation_id: str,
+        state: str,
+        expected_watch_seq: str,
+        expected_generation: int,
+    ) -> bool:
+        """CAS: يكتب الحالة فقط لو الدورة والـgeneration ما زالوا مطابقين."""
+        conn = self._conn
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if not self._watch_current_nocommit(
+                conn, conversation_id, expected_watch_seq, expected_generation
+            ):
+                conn.rollback()
+                return False
+            self.advance_watched_state(conversation_id, state)
+            return True
+        except Exception:
+            conn.rollback()
+            raise
+
     def mark_watched_verified(
         self, conversation_id: str, verified_at: str, next_check_at: str | None = None
     ) -> None:
@@ -4984,6 +5085,25 @@ class Database:
             (verified_at, next_check_at, conversation_id),
         )
         self._conn.commit()
+
+    def mark_watched_verified_if_current(
+        self,
+        conversation_id: str,
+        verified_at: str,
+        next_check_at: str | None,
+        expected_watch_seq: str,
+        expected_generation: int,
+    ) -> bool:
+        """CAS: يسجّل نجاح الاستطلاع فقط لو الدورة والـgeneration ما زالوا مطابقين."""
+        cur = self._conn.execute(
+            "UPDATE watched SET last_verified_at=?, poll_failures=0, next_check_at=? "
+            "WHERE conversation_id=? AND watch_seq=? AND COALESCE(("
+            "SELECT l.generation FROM watch_lifecycles l WHERE l.conversation_id=?), 0)=?",
+            (verified_at, next_check_at, conversation_id, expected_watch_seq,
+             conversation_id, int(expected_generation)),
+        )
+        self._conn.commit()
+        return cur.rowcount == 1
 
     def mark_poll_failure(
         self, conversation_ids: list[str], next_check_at: str
@@ -5015,6 +5135,43 @@ class Database:
         )
         self._conn.commit()
 
+    def mark_poll_failure_if_current(
+        self,
+        conversation_id: str,
+        next_check_at: str,
+        expected_watch_seq: str,
+        expected_generation: int,
+    ) -> int:
+        """CAS: يسجّل فشل استطلاع فقط لو الدورة والـgeneration ما زالوا مطابقين."""
+        row = self._conn.execute(
+            "UPDATE watched SET poll_failures=poll_failures+1, next_check_at=? "
+            "WHERE conversation_id=? AND watch_seq=? AND COALESCE(("
+            "SELECT l.generation FROM watch_lifecycles l WHERE l.conversation_id=?), 0)=? "
+            "RETURNING poll_failures",
+            (next_check_at, conversation_id, expected_watch_seq, conversation_id,
+             int(expected_generation)),
+        ).fetchone()
+        self._conn.commit()
+        return int(row["poll_failures"]) if row else 0
+
+    def set_poll_next_check_if_current(
+        self,
+        conversation_id: str,
+        next_check_at: str,
+        expected_watch_seq: str,
+        expected_generation: int,
+    ) -> bool:
+        """CAS: يحدّث موعد الاستطلاع فقط لو الدورة والـgeneration ما زالوا مطابقين."""
+        cur = self._conn.execute(
+            "UPDATE watched SET next_check_at=? "
+            "WHERE conversation_id=? AND watch_seq=? AND COALESCE(("
+            "SELECT l.generation FROM watch_lifecycles l WHERE l.conversation_id=?), 0)=?",
+            (next_check_at, conversation_id, expected_watch_seq, conversation_id,
+             int(expected_generation)),
+        )
+        self._conn.commit()
+        return cur.rowcount == 1
+
     def set_report_state(self, conversation_id: str, state: str) -> None:
         """يحفظ حالة جلب التقرير (مستقلة عن حالة المزود)."""
         self._conn.execute(
@@ -5022,6 +5179,28 @@ class Database:
             (state, conversation_id),
         )
         self._conn.commit()
+
+    def set_report_state_if_current(
+        self,
+        conversation_id: str,
+        state: str,
+        expected_watch_seq: str,
+        expected_generation: int,
+    ) -> bool:
+        """CAS: يكتب حالة التقرير فقط لو الدورة والـgeneration ما زالوا مطابقين."""
+        conn = self._conn
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if not self._watch_current_nocommit(
+                conn, conversation_id, expected_watch_seq, expected_generation
+            ):
+                conn.rollback()
+                return False
+            self.set_report_state(conversation_id, state)
+            return True
+        except Exception:
+            conn.rollback()
+            raise
 
     def is_watched(self, conversation_id: str) -> bool:
         row = self._conn.execute(
@@ -5062,6 +5241,27 @@ class Database:
         )
         self._conn.commit()
         return True
+
+    def update_watched_title_if_current(
+        self,
+        conversation_id: str,
+        title: str,
+        expected_watch_seq: str,
+        expected_generation: int,
+    ) -> bool:
+        """CAS: يحدّث العنوان فقط لو الدورة والـgeneration ما زالوا مطابقين."""
+        title = (title or "").strip()
+        if not title:
+            return False
+        cur = self._conn.execute(
+            "UPDATE watched SET title=? "
+            "WHERE conversation_id=? AND watch_seq=? AND title IS NOT ? AND COALESCE(("
+            "SELECT l.generation FROM watch_lifecycles l WHERE l.conversation_id=?), 0)=?",
+            (title, conversation_id, expected_watch_seq, title, conversation_id,
+             int(expected_generation)),
+        )
+        self._conn.commit()
+        return cur.rowcount == 1
 
     # -------------------------------------------------------------- user state
     # حالة توجيه الرسالة الجاية.
@@ -7781,7 +7981,14 @@ class Database:
         return int(row["retry_count"]) if row else 0
 
     def note_transition(
-        self, conversation_id: str, status: str, *, terminal: bool, now: str
+        self,
+        conversation_id: str,
+        status: str,
+        *,
+        terminal: bool,
+        now: str,
+        expected_watch_seq: str | None = None,
+        expected_generation: int | None = None,
     ) -> int:
         """OHB2-08-05 (Batch 3R-FIX2): يسجّل **اكتشاف** انتقال ويرجّع هويته الدائمة.
 
@@ -7801,6 +8008,15 @@ class Database:
             # OHB2-C7 (RESURRECTION-FIX): مفيش إعادة إنشاء لقطة إشعار لشات متشاهد حذف
             # (سباق ممكن: المُبلّل قرأ لقطة قديمة قبل الحذف ثم نادى note_transition بعده).
             if self.is_deleted(conversation_id):
+                conn.rollback()
+                return 0
+            if (
+                expected_watch_seq is not None
+                and expected_generation is not None
+                and not self._watch_current_nocommit(
+                    conn, conversation_id, expected_watch_seq, expected_generation
+                )
+            ):
                 conn.rollback()
                 return 0
             row = conn.execute(
@@ -7848,6 +8064,29 @@ class Database:
             conversation_id, status=status, notified_status=status, retry_count=0,
             updated_at=now, _commit=_commit,
         )
+
+    def record_notification_sent_if_current(
+        self,
+        conversation_id: str,
+        status: str,
+        now: str,
+        expected_watch_seq: str,
+        expected_generation: int,
+    ) -> bool:
+        """CAS: يسجّل التسليم فقط لو الصف ما زال بنفس دورة المتابعة والـgeneration."""
+        conn = self._conn
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if not self._watch_current_nocommit(
+                conn, conversation_id, expected_watch_seq, expected_generation
+            ):
+                conn.rollback()
+                return False
+            self.record_notification_sent(conversation_id, status, now)
+            return True
+        except Exception:
+            conn.rollback()
+            raise
 
     # --------------------------------------------- notifier durable pending (OHB2-08-01)
     def set_notifier_pending(
@@ -7993,6 +8232,61 @@ class Database:
             (conversation_id,),
         )
         self._conn.commit()
+
+    def _watch_current_nocommit(
+        self, conn, conversation_id: str, expected_watch_seq: str, expected_generation: int
+    ) -> bool:
+        """هل الصف الحالي ما زال بنفس `watch_seq` والـgeneration؟ (داخل معاملة المستدعي)."""
+        row = conn.execute(
+            "SELECT 1 FROM watched w LEFT JOIN watch_lifecycles l "
+            "ON l.conversation_id=w.conversation_id "
+            "WHERE w.conversation_id=? AND w.watch_seq=? AND COALESCE(l.generation, 0)=?",
+            (conversation_id, expected_watch_seq, int(expected_generation)),
+        ).fetchone()
+        return row is not None
+
+    def set_retry_not_before_if_current(
+        self,
+        conversation_id: str,
+        not_before_iso: str,
+        expected_watch_seq: str,
+        expected_generation: int,
+    ) -> bool:
+        """CAS: يجدول RetryAfter فقط لو الدورة والـgeneration ما زالوا مطابقين."""
+        conn = self._conn
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if not self._watch_current_nocommit(
+                conn, conversation_id, expected_watch_seq, expected_generation
+            ):
+                conn.rollback()
+                return False
+            self.set_retry_not_before(conversation_id, not_before_iso)
+            return True
+        except Exception:
+            conn.rollback()
+            raise
+
+    def clear_retry_not_before_if_current(
+        self,
+        conversation_id: str,
+        expected_watch_seq: str,
+        expected_generation: int,
+    ) -> bool:
+        """CAS: يمسح موعد RetryAfter فقط لو الدورة والـgeneration ما زالوا مطابقين."""
+        conn = self._conn
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if not self._watch_current_nocommit(
+                conn, conversation_id, expected_watch_seq, expected_generation
+            ):
+                conn.rollback()
+                return False
+            self.clear_retry_not_before(conversation_id)
+            return True
+        except Exception:
+            conn.rollback()
+            raise
 
     # ------------------------------------------------ notification inbox (OHB2-08-05)
     # OHB2-08-05 (Batch 3R): الصندوق بقى سجل **دائم للأحداث المُكتشَفة**، مش سجل للتسليمات
