@@ -422,7 +422,13 @@ def test_watcher_then_notifier_single_notification_for_sandbox_error(tmp_path, s
     asyncio.run(
         Watcher(
             client, db, Bot(), chat_id=1,
-            on_owner_delivery=lambda cid, st, now: notifier.record_notification_sent(cid, st, now),
+            on_owner_delivery=lambda cid, st, now, expected_watch_seq,
+            expected_generation, expected_transition_seq=None: (
+                notifier.record_notification_sent_if_current(
+                    cid, st, now, expected_watch_seq, expected_generation,
+                    expected_transition_seq,
+                )
+            ),
         ).tick()
     )
     assert len(sent) == 1  # المراقب بلّغ مرة واحدة

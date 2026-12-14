@@ -394,11 +394,18 @@ def test_owner_delivery_hook_fires_once_on_success(tmp_path):
     db = Database(str(tmp_path / "t.sqlite3"))
     db.add_watched("c1", "عنوان")
     calls = []
+
+    def owner_hook(cid, status, now, expected_watch_seq, expected_generation,
+                   expected_transition_seq=None):
+        calls.append((cid, status))
+        return db.record_notification_sent_if_current(
+            cid, status, now, expected_watch_seq, expected_generation,
+            expected_transition_seq,
+        )
+
     w = Watcher(
         _finished_client(), db, FakeBot(), chat_id=1,
-        on_owner_delivery=lambda cid, status, now: (
-            calls.append((cid, status)), db.record_notification_sent(cid, status, now)
-        ),
+        on_owner_delivery=owner_hook,
     )
     asyncio.run(w.tick())
     assert calls == [("c1", "finished")]  # مرة واحدة، بالحالة المعيارية
@@ -409,9 +416,15 @@ def test_owner_delivery_hook_not_called_on_failure(tmp_path):
     db = Database(str(tmp_path / "t.sqlite3"))
     db.add_watched("c1", "عنوان")
     calls = []
+
+    def owner_hook(cid, status, now, expected_watch_seq, expected_generation,
+                   expected_transition_seq=None):
+        calls.append((cid, status))
+        return True
+
     w = Watcher(
         _finished_client(), db, FailBot(), chat_id=1,
-        on_owner_delivery=lambda cid, status, now: calls.append((cid, status)),
+        on_owner_delivery=owner_hook,
     )
     asyncio.run(w.tick())
     assert calls == []  # مفيش تأكيد تليجرام ⇒ مفيش تسجيل
@@ -422,9 +435,18 @@ def test_owner_delivery_hook_does_not_block_later_transition(tmp_path):
     db = Database(str(tmp_path / "t.sqlite3"))
     db.add_watched("c1", "عنوان")
     # المراقب يبلّغ "finished" ويسجّل عبر الـ hook.
+    def owner_hook(cid, status, now, expected_watch_seq, expected_generation,
+                   expected_transition_seq=None):
+        return db.record_notification_sent_if_current(
+            cid, status, now, expected_watch_seq, expected_generation,
+            expected_transition_seq,
+        )
+
     asyncio.run(
-        Watcher(_finished_client(), db, FakeBot(), chat_id=1,
-                on_owner_delivery=lambda c, s, n: db.record_notification_sent(c, s, n)).tick()
+        Watcher(
+            _finished_client(), db, FakeBot(), chat_id=1,
+            on_owner_delivery=owner_hook,
+        ).tick()
     )
     assert db.get_notification_state("c1").notified_status == "finished"
     assert not db.is_watched("c1")

@@ -252,11 +252,18 @@ def test_owner_delivery_is_not_recorded_on_stale_generation(tmp_path):
     db.add_watched(CID, "chat", new_lifecycle=False)
 
     calls: list[tuple] = []
+
+    def owner_hook(*args):
+        calls.append(args)
+        return False
+
     watcher = Watcher(_Client(), db, _Bot(), chat_id=CHAT)
-    watcher.set_owner_delivery(lambda *args: calls.append(args))
+    watcher.set_owner_delivery(owner_hook)
 
     assert watcher._persist_delivery(stale, "finished") is False
-    assert calls == []
+    assert len(calls) == 1
+    assert calls[0][:2] == (CID, "finished")
+    assert calls[0][3:] == (stale.watch_seq, stale.generation)
 
 
 def test_pending_delivery_is_not_cleared_on_stale_generation(tmp_path):

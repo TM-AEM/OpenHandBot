@@ -108,9 +108,16 @@ The Notifier deliberately skips conversations currently watched
 For those, it still records the observed status as "accounted for" so that a later
 unwatch or re-enable does not release a stale notification.
 
-`record_notification_sent(...)` is the single explicit coordination point: whoever
-successfully delivers a transition records it, so the other producer will not send
-the same transition again.
+`record_notification_sent_if_current(...)` is the explicit owner-delivery coordination
+point: whoever successfully delivers a transition records it, so the other producer
+will not send the same transition again. The Watcher passes the captured
+`watch_seq` + `generation`; pending-event recovery also passes the captured
+`transition_seq`. The database validates these identities and writes
+`notification_state` inside one `BEGIN IMMEDIATE` transaction. A lifecycle or
+transition change during delivery therefore rejects the write instead of updating
+the newer lifecycle or a newer transition.
+The direct `record_notification_sent(...)` helper remains for backward compatibility
+and is not used by the production owner-delivery hook.
 
 ### 2.4 Shared database ownership
 

@@ -303,8 +303,14 @@ def test_post_init_registers_notifier_and_wires_owner_delivery(tmp_path, monkeyp
         notifier = app.bot_data["notifier"]
         # نقطة التنسيق مربوطة، والمُبلّغ بيوصّل التسجيل للقاعدة فعلاً (مش mock للمُبلّغ).
         assert callable(seen["callback"])
-        seen["callback"]("c1", "finished", "2026-01-01T00:00:00+00:00")
-        assert app.bot_data["db"].get_notification_state("c1").notified_status == "finished"
+        db = app.bot_data["db"]
+        db.add_watched("c1", "عنوان")
+        row = db.get_watched("c1")
+        assert row is not None
+        seen["callback"](
+            "c1", "finished", "2026-01-01T00:00:00+00:00", row.watch_seq, row.generation
+        )
+        assert db.get_notification_state("c1").notified_status == "finished"
         await app.post_shutdown(app)
         return watcher, notifier
 

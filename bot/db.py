@@ -8070,19 +8070,58 @@ class Database:
         conversation_id: str,
         status: str,
         now: str,
-        expected_watch_seq: str,
+        expected_watch_seq: str | None,
         expected_generation: int,
+        expected_transition_seq: int | None = None,
     ) -> bool:
-        """CAS: يسجّل التسليم فقط لو الصف ما زال بنفس دورة المتابعة والـgeneration."""
+        """CAS: يسجّل التسليم فقط لو هوية الحدث ما زالت مطابقة.
+
+        `expected_watch_seq=None` معناها أن التسليم يخص محادثة **غير متابَعة** وقت
+        الالتقاط (مسار استرجاع حدث معلّق)؛ في الحالة دي نرفض لو ظهر صف متابعة جديد،
+        ونقارن الـgeneration فقط. `expected_transition_seq` (اختياري) بيقفل سباق
+        استرجاع حدث معلّق: لو ظهر انتقال أحدث بين قراءة الحدث والكتابة، نرفض بدل ما
+        ندوس على `notification_state` الجديدة. كل الفحص والكتابة داخل `BEGIN IMMEDIATE`
+        واحدة.
+        """
         conn = self._conn
         conn.execute("BEGIN IMMEDIATE")
         try:
-            if not self._watch_current_nocommit(
+            if expected_watch_seq is None:
+                watched_row = conn.execute(
+                    "SELECT 1 FROM watched WHERE conversation_id=?",
+                    (conversation_id,),
+                ).fetchone()
+                gen_row = conn.execute(
+                    "SELECT generation FROM watch_lifecycles WHERE conversation_id=?",
+                    (conversation_id,),
+                ).fetchone()
+                current_generation = int(gen_row["generation"]) if gen_row else 0
+                if watched_row is not None or current_generation != int(expected_generation):
+                    conn.rollback()
+                    return False
+            elif not self._watch_current_nocommit(
                 conn, conversation_id, expected_watch_seq, expected_generation
             ):
                 conn.rollback()
                 return False
-            self.record_notification_sent(conversation_id, status, now)
+            if expected_transition_seq is not None:
+                row = conn.execute(
+                    "SELECT transition_seq FROM notification_state "
+                    "WHERE conversation_id=?",
+                    (conversation_id,),
+                ).fetchone()
+                current_seq = (
+                    int(row["transition_seq"])
+                    if row is not None and row["transition_seq"] is not None
+                    else None
+                )
+                if current_seq != expected_transition_seq:
+                    conn.rollback()
+                    return False
+            self.record_notification_sent(
+                conversation_id, status, now, _commit=False
+            )
+            conn.commit()
             return True
         except Exception:
             conn.rollback()

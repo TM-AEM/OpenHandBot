@@ -160,7 +160,15 @@ def test_same_transition_cross_worker_dedup(tmp_path):
     bot = Bot()
     n = Notifier(client, db, bot, chat_id=1)
     w = Watcher(client, db, bot, chat_id=1)
-    w.set_owner_delivery(lambda cid, st, now: n.record_notification_sent(cid, st, now))
+    w.set_owner_delivery(
+        lambda cid, st, now, expected_watch_seq, expected_generation,
+        expected_transition_seq=None: (
+            n.record_notification_sent_if_current(
+                cid, st, now, expected_watch_seq, expected_generation,
+                expected_transition_seq,
+            )
+        )
+    )
     asyncio.run(w.tick())
     asyncio.run(n.tick())
 

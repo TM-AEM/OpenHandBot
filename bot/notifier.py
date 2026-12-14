@@ -140,13 +140,37 @@ class Notifier:
         return (self._clock() + timedelta(seconds=delay_seconds)).isoformat()
 
     def record_notification_sent(self, conversation_id: str, status: str, now: str) -> None:
-        """نقطة التنسيق مع المراقب: يسجّل إشعار حالة نهائية اتّبع من المالك (المراقب).
+        """كتابة مباشرة قديمة؛ **ليست** مسار owner-delivery في الإنتاج.
 
-        بتتنادى بعد تأكيد تليجرام بس، بنفس الحالة المعيارية، عشان المُبلّغ ما يعيدش
-        الإشعار لو المتابعة اتشالت. **بتسيب أي استثناء قاعدة يطلع** (مش بتسكته) عشان
-        المراقب يعرف إن التسجيل فشل: مايشيلش المتابعة ويحتفظ بحالة معلّقة ويعيد المحاولة.
+        مسار المراقب بيستخدم `record_notification_sent_if_current` عشان يفرض هوية
+        دورة المتابعة ذرّيًا. الدالة دي باقية للتوافق مع الاستدعاءات القديمة فقط.
         """
         self._db.record_notification_sent(conversation_id, status, now)
+
+    def record_notification_sent_if_current(
+        self,
+        conversation_id: str,
+        status: str,
+        now: str,
+        expected_watch_seq: str | None,
+        expected_generation: int,
+        expected_transition_seq: int | None = None,
+    ) -> bool:
+        """CAS للـowner-delivery: يرفض كتابة إشعار يخص دورة متابعة تغيّرت.
+
+        بيُستخدم من hook المراقب في الإنتاج. `expected_watch_seq=None` لمحادثة غير
+        متابَعة وقت التقاط الهوية (استرجاع حدث معلّق). `expected_transition_seq` يقفل
+        سباق وصول انتقال أحدث قبل الكتابة. `False` = الهوية اتغيّرت/اختفت أثناء الإرسال
+        فمافيش كتابة على `notification_state` الجديدة؛ `True` = التسجيل نجح.
+        """
+        return self._db.record_notification_sent_if_current(
+            conversation_id,
+            status,
+            now,
+            expected_watch_seq,
+            expected_generation,
+            expected_transition_seq,
+        )
 
     def _proactive_event_key(self, conversation_id: str, status: str, seq: int) -> str:
         """مفتاح هوية الحدث الاستباقي = (المحادثة، النوع، رقم عصر الانتقال الدائم).
@@ -440,6 +464,14 @@ class Notifier:
         cutoff = (self._clock() - _CLAIM_LEASE).isoformat()
         if not self._db.claim_pending_inbox(item.id, claim, now, cutoff=cutoff):
             return  # عامل تاني حجزه/سلّمه لحظة كده ⇒ ما نرسلش
+        # الهوية الملتقَطة قبل الإرسال. `None` = المحادثة مش متابَعة وقت الالتقاط؛
+        # الـCAS يقارن الـgeneration ويرفض لو ظهرت/اتغيّرت متابعة أثناء الإرسال.
+        watch_snapshot, expected_generation = self._db.get_watch_snapshot(
+            item.conversation_id
+        )
+        expected_watch_seq = (
+            watch_snapshot.watch_seq if watch_snapshot is not None else None
+        )
         dest = item.chat_id if item.chat_id is not None else self._chat_id
         if self._allowed_chats is not None and dest not in self._allowed_chats:
             dest = self._chat_id
@@ -476,9 +508,21 @@ class Notifier:
             and item.transition_seq == current_seq
         ):
             try:
-                self._db.record_notification_sent(
-                    item.conversation_id, item.transition_status, now
+                recorded = self._db.record_notification_sent_if_current(
+                    item.conversation_id,
+                    item.transition_status,
+                    now,
+                    expected_watch_seq,
+                    expected_generation,
+                    item.transition_seq,
                 )
+                if not recorded:
+                    log.info(
+                        "الشات %s: هوية الحدث اتغيّرت أثناء استرجاعه %s؛ "
+                        "التسليم حصل لكن حالة الإشعار لم تُكتب",
+                        item.conversation_id,
+                        item.id,
+                    )
             except Exception as exc:  # noqa: BLE001
                 log.warning(
                     "تعذّر تسجيل انتقال %s مُبلّغ بعد الاسترجاع (%s)",

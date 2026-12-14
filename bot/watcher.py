@@ -148,6 +148,19 @@ class Watcher:
             w.conversation_id, w.watch_seq, w.generation
         )
 
+    def _lifecycle_is_current(self, w) -> bool:
+        """آخر فحص قبل إرسال خارجي: هل الدورة الملتقَطة لسه هي الحالية؟
+
+        ده حرس **قبل** الإرسال فقط؛ لا يمكن جعل إرسال Telegram وSQLite معاملة واحدة.
+        لو الدورة اتغيّرت بعد الفحص وقبل/أثناء الإرسال، تبقى نافذة متبقية موثّقة.
+        """
+        snapshot, generation = self._db.get_watch_snapshot(w.conversation_id)
+        return (
+            snapshot is not None
+            and snapshot.watch_seq == w.watch_seq
+            and generation == w.generation
+        )
+
     def _remove_watched(self, w) -> bool:
         return self._db.remove_watched_if_seq(
             w.conversation_id, w.watch_seq, expected_generation=w.generation
@@ -231,7 +244,11 @@ class Watcher:
     def set_owner_delivery(self, callback) -> None:
         """يضبط نقطة التنسيق مع المُبلّغ بعد الإنشاء (المراقب بيتعمل قبل المُبلّغ).
 
-        لسه بتبقى None في الاستخدام المستقل (مافيش hook) ⇒ التسجيل المباشر في القاعدة.
+        التوقيع:
+        `callback(conversation_id, status, now, expected_watch_seq, expected_generation,
+        expected_transition_seq=None) -> bool`.
+        الـcallback لازم يفرض الهوية ذرّيًا عند كتابة `notification_state` ويرجّع `False`
+        للرفض. `None` في الاستخدام المستقل ⇒ التسجيل المباشر عبر CAS في القاعدة.
         """
         self._on_owner_delivery = callback
 
@@ -465,6 +482,14 @@ class Watcher:
         if self._is_tombstoned(item.conversation_id):
             self._db.clear_inbox_claim(item.id, claim)
             return
+        # الهوية الملتقَطة قبل أي await. `None` = المحادثة مش متابَعة وقت الالتقاط؛
+        # الـCAS يقارن الـgeneration ويرفض لو ظهرت متابعة جديدة أثناء الإرسال.
+        watch_snapshot, expected_generation = self._db.get_watch_snapshot(
+            item.conversation_id
+        )
+        expected_watch_seq = (
+            watch_snapshot.watch_seq if watch_snapshot is not None else None
+        )
         dest = item.chat_id if item.chat_id is not None else self._default_chat_id
         if self._allowed_chats is not None and dest not in self._allowed_chats:
             dest = self._default_chat_id
@@ -500,7 +525,21 @@ class Watcher:
             and self._on_owner_delivery is not None
         ):
             try:
-                self._on_owner_delivery(item.conversation_id, item.transition_status, now)
+                recorded = self._on_owner_delivery(
+                    item.conversation_id,
+                    item.transition_status,
+                    now,
+                    expected_watch_seq,
+                    expected_generation,
+                    item.transition_seq,
+                )
+                if not recorded:
+                    log.info(
+                        "الشات %s: هوية الحدث اتغيّرت أثناء استرجاعه %s؛ "
+                        "التسليم حصل لكن حالة الإشعار لم تُكتب",
+                        item.conversation_id,
+                        item.id,
+                    )
             except Exception as exc:  # noqa: BLE001
                 log.warning(
                     "تعذّر تنسيق تسليم الانتقال %s بعد الاسترجاع (%s)",
@@ -696,6 +735,15 @@ class Watcher:
         return False
 
     async def _deliver(self, w, text: str, *, kind: str = INBOX_KIND_MISSING, title: str = "") -> bool:
+        # F3: لا نرسل إشعارًا خارجيًا بعد ما دورة المتابعة اتغيّرت. الفحص قبل الإرسال
+        # يمنع الحالة الواضحة؛ التغيّر بين الفحص و`send_long` يبقى نافذة لا يمكن إغلاقها
+        # بمعاملة SQLite (الإرسال الخارجي مش جزءًا من المعاملة).
+        if not self._lifecycle_is_current(w):
+            log.info(
+                "الشات %s: دورة المتابعة اتغيّرت قبل إرسال %s؛ تم إلغاء الإرسال",
+                w.conversation_id, kind,
+            )
+            return False
         # OHB2-08-05 (Batch 3R): نسجّل **الحدث** في الصندوق **قبل** أي إرسال (event-first)
         # عشان مايتفقدش لو تليجرام فشل أو العملية وقعت. حالة التسليم بتتحدّث بعد المحاولة.
         event_id = self._record_event(w, title, kind, text)
@@ -889,10 +937,11 @@ class Watcher:
     async def _notify(
         self, w, conv: dict, state: str, report: str | None = None, fresh_only: bool = False
     ) -> bool:
-        """يبعت إشعار انتهاء ويسجّله. True = اتسجّل التسليم، False = اتسلّم بس التسجيل فشل.
+        """يبعت إشعار انتهاء ويسجّله. True = اتسجّل التسليم، False = اتسلّم بس التسجيل فشل/اترفض.
 
         بيرمي `TelegramError` لو الإرسال نفسه فشل (المستدعي بيتعامل معاها). أخطاء التسجيل
-        (SQLite) بتتسجّل كحالة معلّقة وترجّع False — ما بترميش، فما بتتلخبطش مع فشل الإرسال.
+        (SQLite) أو رفض الـCAS لدورة متغيّرة بيرجّعوا False — ما بترميش، فما بتتلخبطش مع
+        فشل الإرسال. `False` لا يعني أن تليجرام لم يستلم الرسالة.
         """
         title = conv.get("title") or "بدون عنوان"
         header = f"انتهى الشات: {title}\nالحالة: {state_label(state)}"
@@ -979,13 +1028,21 @@ class Watcher:
             return False
         if not marker_written:
             # الدورة القديمة انتهت أثناء الإرسال. نسجّل التسليم القديم فقط، بلا
-            # pending_delivery_state ولا marker على الدورة الجديدة.
+            # pending_delivery_state ولا marker على الدورة الجديدة. `_persist_delivery`
+            # ممكن يرفض لو ظهرت دورة أحدث؛ الرسالة نفسها اتّبعت بالفعل، لكن التسجيل
+            # ما اتمّش، فالمستدعي مايشيلش المتابعة الحالية.
             try:
-                self._persist_delivery(w, state)
+                persisted = self._persist_delivery(w, state)
             except Exception as exc:  # noqa: BLE001
                 self._on_persist_failure(w, state, exc)
                 return False
-            return True
+            if not persisted:
+                log.info(
+                    "الشات %s: الرسالة اتّبعت لكن تسجيل الإشعار اترفض لدورة أقدم؛ "
+                    "مفيش كتابة على الدورة الحالية",
+                    w.conversation_id,
+                )
+            return persisted
         self._drop_marker(w.conversation_id)
         try:
             persisted = self._persist_delivery(w, state)
@@ -1000,20 +1057,17 @@ class Watcher:
     def _persist_delivery(self, w, state: str) -> bool:
         """تسجيل تسليم حالة نهائية اتّبع فعلًا (تليجرام أكّد). بيرمي لو التسجيل فشل.
 
-        بنسجّل عبر الـ hook لو موجود (نقطة التنسيق الصريحة مع المُبلّغ)، وإلا مباشرةً في
-        القاعدة (استخدام المراقب المستقل) بشرط أن الدورة الحالية هي نفس الدورة الملتقَطة.
+        الهوية الملتقَطة (`watch_seq` + `generation`) بتتبعت للـhook، والـhook بيفرضها
+        **ذرّيًا عند كتابة `notification_state`**. مفيش فحص مسبق هنا: أي فحص قبل الـhook
+        بيسيب نافذة بينه وبين الكتابة. الـhook لازم يرجّع `True` للنجاح و`False` للرفض.
         """
         now = datetime.now(timezone.utc).isoformat()
         if self._on_owner_delivery is not None:
-            row = self._db.get_watched(w.conversation_id)
-            if (
-                row is None
-                or row.watch_seq != w.watch_seq
-                or row.generation != w.generation
-            ):
-                return False
-            self._on_owner_delivery(w.conversation_id, state, now)
-            return True
+            return bool(
+                self._on_owner_delivery(
+                    w.conversation_id, state, now, w.watch_seq, w.generation
+                )
+            )
         return self._db.record_notification_sent_if_current(
             w.conversation_id, state, now, w.watch_seq, w.generation
         )

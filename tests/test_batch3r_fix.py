@@ -88,7 +88,13 @@ class FailReconcileDb(Database):
 def wire(w: Watcher, n: Notifier) -> None:
     """يربط المراقب بالمُبلّل زي الإنتاج (نقطة تنسيق تسليم المالك)."""
     w.set_owner_delivery(
-        lambda cid, status, now: n.record_notification_sent(cid, status, now)
+        lambda cid, status, now, expected_watch_seq, expected_generation,
+        expected_transition_seq=None: (
+            n.record_notification_sent_if_current(
+                cid, status, now, expected_watch_seq, expected_generation,
+                expected_transition_seq,
+            )
+        )
     )
 
 

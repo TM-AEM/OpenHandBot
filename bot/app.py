@@ -394,8 +394,16 @@ def build_application(config: Config) -> Application:
         notifier = application.bot_data.get("notifier")
         if watcher is not None and notifier is not None:
             watcher.set_owner_delivery(
-                lambda conversation_id, status, now: notifier.record_notification_sent(
-                    conversation_id, status, now
+                lambda conversation_id, status, now, expected_watch_seq,
+                expected_generation, expected_transition_seq=None: (
+                    notifier.record_notification_sent_if_current(
+                        conversation_id,
+                        status,
+                        now,
+                        expected_watch_seq,
+                        expected_generation,
+                        expected_transition_seq,
+                    )
                 )
             )
 
