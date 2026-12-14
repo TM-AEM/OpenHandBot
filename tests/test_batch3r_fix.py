@@ -78,11 +78,11 @@ class FailReconcileDb(Database):
         self.attempts = 0
         super().__init__(path)
 
-    def reconcile_notifier_pending(self, conversation_id, now):
+    def _reconcile_notifier_pending_atomic(self, conversation_id, now):
         self.attempts += 1
         if self.attempts <= self._fails:
             raise sqlite3.OperationalError("disk I/O error")
-        return super().reconcile_notifier_pending(conversation_id, now)
+        return super()._reconcile_notifier_pending_atomic(conversation_id, now)
 
 
 def wire(w: Watcher, n: Notifier) -> None:

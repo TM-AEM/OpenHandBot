@@ -482,14 +482,11 @@ class Watcher:
         if self._is_tombstoned(item.conversation_id):
             self._db.clear_inbox_claim(item.id, claim)
             return
-        # الهوية الملتقَطة قبل أي await. `None` = المحادثة مش متابَعة وقت الالتقاط؛
-        # الـCAS يقارن الـgeneration ويرفض لو ظهرت متابعة جديدة أثناء الإرسال.
-        watch_snapshot, expected_generation = self._db.get_watch_snapshot(
-            item.conversation_id
-        )
-        expected_watch_seq = (
-            watch_snapshot.watch_seq if watch_snapshot is not None else None
-        )
+        # F4: الهوية من **وقت إنشاء الحدث**، مش من صف المتابعة الحالي وقت الاسترجاع.
+        # لو الدورة اتغيّرت قبل الاسترجاع، الـCAS يرفض الكتابة على الدورة الجديدة.
+        # `None` في generation = صف قديم/غير موثوق ⇒ الـCAS يرفض بأمان.
+        expected_watch_seq = item.origin_watch_seq
+        expected_generation = item.origin_watch_generation
         dest = item.chat_id if item.chat_id is not None else self._default_chat_id
         if self._allowed_chats is not None and dest not in self._allowed_chats:
             dest = self._default_chat_id
@@ -794,6 +791,8 @@ class Watcher:
                 w.conversation_id, title or w.title or "", kind, text,
                 self._now_iso(), event_key=key, chat_id=self._destination(w),
                 transition_status=transition_status, transition_seq=transition_seq,
+                origin_watch_seq=w.watch_seq,
+                origin_watch_generation=w.generation,
             )
             if event_id is None:
                 existing = self._db.find_inbox_by_event_key(key)
@@ -836,7 +835,8 @@ class Watcher:
         """متوافق للخلف: يسجّل حدثًا في الصندوق (event-first، `delivery_status='pending'`).
 
         المسار الأساسي بقى `_record_event`؛ دي بترجّع للسلوك الافتراضي. معزولة: أي خطأ
-        في كتابة الصندوق بيتسجّل تحذير بس ولا يكسر مسار الإشعار.
+        في كتابة الصندوق بيتسجّل تحذير بس ولا يكسر مسار الإشعار. هوية دورة المتابعة
+        غير معروفة هنا ⇒ الحدث يُعامل كصف قديم ولا يكتب `notification_state`.
         """
         try:
             self._db.add_inbox_event(

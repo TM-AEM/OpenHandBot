@@ -7338,3 +7338,200 @@ A new watch with no prior lifecycle still inserts normally.
 - `pyflakes`, `compileall`, `git diff --check`, and `tools/check_quality_gates.py` all exit 0.
 
 **Notion:** `NOTION_BLOCKED` (no token/CLI/MCP). **Git:** no commit, push, merge, PR, or deployment.
+
+## OHB2-WATCH-PENDING-EVENT-ORIGINAL-LIFECYCLE-CAS-REMEDIATION (2026-12-11)
+
+**Status:** `PARTIAL` — code, migration, regression tests, mutation control, full suite, and
+quality gates are complete. Notion update is blocked (no token/CLI/MCP). No Git mutation.
+
+**Baseline:** branch `main` · HEAD/main/origin/main
+`6bbf9fb98094494e54e9abad8bda348068cb6573` · clean worktree before edits. Per task instruction,
+no branch switch/create and no commit/push/merge/PR/deploy.
+
+**Root cause (F4):** `notification_inbox` had no lifecycle identity. Pending recovery captured
+`get_watch_snapshot()` after retrieval, so an event created under lifecycle A was validated
+against lifecycle B when B already existed, allowing B's `notification_state` to be overwritten.
+
+**Design:** Add nullable `origin_watch_seq` and `origin_watch_generation` to inbox rows. Watcher
+events persist `w.watch_seq`/`w.generation` at creation; Notifier proactive events persist
+`(None, 0)` because they are created only for unwatched conversations. Recovery uses the stored
+origin identity, never the current watch snapshot. `NULL` generation is legacy/untrusted and
+fails closed. CAS remains inside `BEGIN IMMEDIATE`; an origin lifecycle that ended with exactly
+one generation bump and no current watch may settle to prevent duplicate proactive notifications.
+A rewatch or any later generation is rejected.
+
+**Files changed:**
+- `bot/db.py`: inbox schema/migration, `InboxItem` fields, insert/select mapping, origin-aware CAS,
+  fail-closed legacy generation, and the just-ended-origin exception.
+- `bot/watcher.py`: persist origin at event creation; recover origin from the event.
+- `bot/notifier.py`: persist `(None, 0)` for proactive unwatched events; recover origin from the event.
+- `docs/NOTIFICATIONS.md`: lifecycle-origin contract, legacy fail-closed behavior, additive migration.
+- `tests/test_watcher_owner_delivery_cas.py`: 11 new regression tests (original F4 reproduction,
+  Watcher/Notifier parity, same seq/newer generation, different seq, valid current, retry,
+  cross-lifecycle events, legacy row, migration, just-ended, and B-removed rejection).
+- `.agent/PROGRESS.md`: this record.
+
+**Verification:**
+- Before-fix probe: lifecycle A event retrieved after lifecycle B existed wrote
+  `notified_status=finished` over B's `running` state.
+- After-fix probe: same scenario left `notified_status=running`, `updated_at=B-state`, and B watched.
+- New F4 file: 33 passed.
+- Pending/inbox focused matrix: 362 passed.
+- Full suite (Python 3.13.15): 4282 passed, 60 subtests passed.
+- Coverage: 13287/14988 = 88.6509%; baseline 12905/14570 = 88.5724%; ratchet PASS.
+- Mutation control (unguarded CAS): 18 failed / 15 passed.
+- `py_compile`, `pyflakes`, Bandit (`-lll -s B613`, High=0), quality gates, `git diff --check`:
+  all exit 0.
+- Python 3.11: UNVERIFIED (not installed); local results are 3.13 only, not CI.
+
+**Remaining risks:** Send-before-write race remains documented; `_notify` still intentionally
+sends an old lifecycle's final report in the documented case. Legacy rows are delivered but do
+not mutate notification state. Notion entry not appended.
+
+**Notion:** `NOTION_BLOCKED` (all Notion token variables unset). **Git:** no commit, push, merge,
+PR, or deployment. **Independent review:** not claimed.
+
+## OHB2-WATCH-NOTIFIER-PRIMARY-PATH-LIFECYCLE-CAS-REMEDIATION (2026-12-14)
+
+**Status:** `PARTIAL` — F4-01 code and regression coverage are complete and verified locally.
+Notion is blocked (no token/CLI/MCP). No Git mutation.
+
+**Baseline:** branch `main` · HEAD/main/origin/main
+`6bbf9fb98094494e54e9abad8bda348068cb6573` · six pre-existing modified unstaged files ·
+diff SHA-256 `fc8b58e863cd7984d90ffd740eb0b7bfa1f6a309694f8ea9a7ba88708ef28c60`.
+
+**F4-01 root cause:** `Notifier._process` awaited `send_long`, then wrote a durable
+`notifier_pending` marker and called `reconcile_notifier_pending`; reconciliation called
+`record_notification_sent` directly, without validating the linked inbox event's original
+`origin_watch_seq`/`origin_watch_generation` or `transition_seq`. A watch created during the
+send await could have its `notification_state` overwritten.
+
+**Correction:** extracted
+`Database._notification_state_write_is_current_nocommit(...)` and reused it in
+`record_notification_sent_if_current` and `reconcile_notifier_pending`. Reconciliation now
+reads the linked inbox event inside `BEGIN IMMEDIATE`, validates its original lifecycle and
+transition, and only then writes `notification_state`. On rejection it marks the event
+`delivered` (Telegram accepted it), clears the marker, and does not write state. A legacy
+marker without an event is treated as `(None, 0)` and checked exactly.
+
+**Files changed:** `bot/db.py` (CAS helper + guarded reconciliation), `docs/NOTIFICATIONS.md`
+(F4-01 contract, F4-02 delete/tombstone nuance, F4-04 non-transition key limitation),
+`tests/test_watcher_owner_delivery_cas.py` (7 new tests: actual `Notifier._process` race,
+legitimate proactive, Watcher producer origin, stale transition, stale watch sequence,
+stale generation, legacy marker). `.agent/PROGRESS.md` (this record).
+
+**Verification:**
+- Pre-fix actual `Notifier._process` probe: B `running/B-state` became `finished/t`; event
+  `delivered` with origin `(None, 0)`.
+- Post-fix same probe: B stayed `running/B-state`; event `delivered`; marker cleared.
+- F4 file: 40 passed.
+- Focused notifier/inbox/watcher matrix: 369 passed.
+- Full suite (Python 3.13.15): 4289 passed, 60 subtests passed.
+- Coverage: 13308/15012 = 88.6491%; required 13297; ratchet PASS.
+- Mutation negative control (old unguarded reconciliation): key regression failed; full F4
+  file 5 failed / 35 passed.
+- `py_compile`, `pyflakes`, Bandit (`-lll -s B613`, High=0), quality gates, `git diff --check`:
+  all exit 0.
+- Python 3.11: UNVERIFIED (not installed); CI: NOT RUN.
+
+**F4-02 disposition:** documented, not expanded. `delete_conversation` advances generation
+without a watch, so `generation + 1` alone is not proof; deletion supersedes pending events,
+deletes `notification_state`, and writes a tombstone in the same transaction, so it cannot
+write newer state. **F4-04 disposition:** documented as a known non-transition event-key
+duplicate/audit limitation; no unrelated key redesign.
+
+**Remaining risks:** Telegram has no idempotency key; delivery is at-least-once. On CAS
+rejection the event is marked delivered but state is not written; the next cycle can process
+the newer transition. Notion entry not appended.
+
+**Notion:** `NOTION_BLOCKED` (all `NOTION*` env names unset, no CLI/MCP). **Git:** no branch
+switch/create, stage, commit, push, merge, PR, deploy, reset, clean, or stash.
+
+## OHB2-WATCH-NOTIFIER-REJECTED-RECONCILIATION-EARLY-RETURN (2026-12-14)
+
+**Status:** `PARTIAL` — code, regression, and verification are complete; Notion is blocked.
+
+**Goal:** stop `Notifier._process` after a pre-existing `notifier_pending` marker is rejected
+by lifecycle CAS, so it cannot enter snapshot/`is_watched`/`upsert_notification_state` and
+overwrite watch B.
+
+**Baseline:** branch `main`; HEAD/main/origin/main
+`6bbf9fb98094494e54e9abad8bda348068cb6573`; six modified unstaged files; diff SHA-256
+`7f05686cf8c8cf526bf400d099b38de008e4a41f1df18ac5db1229c548aa38cb`.
+
+**Root cause:** `reconcile_notifier_pending` returned `None` both for “no marker” and
+“rejected marker”; `_process` continued after a rejection and its watched-conversation
+branch wrote the observed status via unguarded `upsert_notification_state`.
+
+**Fix:** added `NotifierReconcileOutcome(had_marker, persisted, recorded_state)` and
+`reconcile_notifier_pending_outcome()`. The outcome wrapper calls the existing
+`reconcile_notifier_pending` (preserving monkeypatch compatibility) and `_process` returns
+immediately when `pending` existed but `persisted` is false. Successful reconciliation and
+the no-marker path are unchanged; CAS transaction boundaries are unchanged.
+
+**Regression:** `test_notifier_rejected_pending_reconciliation_stops_before_watched_snapshot`
+uses actual `Notifier._process` + real SQLite, pre-existing marker + watch B
+`running/B-state`; asserts watch identity/state unchanged, no send, event delivered, marker
+cleared. Mutation control (forced continuation) fails this test with `finished != running`.
+Outcome contract test covers no marker / success / rejection.
+
+**Verification (Python 3.13.15):**
+- New regression: passed.
+- F4 file: 42 passed.
+- Focused matrix: 371 passed.
+- Full suite: 4291 passed, 60 subtests.
+- Coverage: 13319/15023 = 88.6574%; required 13307; ratchet PASS.
+- Mutation: key test 1 failed; full F4 file 2 failed / 40 passed.
+- py_compile, pyflakes, Bandit (High=0), quality gates, `git diff --check`: exit 0.
+- Python 3.11: UNVERIFIED (not installed); CI: NOT RUN.
+
+**Git:** no branch switch/create, stage, commit, push, merge, PR, deploy, reset, clean, or
+stash. Six modified unstaged files remain.
+
+**Notion:** `NOTION_BLOCKED` (no `NOTION*` env, no CLI/MCP); complete entry prepared.
+**Next:** read-only pre-commit review of the new diff; then separate branch/CI if approved.
+
+## OHB2-WATCH-NOTIFIER-OUTCOME-ATOMICITY-AND-SINGLE-OWNER-HARDENING (2026-12-14)
+
+**Status:** `PARTIAL` — M-01/M-02 implementation and verification are complete; Notion is blocked.
+
+**Baseline:** branch `main`; HEAD/main/origin/main
+`6bbf9fb98094494e54e9abad8bda348068cb6573`; six modified unstaged files; diff SHA-256
+`81e38fe5463da7270b86ffe3bfa5c9a6a8008d011e27ba4db43ae36fe0dc70cc`.
+
+**M-01:** moved marker read, linked-event/origin/transition validation, decision, state
+write, inbox delivery mark, and marker delete into one
+`_reconcile_notifier_pending_atomic()` `BEGIN IMMEDIATE` transaction. The outcome now
+reports `had_marker` from that transaction; `reconcile_notifier_pending()` remains the
+compatible `str | None` wrapper. No nested transaction; rollback retains the marker and
+propagates the exception. `_process` keeps the rejected-marker early return.
+
+**M-02:** verified one `Database` (`bot/app.py:114`), one `Notifier` (`bot/app.py:378`),
+`concurrent_updates(False)` (`bot/app.py:110`), sequential `tick`/`_process`, one SQLite
+connection, and the sole production `set_notifier_pending` caller in
+`bot/notifier.py:711`. Added construction/idempotence, sequential-tick, no-await critical
+section, and single-marker-writer regression tests. Documented that multi-process or
+multi-writer operation is unsupported and needs a snapshot-write CAS or ownership redesign.
+
+**Tests added/updated:** `tests/test_watcher_owner_delivery_cas.py` (two-connection
+transaction lock, no-pre-read guard, rollback/retry, strengthened outcome test);
+`tests/test_notifier.py` (sequential tick, no-await source guard, single writer);
+`tests/test_app.py` (one DB/Notifier/Watcher and idempotent post_init); test failure
+injection updated to the new atomic method in `test_notifier.py`/`test_batch3r_fix.py`.
+
+**Verification (Python 3.13.15):**
+- F4 file: 45 passed.
+- Focused matrix: 155 passed.
+- Full suite: 4298 passed, 60 subtests passed.
+- Coverage: 13321/15024 = 88.6648%; required 13307; ratchet PASS.
+- `py_compile`, `pyflakes`, Bandit (`-lll -s B613`, High=0), quality gates, `git diff --check`: exit 0.
+- Mutation: old pre-read outcome fails the no-pre-read guard; exact early-return removal
+  fails the F4 key test (F4 file: 1 failed / 44 passed).
+- Python 3.11: UNVERIFIED (not installed); CI: NOT RUN.
+
+**Git:** no branch switch/create, stage, commit, push, merge, PR, deploy, reset, clean, or
+stash. Existing user changes preserved.
+
+**Notion:** `NOTION_BLOCKED` (no `NOTION*` env, no CLI/MCP); complete entry prepared.
+**Next:** owner/independent review of the atomic outcome and single-owner tests; CI on a
+separate authorized step.

@@ -111,21 +111,93 @@ unwatch or re-enable does not release a stale notification.
 `record_notification_sent_if_current(...)` is the explicit owner-delivery coordination
 point: whoever successfully delivers a transition records it, so the other producer
 will not send the same transition again. The Watcher passes the captured
-`watch_seq` + `generation`; pending-event recovery also passes the captured
-`transition_seq`. The database validates these identities and writes
-`notification_state` inside one `BEGIN IMMEDIATE` transaction. A lifecycle or
-transition change during delivery therefore rejects the write instead of updating
-the newer lifecycle or a newer transition.
-The direct `record_notification_sent(...)` helper remains for backward compatibility
-and is not used by the production owner-delivery hook.
+`watch_seq` + `generation`; pending-event recovery passes the lifecycle identity
+stored on the inbox event itself, plus the captured `transition_seq`. The database
+validates these identities and writes `notification_state` inside one
+`BEGIN IMMEDIATE` transaction. A lifecycle or transition change during delivery
+therefore rejects the write instead of updating the newer lifecycle or a newer
+transition.
 
-### 2.4 Shared database ownership
+The Notifier's primary proactive path (`_process` → `set_notifier_pending` →
+`reconcile_notifier_pending`) uses the same validation. Reconciliation reads the
+linked inbox event inside its `BEGIN IMMEDIATE` transaction, uses the event's stored
+`origin_watch_seq`/`origin_watch_generation` and `transition_seq`, and only then
+writes `notification_state`. A legacy marker with no linked event is treated as
+`(None, 0)` and checked exactly; it is not allowed to write after any watch lifecycle
+exists. If validation rejects, the Telegram delivery is recorded on the inbox row
+(`delivered`) but `notification_state` is left untouched, the marker is cleared, and
+the next cycle can process the newer transition. The caller distinguishes the three
+outcomes explicitly (`had_marker`/`persisted`): no marker, successful reconciliation,
+or a marker that was rejected. `reconcile_notifier_pending_outcome()` reads the marker,
+the linked event, its origin identity, and its transition sequence, decides, writes,
+and clears the marker inside the **same** `BEGIN IMMEDIATE` transaction. Therefore
+`had_marker` is true iff the marker existed in that transaction, `persisted` is true
+iff the state write committed, and `recorded_state` is the committed state. A
+persistence exception rolls the transaction back, leaves the marker retryable, and
+propagates to the caller; it does not return an outcome. On rejection,
+`Notifier._process` stops immediately and does not enter the snapshot/`is_watched`
+branch or any `upsert_notification_state` call. This is at-least-once delivery, not
+exactly-once persistence.
 
-- One `Database` instance is created once and passed to the Watcher and the Notifier.
-  See `bot/app.py` (`_post_init`) wiring.
-- No second component opens its own connection or starts a worker.
+Pending inbox rows store `origin_watch_seq` and `origin_watch_generation` from the
+moment the event is created, not from the moment it is retrieved. Rows written before
+these columns existed have `origin_watch_generation = NULL`; they remain readable and
+deliverable, but they are treated as untrusted for notification-state persistence and
+never mutate `notification_state`. This is a deliberate fail-closed legacy behaviour,
+not a guess about their original lifecycle.
+
+A pending event from the immediately ended lifecycle may settle its delivery when no
+watch exists and the generation advanced exactly once. This is not a newer lifecycle;
+it prevents a duplicate proactive notification after the watch ends. A rewatch, a
+newer lifecycle, or any later generation still rejects the write. The `generation + 1`
+condition is not a standalone proof of absence: `delete_conversation` also advances
+the generation without a watched row. That path is safe because deletion marks pending
+events `superseded`, deletes `notification_state`, and writes a tombstone in the same
+transaction; a deleted conversation cannot accept a state write.
+
+Non-transition Watcher event keys remain `watch_seq` + `last_state` (they do not include
+`generation`). A same-watch generation bump can therefore reuse an existing event row;
+recovery still uses the stored origin and fails closed on persistence. This is a known
+duplicate/audit limitation, not a newer-state overwrite.
+
+The migration is additive: both columns are nullable, existing rows receive `NULL`,
+and older code can keep reading the table because it ignores the extra columns.
+Rolling back the code does not require dropping the columns or rewriting rows. The
+migration test opens a database with the pre-F4 inbox schema and verifies that the
+columns are added and that the legacy pending row fails closed.
+
+The direct `record_notification_sent(...)` helper remains for backward compatibility.
+The CAS paths call it only inside an already-validated `BEGIN IMMEDIATE` transaction;
+the remaining direct callers are lifecycle-removal/deletion completion paths, not the
+proactive delivery hook.
+
+### 2.4 Shared database ownership and the single-owner invariant
+
+- One `Database` instance is created once (`bot/app.py:114`) and passed to the Watcher
+  and the Notifier. No second production component opens its own SQLite connection.
+- One `Notifier` instance is created in `_post_init`; a repeated `_post_init` reuses
+  `bot_data["notifier"]` rather than creating a second one (`bot/app.py:378`).
+- The application uses `concurrent_updates(False)` (`bot/app.py:110`), and
+  `Notifier._run` awaits `tick()` and `tick()` awaits each `_process()` sequentially.
+- `Notifier._process` has no `await` between the pending-marker reconciliation and the
+  following snapshot/`is_watched`/`upsert_notification_state` path. The source-level
+  regression test `test_notifier_reconcile_to_snapshot_has_no_await` fails if an `await`
+  is inserted there.
+- The only production caller of `set_notifier_pending` is `Notifier._process`
+  (`bot/notifier.py:711`); `test_notifier_pending_has_only_one_production_writer`
+  enforces that no second production writer appears.
+- Watch lifecycle writers (`add_watched`/`remove_watched` in `outbox.py`, `watcher.py`,
+  and handlers) run on the same event loop. Attachment file workers may use OS threads,
+  but their database phases run on the owner thread; they do not write notifier markers
+  or watch lifecycle state.
 - All concurrency-sensitive writes use `BEGIN IMMEDIATE` transactions (claim lease,
-  `note_transition`, reconcile) so no two writers can interleave a read-modify-write.
+  `note_transition`, reconciliation) so no two writers can interleave a
+  read-modify-write.
+- This is a **deployment invariant**, not proof of safety under multi-process or
+  multi-writer operation. If a second process/connection is introduced, the
+  reconciliation-to-snapshot window needs an additional CAS on the snapshot write (or a
+  redesign that keeps the ownership proof). The current code does not claim multi-writer
+  safety.
 
 ### 2.5 Inbox persistence and delivery state
 

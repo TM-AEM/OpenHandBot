@@ -847,6 +847,24 @@ class NotificationState:
     discovered_status: str | None = None
 
 
+@dataclass(frozen=True)
+class NotifierReconcileOutcome:
+    """نتيجة ذرّية لتسوية `notifier_pending`، مقروءة داخل معاملة المصالحة نفسها.
+
+    `had_marker=False` ⇒ مفيش علامة في معاملة المصالحة.
+    `had_marker=True, persisted=True` ⇒ العلامة كانت موجودة و`notification_state` اتكتبت
+    وتم commit.
+    `had_marker=True, persisted=False` ⇒ العلامة كانت موجودة لكن الهوية/الحدث لم يعد
+    مصرحًا بالكتابة؛ العلامة اتمسحت والحدث اتعلّم delivered (إن كان موجودًا).
+    `recorded_state` = الحالة المكتوبة عند `persisted=True`، وإلا None.
+    أي exception قبل commit لا يُرجع outcome؛ المعاملة rollback والعلامة تبقى.
+    """
+
+    had_marker: bool
+    persisted: bool
+    recorded_state: str | None
+
+
 @dataclass
 class OutboxItem:
     id: int
@@ -1166,6 +1184,10 @@ class InboxItem:
     # (ظاهر في الصندوق العادي). وقت ISO = مؤرشف (مخفي من العادي، بيظهر في عرض الأرشيف).
     # الأرشفة **قابلة للعكس** (`archived_at` بس، مفيش أي مساس بالتسليم/العملية/القراءة).
     archived_at: str | None = None
+    # F4: هوية دورة المتابعة **وقت إنشاء الحدث**، مش وقت استرجاعه. `None` في
+    # `origin_watch_generation` = صف قديم/غير موثوق ⇒ ممنوع يكتب `notification_state`.
+    origin_watch_seq: str | None = None
+    origin_watch_generation: int | None = None
 
     @property
     def unread(self) -> bool:
@@ -1448,7 +1470,9 @@ class Database:
                 transition_seq  INTEGER,
                 claim_token     TEXT,
                 claim_at        TEXT,
-                archived_at     TEXT
+                archived_at     TEXT,
+                origin_watch_seq        TEXT,
+                origin_watch_generation INTEGER
             );
             CREATE INDEX IF NOT EXISTS idx_inbox_unread ON notification_inbox(read_at);
             CREATE INDEX IF NOT EXISTS idx_inbox_conversation
@@ -2154,6 +2178,16 @@ class Database:
         if inbox_cols and "archived_at" not in inbox_cols:
             self._conn.execute(
                 "ALTER TABLE notification_inbox ADD COLUMN archived_at TEXT"
+            )
+        # F4: هوية دورة المتابعة الأصلية للحدث. إضافي nullable: الصفوف القديمة
+        # تاخد NULL ⇒ تفشل بأمان عند محاولة كتابة `notification_state`.
+        if inbox_cols and "origin_watch_seq" not in inbox_cols:
+            self._conn.execute(
+                "ALTER TABLE notification_inbox ADD COLUMN origin_watch_seq TEXT"
+            )
+        if inbox_cols and "origin_watch_generation" not in inbox_cols:
+            self._conn.execute(
+                "ALTER TABLE notification_inbox ADD COLUMN origin_watch_generation INTEGER"
             )
         if inbox_cols:
             self._conn.execute(
@@ -8065,59 +8099,103 @@ class Database:
             updated_at=now, _commit=_commit,
         )
 
+    def _notification_state_write_is_current_nocommit(
+        self,
+        conn,
+        conversation_id: str,
+        expected_watch_seq: str | None,
+        expected_generation: int | None,
+        expected_transition_seq: int | None,
+    ) -> bool:
+        """هل هوية الحدث تسمح بكتابة `notification_state`؟ (داخل معاملة المستدعي).
+
+        الفحص لا يبدأ/ينهي معاملة؛ المستدعي هو المسؤول عن `BEGIN IMMEDIATE` وعن
+        الـcommit/rollback. `expected_generation=None` = صف قديم/غير موثوق ⇒ رفض.
+        """
+        if expected_generation is None:
+            return False
+        if expected_watch_seq is None:
+            watched_row = conn.execute(
+                "SELECT 1 FROM watched WHERE conversation_id=?",
+                (conversation_id,),
+            ).fetchone()
+            gen_row = conn.execute(
+                "SELECT generation FROM watch_lifecycles WHERE conversation_id=?",
+                (conversation_id,),
+            ).fetchone()
+            current_generation = int(gen_row["generation"]) if gen_row else 0
+            if watched_row is not None or current_generation != int(expected_generation):
+                return False
+        elif not self._watch_current_nocommit(
+            conn, conversation_id, expected_watch_seq, expected_generation
+        ):
+            watched_row = conn.execute(
+                "SELECT 1 FROM watched WHERE conversation_id=?",
+                (conversation_id,),
+            ).fetchone()
+            gen_row = conn.execute(
+                "SELECT generation FROM watch_lifecycles WHERE conversation_id=?",
+                (conversation_id,),
+            ).fetchone()
+            current_generation = int(gen_row["generation"]) if gen_row else 0
+            if (
+                watched_row is not None
+                or current_generation != int(expected_generation) + 1
+            ):
+                return False
+        if expected_transition_seq is not None:
+            row = conn.execute(
+                "SELECT transition_seq FROM notification_state "
+                "WHERE conversation_id=?",
+                (conversation_id,),
+            ).fetchone()
+            current_seq = (
+                int(row["transition_seq"])
+                if row is not None and row["transition_seq"] is not None
+                else None
+            )
+            if current_seq != expected_transition_seq:
+                return False
+        return True
+
     def record_notification_sent_if_current(
         self,
         conversation_id: str,
         status: str,
         now: str,
         expected_watch_seq: str | None,
-        expected_generation: int,
+        expected_generation: int | None,
         expected_transition_seq: int | None = None,
     ) -> bool:
         """CAS: يسجّل التسليم فقط لو هوية الحدث ما زالت مطابقة.
 
         `expected_watch_seq=None` معناها أن التسليم يخص محادثة **غير متابَعة** وقت
         الالتقاط (مسار استرجاع حدث معلّق)؛ في الحالة دي نرفض لو ظهر صف متابعة جديد،
-        ونقارن الـgeneration فقط. `expected_transition_seq` (اختياري) بيقفل سباق
-        استرجاع حدث معلّق: لو ظهر انتقال أحدث بين قراءة الحدث والكتابة، نرفض بدل ما
-        ندوس على `notification_state` الجديدة. كل الفحص والكتابة داخل `BEGIN IMMEDIATE`
-        واحدة.
+        ونقارن الـgeneration فقط. `expected_generation=None` معناها صف حدث قديم/غير
+        موثوق ⇒ نرفض قبل فتح أي معاملة (fail-closed). `expected_transition_seq` (اختياري)
+        بيقفل سباق استرجاع حدث معلّق: لو ظهر انتقال أحدث بين قراءة الحدث والكتابة، نرفض
+        بدل ما ندوس على `notification_state` الجديدة. كل الفحص والكتابة داخل
+        `BEGIN IMMEDIATE` واحدة.
+
+        استثناء محكوم: لو الدورة الأصلية **انتهت للتو** (مفيش `watched` حاليًا،
+        والـgeneration زاد مرة واحدة بس)، بنسمح بتسوية تسليمها. ده مش دورة أحدث؛
+        بيمنع ازدواج المُبلّل بعد انتهاء المتابعة. أي rewatch/دورة أحدث بتخلي
+        `watched` موجودًا أو الـgeneration أكبر من +1 ⇒ رفض.
         """
+        if expected_generation is None:
+            return False
         conn = self._conn
         conn.execute("BEGIN IMMEDIATE")
         try:
-            if expected_watch_seq is None:
-                watched_row = conn.execute(
-                    "SELECT 1 FROM watched WHERE conversation_id=?",
-                    (conversation_id,),
-                ).fetchone()
-                gen_row = conn.execute(
-                    "SELECT generation FROM watch_lifecycles WHERE conversation_id=?",
-                    (conversation_id,),
-                ).fetchone()
-                current_generation = int(gen_row["generation"]) if gen_row else 0
-                if watched_row is not None or current_generation != int(expected_generation):
-                    conn.rollback()
-                    return False
-            elif not self._watch_current_nocommit(
-                conn, conversation_id, expected_watch_seq, expected_generation
+            if not self._notification_state_write_is_current_nocommit(
+                conn,
+                conversation_id,
+                expected_watch_seq,
+                expected_generation,
+                expected_transition_seq,
             ):
                 conn.rollback()
                 return False
-            if expected_transition_seq is not None:
-                row = conn.execute(
-                    "SELECT transition_seq FROM notification_state "
-                    "WHERE conversation_id=?",
-                    (conversation_id,),
-                ).fetchone()
-                current_seq = (
-                    int(row["transition_seq"])
-                    if row is not None and row["transition_seq"] is not None
-                    else None
-                )
-                if current_seq != expected_transition_seq:
-                    conn.rollback()
-                    return False
             self.record_notification_sent(
                 conversation_id, status, now, _commit=False
             )
@@ -8194,13 +8272,27 @@ class Database:
         )
         self._conn.commit()
 
-    def reconcile_notifier_pending(self, conversation_id: str, now: str) -> str | None:
-        """يسوّي علامة التسليم المعلّق **الدائمة** في معاملة واحدة ذرّية.
+    def _reconcile_notifier_pending_atomic(
+        self, conversation_id: str, now: str
+    ) -> NotifierReconcileOutcome:
+        """يسوّي علامة التسليم المعلّق ويصف نتيجتها داخل معاملة واحدة.
 
-        يسجّل الحالة اللي **اتّبعت فعلًا** (`notification_state.notified_status`) ويمسح
-        العلامة في نفس المعاملة (`BEGIN IMMEDIATE`): إما ينجحوا مع بعض أو يفشلوا مع بعض.
-        لو التسجيل فشل، العلامة تفضل ⇒ إعادة محاولة آمنة (مفيش فقد دليل، ومفيش إرسال
-        تاني). بيرجّع الحالة اللي اتسجّلت، أو None لو مفيش علامة. **ما بيعملش أي إرسال.**
+        يبدأ `BEGIN IMMEDIATE` قبل قراءة العلامة، ثم يقرأ العلامة والحدث المرتبط
+        والهوية والانتقال، ويقرر، ويكتب النتيجة، ويمسح العلامة، ويُثبّت كل ذلك بـcommit
+        واحد. لا يوجد nested transaction، ولا يمكن لعلامة أن تظهر بين فحص الوجود
+        والمصالحة لأن الفحص والمصالحة في المعاملة نفسها.
+
+        `had_marker` = كانت هناك علامة وقت المعاملة.
+        `persisted` = العلامة كانت موجودة وكُتبت `notification_state` وتم commit.
+        `recorded_state` = الحالة المكتوبة عند `persisted=True`، وإلا None.
+        أي استثناء قبل commit ⇒ rollback، والعلامة تبقى، ولا يُرجع outcome.
+
+        F4-01: التسوية لا تكتب `notification_state` إلا لو حدث الصندوق المرتبط بالعلامة
+        ما زال يحمل هوية دورته الأصلية (`origin_watch_seq`/`origin_watch_generation`)
+        و`transition_seq` المطابق. العلامة القديمة غير المرتبطة بحدث تُعامل كأصل
+        `(None, 0)` وتُفحص بنفس الـCAS. عند الرفض: يُعلَّم الحدث `delivered` فقط إن
+        كان موجودًا (تليجرام قبل الرسالة فعلًا)، وتُمسح العلامة، ولا تُكتب
+        `notification_state` الجديدة. ده يفصل تسليم تليجرام عن نجاح التسجيل المحلي.
 
         OHB2-08-05 (Batch 3R): لو العلامة مربوطة بحدث صندوق (`event_id`)، بنعلّمه
         `delivered` **في نفس المعاملة** — فالتسليم الناجح والحدث المتين يتحوّلوا لـ delivered
@@ -8210,17 +8302,73 @@ class Database:
         conn.execute("BEGIN IMMEDIATE")
         try:
             row = conn.execute(
-                "SELECT state, event_id FROM notifier_pending "
+                "SELECT state, event_id, transition_seq FROM notifier_pending "
                 "WHERE conversation_id=?",
                 (conversation_id,),
             ).fetchone()
             if row is None:
                 conn.commit()
-                return None
+                return NotifierReconcileOutcome(
+                    had_marker=False, persisted=False, recorded_state=None
+                )
             state = row["state"]
             event_id = row["event_id"]
-            self.record_notification_sent(conversation_id, state, now, _commit=False)
+            marker_seq = row["transition_seq"]
+            expected_watch_seq: str | None = None
+            expected_generation: int | None = 0
+            expected_transition_seq = marker_seq
+            event_row = None
+            authorized = False
             if event_id is not None:
+                event_row = conn.execute(
+                    "SELECT origin_watch_seq, origin_watch_generation, transition_seq "
+                    "FROM notification_inbox WHERE id=?",
+                    (int(event_id),),
+                ).fetchone()
+                if event_row is not None:
+                    expected_watch_seq = event_row["origin_watch_seq"]
+                    expected_generation = event_row["origin_watch_generation"]
+                    event_seq = event_row["transition_seq"]
+                    if (
+                        marker_seq is not None
+                        and event_seq is not None
+                        and int(marker_seq) != int(event_seq)
+                    ):
+                        authorized = False
+                    else:
+                        expected_transition_seq = (
+                            event_seq if event_seq is not None else marker_seq
+                        )
+                        authorized = self._notification_state_write_is_current_nocommit(
+                            conn,
+                            conversation_id,
+                            expected_watch_seq,
+                            expected_generation,
+                            expected_transition_seq,
+                        )
+            else:
+                # علامة قديمة/غير مرتبطة بحدث: المنتج الوحيد لها هو المُبلّل الاستباقي
+                # لمحادثة غير متابَعة ⇒ الأصل المعلوم هو (None, 0)، ويُفحص بدقة.
+                authorized = self._notification_state_write_is_current_nocommit(
+                    conn,
+                    conversation_id,
+                    expected_watch_seq,
+                    expected_generation,
+                    expected_transition_seq,
+                )
+            if authorized:
+                self.record_notification_sent(
+                    conversation_id, state, now, _commit=False
+                )
+            elif event_id is not None:
+                log.warning(
+                    "رفض تسوية إشعار %s: هوية الحدث %s/انتقاله لم تعد مطابقة",
+                    conversation_id,
+                    int(event_id),
+                )
+            if event_id is not None and event_row is not None:
+                # التسليم الخارجي حصل فعلًا؛ نسجّله كـdelivered حتى لو رُفضت كتابة
+                # الحالة المحلية. لا نلمس `notification_state` في حالة الرفض.
                 self.mark_inbox_delivered(int(event_id), now, _commit=False)
             # OHB2-08-05 (Batch 3R-FIX2): `transition_seq` بقى **عصر اكتشاف** بيتثبّت عند
             # الاكتشاف (في `note_transition`)، مش عند التسليم. فالتسوية **ما بتلمسوش** —
@@ -8229,10 +8377,38 @@ class Database:
                 "DELETE FROM notifier_pending WHERE conversation_id=?", (conversation_id,)
             )
             conn.commit()
-            return state
+            return NotifierReconcileOutcome(
+                had_marker=True,
+                persisted=authorized,
+                recorded_state=state if authorized else None,
+            )
         except Exception:
             conn.rollback()
             raise
+
+    def reconcile_notifier_pending(self, conversation_id: str, now: str) -> str | None:
+        """واجهة متوافقة: ترجع الحالة المسجّلة أو None، دون كشف تفاصيل النتيجة.
+
+        تستخدم نفس المعاملة الذرّية التي تستخدمها `reconcile_notifier_pending_outcome()`؛
+        الفرق أن هذه الواجهة تحافظ على العقد القديم `str | None`.
+        """
+        outcome = self._reconcile_notifier_pending_atomic(conversation_id, now)
+        return outcome.recorded_state
+
+    def reconcile_notifier_pending_outcome(
+        self, conversation_id: str, now: str
+    ) -> NotifierReconcileOutcome:
+        """نتيجة صريحة وذرّية للمسار الإنتاجي.
+
+        قراءة وجود العلامة، وقراءة الحدث/الهوية/الانتقال، والقرار، والكتابة، ومسح
+        العلامة كلها داخل `BEGIN IMMEDIATE` واحدة. لذلك:
+        - لا marker ⇒ `had_marker=False, persisted=False, recorded_state=None`.
+        - marker ونجحت المصالحة ⇒ `had_marker=True, persisted=True, recorded_state=state`.
+        - marker ورُفضت الهوية ⇒ `had_marker=True, persisted=False, recorded_state=None`.
+        - فشل persistence/exception ⇒ rollback وانتشار الاستثناء؛ لا outcome، والعلامة
+          تبقى قابلة لإعادة المحاولة.
+        """
+        return self._reconcile_notifier_pending_atomic(conversation_id, now)
 
     # -------------------------------------- retry-after deadlines (OHB2-08-02R)
     def set_retry_not_before(self, conversation_id: str, not_before_iso: str) -> None:
@@ -8345,6 +8521,8 @@ class Database:
         chat_id: int | None = None,
         transition_status: str | None = None,
         transition_seq: int | None = None,
+        origin_watch_seq: str | None = None,
+        origin_watch_generation: int | None = None,
     ) -> int | None:
         """يسجّل حدث إشعار **دائم** (delivery_status='pending') ويرجّع المعرّف.
 
@@ -8359,12 +8537,18 @@ class Database:
         `transition_seq` = **هوية** الانتقال الدائمة (عصر الاكتشاف). لو فيه صف انتقال معلّق
         بنفس (المحادثة، `transition_seq`)، القيد الموحّد بيرفض الصف الجديد وبنرجّع `None`
         (مفيش ازدواج لنفس الانتقال). انتقال مختلف لنفس الحالة ليه رقم مختلف ⇒ صف منفصل.
+
+        `origin_watch_seq`/`origin_watch_generation` = هوية دورة المتابعة **وقت إنشاء
+        الحدث**. لازم تتمرّر من كل منتج إنتاجي؛ `origin_watch_generation=None` معناها
+        صف قديم/غير موثوق، وممنوع يكتب `notification_state` لاحقًا.
         """
         return self._insert_inbox(
             conversation_id, title, kind, message, now,
             event_key=event_key, chat_id=chat_id,
             delivery_status=INBOX_DELIVERY_PENDING, delivered_at=None,
             transition_status=transition_status, transition_seq=transition_seq,
+            origin_watch_seq=origin_watch_seq,
+            origin_watch_generation=origin_watch_generation,
         )
 
     def add_inbox_item(
@@ -8403,6 +8587,8 @@ class Database:
         delivered_at: str | None,
         transition_status: str | None = None,
         transition_seq: int | None = None,
+        origin_watch_seq: str | None = None,
+        origin_watch_generation: int | None = None,
     ) -> int | None:
         text = message or ""
         if len(text) > INBOX_MAX_MESSAGE_CHARS:
@@ -8419,11 +8605,13 @@ class Database:
                 "INSERT INTO notification_inbox"
                 "(conversation_id, title, kind, message, created_at, read_at, event_key, "
                 " delivery_status, delivery_attempts, delivered_at, chat_id, "
-                " transition_status, transition_seq) "
-                "VALUES(?, ?, ?, ?, ?, NULL, ?, ?, 0, ?, ?, ?, ?) "
+                " transition_status, transition_seq, origin_watch_seq, "
+                " origin_watch_generation) "
+                "VALUES(?, ?, ?, ?, ?, NULL, ?, ?, 0, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(event_key) WHERE event_key IS NOT NULL DO NOTHING",
                 (conversation_id, title or "", kind or "", text, now, event_key,
-                 delivery_status, delivered_at, chat_id, transition_status, transition_seq),
+                 delivery_status, delivered_at, chat_id, transition_status, transition_seq,
+                 origin_watch_seq, origin_watch_generation),
             )
             if cur.rowcount == 0:
                 # نفس الحدث اتسجّل قبل كده (نفس event_key) ⇒ مفيش صف جديد.
@@ -8555,7 +8743,7 @@ class Database:
         "id, conversation_id, title, kind, message, created_at, read_at, event_key, "
         "delivery_status, delivery_attempts, last_attempt_at, delivered_at, last_error, "
         "next_retry_at, chat_id, transition_status, transition_seq, claim_token, claim_at, "
-        "archived_at"
+        "archived_at, origin_watch_seq, origin_watch_generation"
     )
 
     @staticmethod
@@ -8566,7 +8754,7 @@ class Database:
             r["delivery_status"], r["delivery_attempts"], r["last_attempt_at"],
             r["delivered_at"], r["last_error"], r["next_retry_at"], r["chat_id"],
             r["transition_status"], r["transition_seq"], r["claim_token"], r["claim_at"],
-            r["archived_at"],
+            r["archived_at"], r["origin_watch_seq"], r["origin_watch_generation"],
         )
 
     @staticmethod

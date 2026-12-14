@@ -1,8 +1,11 @@
 """NTF-05: اختبارات المُبلّغ العام (اللقطات، الخط الأساس، الانتقالات، sandbox_error،
 التعطيل، الازدواج مع المراقب، إعادة المحاولة، الترقيم، الأخطاء المؤقتة)."""
 import asyncio
+import inspect
+import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 from telegram.error import RetryAfter, TelegramError
@@ -668,7 +671,7 @@ def test_notifier_reconcile_failure_retains_marker_then_recovers(tmp_path):
     n, db, bot = make_notifier(tmp_path, one_page([conv("c1", "finished")]))
     seed(db, "c1", "running")
     db.set_notifier_pending("c1", "finished", "t")  # علامة معلّقة (تسجيل فشل سابقًا)
-    real = db.reconcile_notifier_pending
+    real = db._reconcile_notifier_pending_atomic
     state = {"fail": True}
 
     def flaky(cid, now):
@@ -676,7 +679,7 @@ def test_notifier_reconcile_failure_retains_marker_then_recovers(tmp_path):
             raise sqlite3.OperationalError("disk I/O error (reconcile)")
         return real(cid, now)
 
-    db.reconcile_notifier_pending = flaky
+    db._reconcile_notifier_pending_atomic = flaky
 
     asyncio.run(n.tick())  # الاسترجاع فشل ⇒ مفيش إرسال، والعلامة باقية
     assert bot.sent == []
@@ -1150,3 +1153,45 @@ def test_inbox_records_distinct_events_for_recurring_status(tmp_path):
     assert db.count_inbox() == 2
     assert all(it.delivery_status == "delivered" for it in db.list_inbox())
     db.close()
+
+
+# ------------------------------------------------ M-02 single-owner invariants
+def test_tick_processes_conversations_sequentially(tmp_path):
+    """The production tick loop awaits _process per conversation; no overlap."""
+    n, db, _bot = make_notifier(
+        tmp_path, one_page([conv("c1", "running"), conv("c2", "running")])
+    )
+    active = {"n": 0, "max": 0}
+    started = []
+
+    async def fake_process(conv_dict, first_run, enabled, now):
+        active["n"] += 1
+        active["max"] = max(active["max"], active["n"])
+        started.append(conv_dict["id"])
+        await asyncio.sleep(0)
+        active["n"] -= 1
+
+    n._process = fake_process
+    asyncio.run(n.tick())
+    assert started == ["c1", "c2"]
+    assert active["max"] == 1
+    db.close()
+
+
+def test_notifier_reconcile_to_snapshot_has_no_await():
+    """The reconcile-to-snapshot critical section must remain synchronous."""
+    source = inspect.getsource(Notifier._process)
+    start = source.index("outcome = self._db.reconcile_notifier_pending_outcome")
+    end = source.index("snap = self._db.get_notification_state")
+    assert "await " not in source[start:end]
+
+
+def test_notifier_pending_has_only_one_production_writer():
+    """A new production marker writer would violate the documented single owner."""
+    root = Path(__file__).resolve().parents[1] / "bot"
+    writers = sorted(
+        str(path.relative_to(root.parent))
+        for path in root.rglob("*.py")
+        if re.search(r"\.set_notifier_pending\(", path.read_text(encoding="utf-8"))
+    )
+    assert writers == ["bot/notifier.py"]

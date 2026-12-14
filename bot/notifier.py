@@ -153,13 +153,14 @@ class Notifier:
         status: str,
         now: str,
         expected_watch_seq: str | None,
-        expected_generation: int,
+        expected_generation: int | None,
         expected_transition_seq: int | None = None,
     ) -> bool:
         """CAS للـowner-delivery: يرفض كتابة إشعار يخص دورة متابعة تغيّرت.
 
         بيُستخدم من hook المراقب في الإنتاج. `expected_watch_seq=None` لمحادثة غير
-        متابَعة وقت التقاط الهوية (استرجاع حدث معلّق). `expected_transition_seq` يقفل
+        متابَعة وقت التقاط الهوية (استرجاع حدث معلّق). `expected_generation=None` لصف
+        حدث قديم/غير موثوق ⇒ رفض فوري (fail-closed). `expected_transition_seq` يقفل
         سباق وصول انتقال أحدث قبل الكتابة. `False` = الهوية اتغيّرت/اختفت أثناء الإرسال
         فمافيش كتابة على `notification_state` الجديدة؛ `True` = التسجيل نجح.
         """
@@ -183,7 +184,14 @@ class Notifier:
         return f"{conversation_id}|{INBOX_KIND_PROACTIVE}|{seq}"
 
     def _record_inbox_event(
-        self, conv: dict, conversation_id: str, status: str, seq: int
+        self,
+        conv: dict,
+        conversation_id: str,
+        status: str,
+        seq: int,
+        *,
+        origin_watch_seq: str | None = None,
+        origin_watch_generation: int | None = None,
     ) -> int | None:
         """يسجّل **الحدث** الاستباقي في الصندوق (delivery_status='pending') ويرجّع معرّفه.
 
@@ -194,6 +202,10 @@ class Notifier:
         (والـ `transition_status=status` وصفية بس). لو المراقب سجّل صفًا معلّقًا لنفس الانتقال
         (نفس الرقم)، القيد الموحّد يرفض صفنا ونرجّع معرّف **نفس** الصف (عشان التسليم يعلّمه،
         مش يسجّل حدثًا منافسًا). انتقال مختلف بنفس الحالة ليه رقم مختلف ⇒ صف منفصل.
+
+        `origin_watch_*` = هوية دورة المتابعة وقت إنشاء الحدث. المُبلّل الإنتاجي بينشئ
+        الأحداث الاستباقية للمحادثات **غير المتابَعة** فقط ⇒ `(None, 0)`. أي caller قديم
+        مايمرّرش الهوية ⇒ `(None, None)` ويفشل بأمان عند محاولة الكتابة.
         """
         try:
             title = conv.get("title") or "محادثة بدون عنوان"
@@ -203,6 +215,8 @@ class Notifier:
                 conversation_id, title, INBOX_KIND_PROACTIVE, message,
                 self._clock().isoformat(), event_key=key, chat_id=self._chat_id,
                 transition_status=status, transition_seq=seq,
+                origin_watch_seq=origin_watch_seq,
+                origin_watch_generation=origin_watch_generation,
             )
             if event_id is None:
                 # `event_id=None` يعني إما (أ) نفس الـ event_key مسجّل قبل كده (إعادة
@@ -223,7 +237,8 @@ class Notifier:
         """متوافق للخلف: يسجّل حدثًا استباقيًا (delivery_status='pending').
 
         بيُستخدم عصر الانتقال الحالي (من `note_transition`) عشان الهوية تفضل متسقة مع
-        المسار الأساسي. معزول: أي خطأ بيتسجّل تحذير بس.
+        المسار الأساسي. معزول: أي خطأ بيتسجّل تحذير بس. هوية دورة المتابعة غير معروفة
+        هنا ⇒ الحدث يُعامل كصف قديم ولا يكتب `notification_state`.
         """
         seq = self._db.note_transition(conversation_id, status, terminal=True, now=self._clock().isoformat())
         self._record_inbox_event(conv, conversation_id, status, seq)
@@ -464,14 +479,11 @@ class Notifier:
         cutoff = (self._clock() - _CLAIM_LEASE).isoformat()
         if not self._db.claim_pending_inbox(item.id, claim, now, cutoff=cutoff):
             return  # عامل تاني حجزه/سلّمه لحظة كده ⇒ ما نرسلش
-        # الهوية الملتقَطة قبل الإرسال. `None` = المحادثة مش متابَعة وقت الالتقاط؛
-        # الـCAS يقارن الـgeneration ويرفض لو ظهرت/اتغيّرت متابعة أثناء الإرسال.
-        watch_snapshot, expected_generation = self._db.get_watch_snapshot(
-            item.conversation_id
-        )
-        expected_watch_seq = (
-            watch_snapshot.watch_seq if watch_snapshot is not None else None
-        )
+        # F4: الهوية من **وقت إنشاء الحدث**، مش من صف المتابعة الحالي وقت الاسترجاع.
+        # لو الدورة اتغيّرت قبل الاسترجاع، الـCAS يرفض الكتابة على الدورة الجديدة.
+        # `None` في generation = صف قديم/غير موثوق ⇒ الـCAS يرفض بأمان.
+        expected_watch_seq = item.origin_watch_seq
+        expected_generation = item.origin_watch_generation
         dest = item.chat_id if item.chat_id is not None else self._chat_id
         if self._allowed_chats is not None and dest not in self._allowed_chats:
             dest = self._chat_id
@@ -543,15 +555,24 @@ class Notifier:
         # أو استرجاع بعد إعادة تشغيل): نسوّيه (نسجّل الحالة اللي اتّبعت فعلًا ونمسح
         # العلامة) **قبل** أي قرار إرسال. لو التسجيل لسه فاشل، نستنى الدورة الجاية —
         # ما نرسلش تاني. ده اللي بيمنع الإرسال الأعمى بعد restart.
+        #
+        # M-02: من هنا حتى snapshot أدناه **ما ينفعش** يتضاف `await`. البنية المدعومة
+        # فيها Notifier واحد على event loop واحد؛ الفصل ده هو اللي يضمن ألا ينشئ كاتب
+        # watch جديد بين المصالحة والكتابة. أي multi-writer يحتاج CAS إضافي على snapshot.
         pending = self._db.get_notifier_pending(cid)
         if pending is not None:
             try:
-                self._db.reconcile_notifier_pending(cid, now)
+                outcome = self._db.reconcile_notifier_pending_outcome(cid, now)
             except Exception as exc:  # noqa: BLE001
                 log.warning(
                     "تعذّر تسجيل إشعار المحادثة %s المعلّق (%s)، هنعيد المحاولة في الدورة الجاية",
                     cid, type(exc).__name__,
                 )
+                return
+            if not outcome.persisted:
+                # العلامة كانت موجودة عند بداية الدورة، لكن التسوية لم تسجّل الحالة:
+                # إما رفضت الهوية/الحدث، أو اختفت العلامة قبل المعاملة. الحالتان آمنتان
+                # للتوقف؛ لا نكمل إلى snapshot/watch حتى لا نكتب فوق دورة أحدث.
                 return
 
         # OHB2-08-02R: موعد إعادة المحاولة **الدائم** للمحادثة دي بعد RetryAfter. لو لسه
@@ -612,7 +633,11 @@ class Notifier:
 
         # حدث أولًا (event-first): نسجّل الحدث قبل أي إرسال عشان مايتفقدش لو تليجرام فشل.
         # الهوية = رقم عصر الانتقال (`seq`)، والوصف = `status`.
-        event_id = self._record_inbox_event(conv, cid, status, seq)
+        event_id = self._record_inbox_event(
+            conv, cid, status, seq,
+            origin_watch_seq=None,
+            origin_watch_generation=0,
+        )
 
         # OHB2-08-05 (Batch 3R-FIX2): لو `_record_inbox_event` رجّعت None، فيه صف انتقال
         # معلّق **مشترك** بنفس الهوية (نفس عصر الانتقال) سجّله العامل التاني. ساعتها إحنا

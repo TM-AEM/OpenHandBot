@@ -404,3 +404,29 @@ def test_post_init_command_registration_failure_is_non_fatal(tmp_path, monkeypat
 
     asyncio.run(lifecycle())  # مايرميش رغم فشل التسجيل
     assert app.bot_data.get("watcher") is not None
+
+
+def test_single_owner_construction_and_idempotent_post_init(tmp_path, monkeypatch):
+    """M-02: production builds one DB/Notifier/Watcher and sequential updates."""
+    monkeypatch.setattr("bot.outbox.OutboxWorker.start", lambda self: None)
+    monkeypatch.setattr("bot.outbox.CreationWorker.start", lambda self: None)
+    monkeypatch.setattr("bot.watcher.Watcher.start", lambda self: None)
+    monkeypatch.setattr("bot.notifier.Notifier.start", lambda self: None)
+
+    app = build_application(make_config(tmp_path))
+    db = app.bot_data["db"]
+    assert isinstance(db, Database)
+    assert app.concurrent_updates == 1
+
+    async def lifecycle():
+        await app.post_init(app)
+        notifier = app.bot_data["notifier"]
+        watcher = app.bot_data["watcher"]
+        assert notifier._db is db
+        assert watcher._db is db
+        await app.post_init(app)
+        assert app.bot_data["notifier"] is notifier
+        assert app.bot_data["watcher"] is watcher
+        await app.post_shutdown(app)
+
+    asyncio.run(lifecycle())
