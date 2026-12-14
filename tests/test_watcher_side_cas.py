@@ -257,3 +257,19 @@ def test_owner_delivery_is_not_recorded_on_stale_generation(tmp_path):
 
     assert watcher._persist_delivery(stale, "finished") is False
     assert calls == []
+
+
+def test_pending_delivery_is_not_cleared_on_stale_generation(tmp_path):
+    db = Database(str(tmp_path / "pending.sqlite3"))
+    db.add_watched(CID, "chat", chat_id=CHAT)
+    db.set_pending_delivery(CID, "finished")
+    stale = db.get_watched(CID)
+    assert stale is not None
+    db.add_watched(CID, "chat", new_lifecycle=False)
+
+    watcher = Watcher(_Client(), db, _Bot(), chat_id=CHAT)
+
+    assert watcher._clear_pending_delivery(stale) is False
+    current = db.get_watched(CID)
+    assert current is not None
+    assert current.pending_delivery_state == "finished"
