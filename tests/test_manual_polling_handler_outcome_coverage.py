@@ -169,7 +169,7 @@ def test_list_files_upstream_error_records_ambiguous(tmp_path):
 
 def test_send_reply_txt_transient_upstream_propagates(tmp_path):
     """OHB2-WP-03 (DEF-004): فشل قراءة آخر تبادل التشغيلي في `send_reply_txt` بينتشر
-    (`OperationalApiFailure`) زي copy/full — كان بيتسجّل `partial_or_unknown` (أقل دقة)."""
+    (`OperationalApiFailure`) زي full/txt — كان بيتسجّل `partial_or_unknown` (أقل دقة)."""
     client = ExchangeClient({"id": "c1", "title": "شات"}, exchange_error=ApiError("timeout"))
     update, ctx = _cb(tmp_path, client, "txt:c1", 9402)
     with pytest.raises(OperationalApiFailure):
@@ -299,7 +299,7 @@ def test_handle_text_expired_state_records_ignored(tmp_path):
 # ============================================================================
 # العيب المؤكّد: show_status كان بيسجّل نتيجة **بس** على مسارات الفشل/الرفض،
 # والمسار الناجح (العرض اتحقق) كان بيرجع **بلا أي نتيجة** ⇒ غير مؤهّل (fail-closed) ⇒ حجب
-# الحدّ من غير سبب، على عكس كل مسارات العرض التانية (open_conversation/copy_reply/…).
+# الحدّ من غير سبب، على عكس كل مسارات العرض التانية (open_conversation/full_reply/…).
 def test_show_status_success_records_ignored(tmp_path):
     ctx = _ctx_with(
         tmp_path,

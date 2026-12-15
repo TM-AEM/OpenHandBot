@@ -14,7 +14,6 @@ from bot import callback_refs
 from bot.db import Database
 from tests.cb_refs import (
     DEFAULT_TELEGRAM_ID,
-    copy_payload,
     full_payload,
     issue_ref,
     txt_payload,
@@ -62,33 +61,19 @@ def test_issue_ref_token_is_single_use(tmp_path):
 def test_issue_ref_enforces_scope_and_owner(tmp_path):
     db = _db(tmp_path)
     try:
-        token = issue_ref(db, "copy", CID, now=1000.0)
+        token = issue_ref(db, "txt", CID, now=1000.0)
         with db._conn:
             assert db.consume_callback_ref_nocommit(
                 token, telegram_id=DEFAULT_TELEGRAM_ID, action_scope="full", now=1001.0
             ) == (None, callback_refs.SCOPE)
         with db._conn:
             assert db.consume_callback_ref_nocommit(
-                token, telegram_id=7, action_scope="copy", now=1001.0
+                token, telegram_id=7, action_scope="txt", now=1001.0
             ) == (None, callback_refs.OWNER)
         assert db.lookup_callback_ref(token)["consumed_at"] is None
     finally:
         db.close()
 
-
-def test_copy_payload_binds_copy_scope_and_owner(tmp_path):
-    db = _db(tmp_path)
-    try:
-        payload = copy_payload(db, CID, 77)
-        prefix, token = payload.split(":", 1)
-        assert prefix == "copy"
-        assert len(payload.encode()) <= 64
-        row = db.lookup_callback_ref(token)
-        assert row["conversation_id"] == CID
-        assert row["telegram_id"] == 77
-        assert row["action_scope"] == "copy"
-    finally:
-        db.close()
 
 
 def test_full_payload_binds_full_scope_and_owner(tmp_path):
@@ -157,3 +142,13 @@ def test_helper_is_test_only():
     for path in (root / "bot").rglob("*.py"):
         source = path.read_text(encoding="utf-8")
         assert "cb_refs" not in source, path
+
+
+def test_copy_scope_is_removed(tmp_path):
+    db = _db(tmp_path)
+    try:
+        assert "copy" not in callback_refs.KNOWN_SCOPES
+        with pytest.raises(ValueError):
+            issue_ref(db, "copy", CID)
+    finally:
+        db.close()

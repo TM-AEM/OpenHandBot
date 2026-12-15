@@ -58,8 +58,7 @@ def test_review_callback_is_not_registered(tmp_path):
     assert not hasattr(__import__("bot.handlers", fromlist=["review_action"]), "review_action")
 
 
-def test_copy_and_full_patterns_registered_without_clash(tmp_path):
-    # TASK 55 (المرحلة B): نمطا copy:/full: متسجّلين، وما بيتعارضوش مع files:.
+def test_copy_callback_is_not_registered_and_full_still_is(tmp_path):
     app = build_application(make_config(tmp_path))
     patterns = [
         h.pattern.pattern
@@ -67,12 +66,14 @@ def test_copy_and_full_patterns_registered_without_clash(tmp_path):
         for h in group
         if isinstance(h, CallbackQueryHandler) and h.pattern
     ]
-    assert "^copy:" in patterns and "^full:" in patterns
-    copy_full = [p for p in patterns if p in ("^copy:", "^full:")]
-    for data in ("copy:abc", "full:abc"):
-        assert any(re.match(p, data) for p in copy_full)
-    for other in ("files:abc:0", "file:abc:0:0", "open:abc"):
-        assert not any(re.match(p, other) for p in copy_full)
+    assert "^copy:" not in patterns
+    assert "^full:" in patterns
+    assert not hasattr(__import__("bot.handlers", fromlist=["copy_reply"]), "copy_reply")
+    full = [p for p in patterns if p == "^full:"]
+    for data in ("full:abc",):
+        assert any(re.match(p, data) for p in full)
+    for other in ("copy:abc", "files:abc:0", "file:abc:0:0", "open:abc"):
+        assert not any(re.match(p, other) for p in full)
 
 
 def test_post_init_prunes_only_at_or_below_boundary(tmp_path, monkeypatch):

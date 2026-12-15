@@ -65,14 +65,14 @@ from .messages import (
     pr_url,
     state_label,
 )
-from .sender import TextDocumentTooLargeError, send_copyable, send_long, send_text_document
+from .sender import TextDocumentTooLargeError, send_long, send_text_document
 
 log = logging.getLogger(__name__)
 
 PAGE_SIZE = 10
 REPOS_PAGE_SIZE = 8
 FILES_PAGE_SIZE = 10
-# TASK 55 (المرحلة B/C): كاش قصير للتبادل الأخير (copy/full) وكاش قايمة الشاتات.
+# TASK 55 (المرحلة B/C): كاش قصير للتبادل الأخير (full/txt) وكاش قايمة الشاتات.
 # الرام محدود (308MB على Katabump) فبنحدّ عدد المداخل.
 EXCHANGE_TTL = 45.0
 EXCHANGE_CACHE_MAX = 20
@@ -496,7 +496,7 @@ async def _authorized_conversation_status(
     """زي `_authorized_conversation` لكن بترجّع **الحالة والاستثناء الأصلي**:
     `(conv | None, status, message, exc | None)`.
 
-    OHB2-SW-07: المسارات المعنية بانتشار الفشل التشغيلي (فتح/نسخ/رد كامل) محتاجة تفرّق
+    OHB2-SW-07: المسارات المعنية بانتشار الفشل التشغيلي (فتح/رد كامل/ملف نص) محتاجة تفرّق
     بين `UPSTREAM_ERROR` **التشغيلي** (5xx/429/بلا كود ⇒ ينتشر بعد العرض) و`UPSTREAM_ERROR`
     **المتوقّع** (4xx: 401/403/404 ⇒ رجوع عادي)، والرفض المشتقّ (`NOT_FOUND`/`DELETED`/
     `UNAUTHORIZED` ⇒ رجوع عادي). `_authorized_conversation` (الغلاف) بتفضل ترجّع
@@ -642,7 +642,7 @@ def _store_exchange(context, conversation_id, user_text, reply):
 async def _get_exchange(context, conversation_id):
     """آخر تبادل من الكاش لو لسه طازة، وإلا من الـ API (وبيخزّنه).
 
-    الكاش بيخدم أزرار copy/full بس — فتح الشات (open) بيقرا طازة دايماً.
+    الكاش بيخدم أزرار full/txt بس — فتح الشات (open) بيقرا طازة دايماً.
     """
     cache = context.bot_data.setdefault("exchange_cache", {})
     hit = cache.get(conversation_id)
@@ -1474,7 +1474,7 @@ async def _open_conversation_view(
     """يفتح شات موجود بنفس مسار العرض/الاختيار، للكولباك أو للأمر."""
     client = context.bot_data["client"]
     # OHB2-09-06: تفويض ملكية الشات أولًا (نفس عقد FileService)، بعدين نجيب آخر تبادل طازة.
-    # (فتح الشات بيقرا طازة دايماً — مش من كاش copy/full.)
+    # (فتح الشات بيقرا طازة دايماً — مش من كاش full/txt.)
     conv, status, message, auth_exc = await _authorized_conversation_status(
         client, context, conversation_id
     )
@@ -1633,68 +1633,6 @@ async def open_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     await _open_conversation_view(update, context, conversation_id, q=q)
 
 
-async def copy_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """TASK 55 (المرحلة B): يبعت رد الـ agent جوه code block قابل للنسخ بضغطة."""
-    q = update.callback_query
-    await _safe_answer(q)
-    if not _allowed(update, context.bot_data["config"]):
-        # OHB2-MANUAL-POLLING-HANDLER-OUTCOME: رفض تفويض مقصود ⇒ نتيجة صريحة.
-        _authorization_ignored(update, context)
-        return
-    # OHB2-DEF-010/WP-2C: resolve + consume the single-use copy reference before
-    # any authorization helper, so an unresolved token never reaches the remote API.
-    ref = await _consume_ref(update, context, "copy")
-    if ref is None:
-        return
-    conversation_id = ref["conversation_id"]
-    chat_id = q.message.chat_id
-    # OHB2-09-06: تفويض ملكية الشات قبل قراءة آخر تبادل (نفس عقد FileService).
-    _conv, status, message, auth_exc = await _authorized_conversation_status(
-        context.bot_data["client"], context, conversation_id
-    )
-    if _conv is None:
-        # OHB2-WP-03 (NEW-DEF-04): ردّ الفشل عبر `_safe_send_html` (مش send_message خام).
-        displayed = await _safe_send_html(context.bot, chat_id, message)
-        # OHB2-SW-07: فشل upstream تشغيلي (5xx/429/بلا كود) ينتشر بعد الرسالة؛ رفض 4xx
-        # المتوقّع + الرفض المشتقّ يرجّع عادي.
-        if status is FileStatus.UPSTREAM_ERROR and not _is_expected_upstream_rejection(auth_exc):
-            await _raise_if_operational_api_failure(auth_exc)
-        # عرض سبب الرفض هو المحتوى المطلوب؛ فشله عابر وغير مؤهّل للإقرار.
-        if not displayed:
-            mark_display_failed(update, context, "copy_reply_rejection_display_failed")
-            return
-        # OHB2-STAGE2-HIGH-ACK-BLOCKING-FIX: رفض نهائي مؤكّد ⇒ نتيجة صريحة مؤهّلة للإقرار
-        # (الفشل التشغيلي فوق بيرفع قبلها ⇒ مستحيل يتحوّل لتجاهل كاذب).
-        mark_explicitly_ignored(update, context)
-        return
-    try:
-        _, reply = await _get_exchange(context, conversation_id)
-    except ApiError as exc:
-        # فشل قراءة آخر تبادل: رسالة الخطأ المتنقّحة، ثم انتشار الفشل التشغيلي (SW-07).
-        # الفشل التشغيلي **يرفع قبل** أي تسجيل ⇒ مايتحوّلش لتجاهل/نجاح كاذب.
-        displayed = await _safe_send_html(context.bot, chat_id, error_text(exc))
-        await _raise_if_operational_api_failure(exc)
-        if not displayed:
-            mark_display_failed(update, context, "copy_reply_error_display_failed")
-            return
-        mark_explicitly_ignored(update, context)
-        return
-    if not reply:
-        if not await _safe_send_html(context.bot, chat_id, "لسه مفيش رد للشات ده."):
-            mark_display_failed(update, context, "copy_reply_no_reply_display_failed")
-            return
-        mark_explicitly_ignored(update, context)
-        return
-    try:
-        await send_copyable(chat_id, reply, context.bot)
-    except (TelegramError, asyncio.TimeoutError) as exc:
-        # OHB2-WP-03 (NEW-DEF-04): فشل تسليم الرد (فشل عرض) ⇒ failed_transient، مش نجاح.
-        log.warning("تعذّر إرسال الرد القابل للنسخ (%s)", type(exc).__name__)
-        mark_display_failed(update, context, "copy_reply_display_failed")
-        return
-    mark_explicitly_ignored(update, context)
-
-
 async def full_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """TASK 55 (المرحلة B): يبعت الرد الكامل (نفس منطق send_long)."""
     q = update.callback_query
@@ -1755,8 +1693,8 @@ async def full_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 async def send_reply_txt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """OHB2-BOT-REPLY-TXT-FILE-BUTTON: يبعت **الرد الكامل** كملف `.txt` قابل للتنزيل.
 
-    إجراء منفصل تمامًا عن «نسخ الرد» (callback مختلف `txt:`، ومسار إرسال مختلف:
-    `send_document` بدل `<pre>`). المصدر هو **نفس** مصدر copy/full — آخر تبادل كامل من
+    إجراء منفصل تمامًا عن «عرض كامل» (callback مختلف `txt:`، ومسار إرسال مختلف:
+    `send_document` بدل `<pre>`). المصدر هو **نفس** مصدر full — آخر تبادل كامل من
     الـ API (`get_last_exchange`، بلا حدّ تقسيم الرسايل)، مش نص رسالة تيليجرام واحدة.
 
     التفويض: نفس عقد `_authorized_conversation` (ملكية/معرّف/شاهد حذف/فشل مغلق) قبل أي
@@ -1957,7 +1895,7 @@ async def show_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if conv is None:
         await _safe_edit(q, message)
         # OHB2-STAGE4-F1: الفشل التشغيلي (5xx/429/بلا كود) ⇒ فشل عابر **غير مؤهّل**
-        # (fail-closed) — نفس سياسة open/copy/full. الحدّ مايتقدّمش فوقه، وإعادة التسليم
+        # (fail-closed) — نفس سياسة open/full. الحدّ مايتقدّمش فوقه، وإعادة التسليم
         # بعد التعافي تنفّذ تاني. ممنوع يتحوّل لتجاهل/نجاح (وده كان عيب F1).
         if status is FileStatus.UPSTREAM_ERROR and not _is_expected_upstream_rejection(auth_exc):
             mark_operational_failure(update, context, "show_status_upstream_failure")
@@ -1994,7 +1932,7 @@ async def show_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     # OHB2-PLAN-01-STAGE4: العرض اتحقق فعلاً (اتعدّلت الرسالة أو اتبعتت من جديد) ⇒ مسار
     # قراءة/تنقّل ناجح (مفيش نية دائمة) ⇒ نتيجة صريحة مؤهّلة، زي باقي مسارات العرض
-    # (open_conversation/copy_reply/…). بدونها كان التحديث الناجح يفضل **بلا نتيجة**
+    # (open_conversation/full_reply/…). بدونها كان التحديث الناجح يفضل **بلا نتيجة**
     # (غير مؤهّل) ⇒ حجب fail-closed للحدّ من غير سبب.
     mark_explicitly_ignored(update, context)
 

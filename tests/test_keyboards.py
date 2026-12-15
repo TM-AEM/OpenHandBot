@@ -61,7 +61,7 @@ def test_conversation_actions_shows_deferred_when_unhidden(monkeypatch):
 
 
 # =====================================================================
-# TASK 55 (المرحلة B): صف النسخ (نسخ الرد / عرض كامل)
+# TASK 55 (المرحلة B): أزرار عرض الرد (عرض كامل / ملف النص)
 # =====================================================================
 def test_conversation_actions_default_shape_unchanged():
     # الافتراضي (has_reply=False) بيسيب الشكل القديم بالظبط: مفيش أي زر نسخ.
@@ -69,24 +69,41 @@ def test_conversation_actions_default_shape_unchanged():
     assert "copy:c1" not in cbs and "full:c1" not in cbs
 
 
-def test_conversation_actions_has_reply_adds_copy_row():
+def test_manual_copy_button_and_callback_are_absent():
+    assert not hasattr(kb, "COPY_REPLY")
+    markup = kb.conversation_actions("c1", has_reply=True, reply_cut=True)
+    assert all(button.text != "📄 عرض للنسخ اليدوي" for row in markup.inline_keyboard for button in row)
+    assert not any(
+        (button.callback_data or "").startswith("copy:")
+        for row in markup.inline_keyboard
+        for button in row
+    )
+
+
+def test_conversation_actions_has_reply_adds_txt_without_copy():
     markup = kb.conversation_actions("c1", has_reply=True)
     cbs = _callbacks(markup)
-    assert "copy:c1" in cbs
+    assert "copy:c1" not in cbs
     assert "full:c1" not in cbs  # الرد مش مقصوص ⇒ مفيش "عرض كامل"
-    # صف النسخ أول صف.
-    assert markup.inline_keyboard[0][0].callback_data == "copy:c1"
+    assert "txt:c1" in cbs
+    assert markup.inline_keyboard[0][0].callback_data == "txt:c1"
+
 
 
 def test_conversation_actions_reply_cut_adds_full_reply():
     markup = kb.conversation_actions("c1", has_reply=True, reply_cut=True)
     cbs = _callbacks(markup)
-    assert "copy:c1" in cbs and "full:c1" in cbs
+    assert "full:c1" in cbs
+    assert "copy:c1" not in cbs
+    assert "txt:c1" in cbs
 
 
-def test_conversation_actions_copy_callback_within_limit():
+
+def test_conversation_actions_reply_callbacks_within_limit():
     cbs = _callbacks(kb.conversation_actions("a" * 36, has_reply=True, reply_cut=True))
     assert all(len(cb.encode()) <= 64 for cb in cbs)
+    assert not any(cb.startswith("copy:") for cb in cbs)
+
 
 
 def test_files_menu_uses_index_not_path():
@@ -117,13 +134,6 @@ def test_repositories_menu_has_search_and_pick():
 
 
 
-def test_copy_reply_label_clarifies_manual_copy():
-    assert kb.COPY_REPLY == "📄 عرض للنسخ اليدوي"
-    markup = kb.conversation_actions("c1", has_reply=True)
-    assert markup.inline_keyboard[0][0].text == "📄 عرض للنسخ اليدوي"
-
-
-
 
 def test_conversation_actions_has_no_status_button():
     issued = []
@@ -137,7 +147,7 @@ def test_conversation_actions_has_no_status_button():
     assert issued == []
 
 
-def test_conversation_actions_copy_uses_issued_ref_only():
+def test_conversation_actions_never_issues_copy_ref():
     issued = []
 
     def refs(scope):
@@ -145,12 +155,11 @@ def test_conversation_actions_copy_uses_issued_ref_only():
         return f"{scope}ref12345"
 
     cbs = _callbacks(kb.conversation_actions("c1", has_reply=True, refs=refs))
-    copy_cb = next(cb for cb in cbs if cb.startswith("copy:"))
-    assert copy_cb == "copy:copyref12345"
-    assert "copy:c1" not in cbs
-    assert len(copy_cb.encode()) <= 64
+    assert not any(cb.startswith("copy:") for cb in cbs)
     assert "txt:txtref12345" in cbs
-    assert issued == ["copy", "txt"]
+    assert issued == ["txt"]
+    assert not hasattr(kb, "COPY_REPLY")
+
 
 
 def test_conversation_actions_full_uses_issued_ref_only():
@@ -167,9 +176,10 @@ def test_conversation_actions_full_uses_issued_ref_only():
     assert full_cb == "full:fullref12345"
     assert "full:c1" not in cbs
     assert len(full_cb.encode()) <= 64
-    assert "copy:copyref12345" in cbs
+    assert not any(cb.startswith("copy:") for cb in cbs)
     assert "txt:txtref12345" in cbs
-    assert issued == ["copy", "full", "txt"]
+    assert issued == ["full", "txt"]
+
 
 
 def test_conversation_actions_omits_only_full_when_full_capacity_exhausted():
@@ -183,14 +193,14 @@ def test_conversation_actions_omits_only_full_when_full_capacity_exhausted():
     )
     cbs = _callbacks(markup)
     assert not any(cb.startswith("full:") for cb in cbs)
-    assert "copy:copyref12345" in cbs
     assert "txt:txtref12345" in cbs
     assert all(row for row in markup.inline_keyboard)
 
 
-def test_conversation_actions_full_and_copy_capacity_do_not_leave_empty_row():
+
+def test_conversation_actions_full_capacity_does_not_leave_empty_row():
     def refs(scope):
-        if scope in ("full", "copy"):
+        if scope == "full":
             raise kb.CallbackRefCapacityExhausted(5000, 5000, scope)
         return f"{scope}ref12345"
 
@@ -202,32 +212,6 @@ def test_conversation_actions_full_and_copy_capacity_do_not_leave_empty_row():
     assert "txt:txtref12345" in callbacks
     assert all(row for row in markup.inline_keyboard)
 
-
-def test_conversation_actions_omits_only_copy_when_copy_capacity_exhausted():
-    def refs(scope):
-        if scope == "copy":
-            raise kb.CallbackRefCapacityExhausted(5000, 5000, scope)
-        return f"{scope}ref12345"
-
-    cbs = _callbacks(
-        kb.conversation_actions("c1", has_reply=True, reply_cut=True, refs=refs)
-    )
-    assert not any(cb.startswith("copy:") for cb in cbs)
-    assert "full:fullref12345" in cbs
-    assert "txt:txtref12345" in cbs
-
-
-def test_conversation_actions_copy_capacity_does_not_leave_empty_row():
-    def refs(scope):
-        if scope == "copy":
-            raise kb.CallbackRefCapacityExhausted(5000, 5000, scope)
-        return f"{scope}ref12345"
-
-    markup = kb.conversation_actions("c1", has_reply=True, refs=refs)
-    callbacks = _callbacks(markup)
-    assert all(row for row in markup.inline_keyboard)
-    assert not any(cb.startswith("copy:") for cb in callbacks)
-    assert "txt:txtref12345" in callbacks
 
 
 def test_conversation_actions_txt_uses_issued_ref_only():
@@ -242,8 +226,9 @@ def test_conversation_actions_txt_uses_issued_ref_only():
     assert txt_cb == "txt:txtref12345"
     assert "txt:c1" not in cbs
     assert len(txt_cb.encode()) <= 64
-    assert "copy:copyref12345" in cbs
-    assert issued == ["copy", "txt"]
+    assert not any(cb.startswith("copy:") for cb in cbs)
+    assert issued == ["txt"]
+
 
 
 def test_conversation_actions_omits_only_txt_when_txt_capacity_exhausted():
@@ -257,10 +242,8 @@ def test_conversation_actions_omits_only_txt_when_txt_capacity_exhausted():
     )
     cbs = _callbacks(markup)
     assert not any(cb.startswith("txt:") for cb in cbs)
-    assert "copy:copyref12345" in cbs
     assert "full:fullref12345" in cbs
     assert all(row for row in markup.inline_keyboard)
-
 
 
 

@@ -69,7 +69,6 @@ KNOWN_SCOPES = frozenset(
         "reply",
         "open",
         "full",
-        "copy",
         "txt",
         "export",
     }

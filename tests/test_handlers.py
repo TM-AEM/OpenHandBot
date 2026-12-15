@@ -353,131 +353,11 @@ def test_show_status_expired_ref_shows_stale(tmp_path):
     assert db.update_outcome(9040) == uo.EXPLICITLY_IGNORED
 
 
-def test_copy_missing_ref_shows_stale_without_upstream(tmp_path):
-    client = CountingExchangeClient(CONV55)
-    ctx = make_context(1, tmp_path, client=client)
-    ctx.bot = RecBot()
-    update = _t55_cb_update(CQ("copy:missingtoken"))
-    update.update_id = 9200
-    asyncio.run(h.copy_reply(update, ctx))
-
-    assert update.callback_query.edits[-1] == h._STATUS_REF_EXPIRED
-    assert client.conv_calls == 0
-    assert client.exchange_calls == 0
-    assert ctx.bot.messages == []
-    assert ctx.bot_data["db"].update_outcome(9200) == uo.EXPLICITLY_IGNORED
 
 
-def test_copy_raw_conversation_id_fails_closed(tmp_path):
-    client = CountingExchangeClient(CONV55)
-    ctx = make_context(1, tmp_path, client=client)
-    ctx.bot = RecBot()
-    update = _t55_cb_update(CQ("copy:A"))
-    update.update_id = 9205
-    asyncio.run(h.copy_reply(update, ctx))
-
-    assert update.callback_query.edits[-1] == h._STATUS_REF_EXPIRED
-    assert client.conv_calls == 0
-    assert client.exchange_calls == 0
-    assert ctx.bot.messages == []
-    assert ctx.bot_data["db"].update_outcome(9205) == uo.EXPLICITLY_IGNORED
 
 
-def test_copy_replayed_ref_shows_stale_without_second_upstream(tmp_path):
-    client = CountingExchangeClient(CONV55)
-    ctx = make_context(1, tmp_path, client=client)
-    ctx.bot = RecBot()
-    db = ctx.bot_data["db"]
-    payload = cb_refs.copy_payload(db, "A", 1)
-    token = payload.split(":", 1)[1]
 
-    first = _t55_cb_update(CQ(payload))
-    first.update_id = 9210
-    asyncio.run(h.copy_reply(first, ctx))
-    assert ctx.bot.messages
-    assert db.lookup_callback_ref(token)["consumed_at"] is not None
-
-    second = _t55_cb_update(CQ(payload))
-    second.update_id = 9211
-    asyncio.run(h.copy_reply(second, ctx))
-
-    assert second.callback_query.edits[-1] == h._STATUS_REF_EXPIRED
-    assert client.conv_calls == 1
-    assert client.exchange_calls == 1
-    assert len(ctx.bot.messages) == 1
-
-
-def test_copy_raced_ref_shows_stale_without_upstream(tmp_path):
-    client = CountingExchangeClient(CONV55)
-    ctx = make_context(1, tmp_path, client=client)
-    ctx.bot = RecBot()
-    db = ctx.bot_data["db"]
-    db._conn.execute(
-        "CREATE TRIGGER simulate_race BEFORE UPDATE ON callback_refs "
-        "BEGIN SELECT RAISE(IGNORE); END"
-    )
-    db._conn.commit()
-    update = _t55_cb_update(CQ(cb_refs.copy_payload(db, "A", 1)))
-    update.update_id = 9215
-    asyncio.run(h.copy_reply(update, ctx))
-
-    assert update.callback_query.edits[-1] == h._STATUS_REF_EXPIRED
-    assert client.conv_calls == 0
-    assert client.exchange_calls == 0
-    assert ctx.bot.messages == []
-
-
-def test_copy_foreign_owner_ref_is_denied_without_upstream(tmp_path):
-    client = CountingExchangeClient(CONV55)
-    ctx = make_context(1, tmp_path, client=client)
-    ctx.bot = RecBot()
-    db = ctx.bot_data["db"]
-    payload = cb_refs.copy_payload(db, "A", 42)
-    token = payload.split(":", 1)[1]
-    update = _t55_cb_update(CQ(payload))
-    update.update_id = 9220
-    asyncio.run(h.copy_reply(update, ctx))
-
-    assert update.callback_query.edits[-1] == h._STATUS_REF_DENIED
-    assert client.conv_calls == 0
-    assert client.exchange_calls == 0
-    assert db.lookup_callback_ref(token)["consumed_at"] is None
-
-
-def test_copy_wrong_scope_ref_is_denied_without_upstream(tmp_path):
-    client = CountingExchangeClient(CONV55)
-    ctx = make_context(1, tmp_path, client=client)
-    ctx.bot = RecBot()
-    db = ctx.bot_data["db"]
-    payload = f"copy:{cb_refs.issue_ref(db, 'status', 'A', 1)}"
-    token = payload.split(":", 1)[1]
-    update = _t55_cb_update(CQ(payload))
-    update.update_id = 9225
-    asyncio.run(h.copy_reply(update, ctx))
-
-    assert update.callback_query.edits[-1] == h._STATUS_REF_DENIED
-    assert client.conv_calls == 0
-    assert client.exchange_calls == 0
-    assert db.lookup_callback_ref(token)["consumed_at"] is None
-
-
-def test_copy_expired_ref_shows_stale_without_upstream(tmp_path):
-    client = CountingExchangeClient(CONV55)
-    ctx = make_context(1, tmp_path, client=client)
-    ctx.bot = RecBot()
-    db = ctx.bot_data["db"]
-    payload = cb_refs.copy_payload(
-        db, "A", 1, now=time.time() - h.callback_refs.TTL_SECONDS - 1
-    )
-    token = payload.split(":", 1)[1]
-    update = _t55_cb_update(CQ(payload))
-    update.update_id = 9230
-    asyncio.run(h.copy_reply(update, ctx))
-
-    assert update.callback_query.edits[-1] == h._STATUS_REF_EXPIRED
-    assert client.conv_calls == 0
-    assert client.exchange_calls == 0
-    assert db.lookup_callback_ref(token)["consumed_at"] is None
 
 
 def test_full_missing_ref_shows_stale_without_upstream(tmp_path):
@@ -1063,9 +943,6 @@ def _t55_cb_update(q, user_id=1):
     )
 
 
-def _copy_cb(ctx, cid="A", user_id=1):
-    return CQ(cb_refs.copy_payload(ctx.bot_data["db"], cid, user_id))
-
 
 def _full_cb(ctx, cid="A", user_id=1):
     return CQ(cb_refs.full_payload(ctx.bot_data["db"], cid, user_id))
@@ -1097,12 +974,13 @@ def test_open_long_reply_offers_full_button(tmp_path):
     q = CQ("open:A")
     asyncio.run(h.open_conversation(_t55_cb_update(q), ctx))
     cbs = _markup_callbacks(q.markups[-1])
-    assert any(cb.startswith("copy:") for cb in cbs)
+    assert not any(cb.startswith("copy:") for cb in cbs)
     full_cb = next(cb for cb in cbs if cb.startswith("full:"))
     row = ctx.bot_data["db"].lookup_callback_ref(full_cb.split(":", 1)[1])
     assert row["telegram_id"] == 1
     assert row["conversation_id"] == "A"
     assert row["action_scope"] == "full"
+
 
 
 def test_open_short_reply_has_no_full_button(tmp_path):
@@ -1111,19 +989,21 @@ def test_open_short_reply_has_no_full_button(tmp_path):
     q = CQ("open:A")
     asyncio.run(h.open_conversation(_t55_cb_update(q), ctx))
     cbs = _markup_callbacks(q.markups[-1])
-    assert any(cb.startswith("copy:") for cb in cbs)
+    assert any(cb.startswith("txt:") for cb in cbs)
     assert not any(cb.startswith("full:") for cb in cbs)
+    assert not any(cb.startswith("copy:") for cb in cbs)
 
 
-def test_open_no_reply_has_no_copy_button(tmp_path):
+
+def test_open_no_reply_has_no_reply_buttons(tmp_path):
     ctx = make_context(1, tmp_path, client=ExchangeClient(CONV55, "ب", None))
     ctx.bot = RecBot()
     q = CQ("open:A")
     asyncio.run(h.open_conversation(_t55_cb_update(q), ctx))
     assert "لسه مفيش رد." in q.edits[0]
     assert "عرض للنسخ اليدوي" not in q.edits[0]
-    assert not any(cb.startswith("copy:") for cb in _markup_callbacks(q.markups[-1]))
-
+    cbs = _markup_callbacks(q.markups[-1])
+    assert not any(cb.startswith(("copy:", "full:", "txt:")) for cb in cbs)
 
 
 
@@ -1161,58 +1041,9 @@ def test_open_exchange_error_shows_error_and_no_route(tmp_path):
     assert ctx.bot_data["db"].get_awaiting(1) == (None, None)
 
 
-def test_copy_reply_sends_pre_escaped(tmp_path):
-    ctx = make_context(1, tmp_path, client=ExchangeClient(CONV55, "ب", "رد <b> & </b>"))
-    ctx.bot = RecBot()
-    q = _copy_cb(ctx)
-    asyncio.run(h.copy_reply(_t55_cb_update(q), ctx))
-    assert ctx.bot.messages
-    text = ctx.bot.messages[0][0]
-    assert text.startswith("<pre>") and text.endswith("</pre>")
-    assert "<b>" not in text and "&lt;b&gt;" in text and "&amp;" in text
 
 
-def test_copy_reply_non_owner_ignored(tmp_path):
-    ctx = make_context(1, tmp_path, client=ExchangeClient(CONV55))
-    ctx.bot = RecBot()
-    q = _copy_cb(ctx)
-    asyncio.run(h.copy_reply(_t55_cb_update(q, user_id=999), ctx))
-    assert ctx.bot.messages == []
-    assert q.answered == 1
 
-
-def test_copy_reply_no_reply_message(tmp_path):
-    ctx = make_context(1, tmp_path, client=ExchangeClient(CONV55, "ب", None))
-    ctx.bot = RecBot()
-    q = _copy_cb(ctx)
-    asyncio.run(h.copy_reply(_t55_cb_update(q), ctx))
-    assert [m[0] for m in ctx.bot.messages] == ["لسه مفيش رد للشات ده."]
-
-
-def test_copy_reply_api_error_sends_new_message_only(tmp_path):
-    """OHB2-SW-07: فشل upstream (5xx) في آخر تبادل: رسالة الخطأ **و**انتشار الاستثناء.
-
-    قبل الإصلاح كان بيرجع عاديًّا. دلوقتي الشاشة لسه ما اتغيّرتش (رسالة جديدة) لكن
-    الفشل التشغيلي ينتشر بدل ما يتحوّل لإتمام ناجح.
-    """
-    client = ExchangeClient(CONV55, exchange_error=ApiError("server", 500))
-    ctx = make_context(1, tmp_path, client=client)
-    ctx.bot = RecBot()
-    q = _copy_cb(ctx)
-    with pytest.raises(h.OperationalApiFailure):
-        asyncio.run(h.copy_reply(_t55_cb_update(q), ctx))
-    assert ctx.bot.messages and "server" in ctx.bot.messages[0][0]
-    assert q.edits == []  # الشاشة ما اتغيّرتش
-
-
-def test_copy_reply_very_long_sends_document(tmp_path):
-    from bot.sender import COPY_PART_LIMIT
-
-    ctx = make_context(1, tmp_path, client=ExchangeClient(CONV55, "ب", "ب" * (COPY_PART_LIMIT * 4)))
-    ctx.bot = RecBot()
-    q = _copy_cb(ctx)
-    asyncio.run(h.copy_reply(_t55_cb_update(q), ctx))
-    assert ctx.bot.documents and ctx.bot.messages == []
 
 
 def test_full_reply_sends_long_reply(tmp_path):
@@ -1282,17 +1113,18 @@ def test_open_ignores_exchange_cache(tmp_path):
     assert client.exchange_calls == 1  # تحديث = قراءة طازة دايماً
 
 
-def test_copy_after_open_uses_cache(tmp_path):
+def test_full_after_open_uses_cache(tmp_path):
     client = ExchangeClient(CONV55, "ب", "ردي")
     ctx = make_context(1, tmp_path, client=client)
     ctx.bot = RecBot()
     asyncio.run(h.open_conversation(_t55_cb_update(CQ("open:A")), ctx))
     assert client.exchange_calls == 1
-    asyncio.run(h.copy_reply(_t55_cb_update(_copy_cb(ctx)), ctx))
+    asyncio.run(h.full_reply(_t55_cb_update(_full_cb(ctx)), ctx))
     assert client.exchange_calls == 1  # من الكاش، مفيش طلب تاني
 
 
-def test_copy_after_ttl_refetches(tmp_path, monkeypatch):
+
+def test_full_after_ttl_refetches(tmp_path, monkeypatch):
     client = ExchangeClient(CONV55, "ب", "ردي")
     ctx = make_context(1, tmp_path, client=client)
     ctx.bot = RecBot()
@@ -1300,8 +1132,9 @@ def test_copy_after_ttl_refetches(tmp_path, monkeypatch):
     monkeypatch.setattr(h.time, "monotonic", lambda: clock["t"])
     asyncio.run(h.open_conversation(_t55_cb_update(CQ("open:A")), ctx))
     clock["t"] += h.EXCHANGE_TTL + 1
-    asyncio.run(h.copy_reply(_t55_cb_update(_copy_cb(ctx)), ctx))
+    asyncio.run(h.full_reply(_t55_cb_update(_full_cb(ctx)), ctx))
     assert client.exchange_calls == 2
+
 
 
 def test_exchange_cache_evicts_oldest(tmp_path):

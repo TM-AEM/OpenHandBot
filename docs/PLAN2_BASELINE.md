@@ -46,7 +46,7 @@ Phase 0 is read-only: **no production code was changed** to produce this documen
 | New chat / repos | `start_new_chat`, `repos_page`, `pick_repo` | visible | planned | `^newchat`, `^repos:`, `^pickrepo:` |
 | Notifications pref | `notifications_command/menu/toggle` | visible | planned | decision A preserved |
 | Status | `show_status` | visible | planned | `^status:` |
-| Copy / full reply | `copy_reply`, `full_reply` | visible | planned | `^copy:`, `^full:` |
+| Full reply | `full_reply` | visible | planned | `^full:` (manual-copy button removed) |
 | Outbox ops | `outbox_list/status/discard/mark_sent` | visible | planned | `confirm` required on writes |
 | **Followups** | `list_watches`, `watch_conversation`, `unwatch_conversation` | **visible** (F-08) | planned | `is_hidden("followups")`; `unwatch` ownership exception (F-07) |
 | **Export** | `export_conversation` | **visible** (F-08) | planned | `is_hidden("export")` |

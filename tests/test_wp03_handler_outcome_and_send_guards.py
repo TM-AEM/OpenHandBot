@@ -5,10 +5,10 @@
 
 - **`DEF-004`:** فشل التفويض **التشغيلي** (`5xx`/`429`/بلا كود) في مواقع التفويض الستة
   يحفظ دلالات fail-closed (غير مؤهّل للإقرار): مسارات العرض بتسجّل `failed_transient`،
-  و`copy`/`full`/`txt` بتنتشر (`OperationalApiFailure`)؛ بينما **الرفض النهائي المتوقّع**
+  و`full`/`txt` بتنتشر (`OperationalApiFailure`)؛ بينما **الرفض النهائي المتوقّع**
   (`4xx`) يرجّع عاديًّا ⇒ `explicitly_ignored` (مؤهّل).
 - **`NEW-DEF-04`:** فشل تسليم تيليجرام (`TelegramError`/`TimedOut`) على نداءات الإرسال
-  الخام (`send_message`/`send_copyable`/`send_long`/`send_document`) بيتسجّل
+  الخام (`send_message`/`send_long`/`send_document`) بيتسجّل
   `mark_display_failed` (`failed_transient`) بدل ما يرمي `FAILED_PERMANENT`.
 - **`DEF-003`:** مسارات `outcome=None` اتقفلت: سباق `outbox_mark_sent` (`status_now == final`)،
   فشل `reposearch` عند `4xx` (الحالة تفضل قائمة)، وفشل `consume_one_shot_awaiting`.
@@ -21,7 +21,7 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
-from telegram.error import BadRequest, TimedOut
+from telegram.error import TimedOut
 
 import bot.handlers as h
 from bot import deletion
@@ -91,10 +91,6 @@ def _cb(tmp_path, client, data, update_id, bot=None):
     ctx = _ctx_with(tmp_path, client)
     if bot is not None:
         ctx.bot = bot
-    if data.startswith("copy:"):
-        data = cb_refs.copy_payload(
-            ctx.bot_data["db"], data.split(":", 1)[1], OWNER_ID
-        )
     if data.startswith("full:"):
         data = cb_refs.full_payload(
             ctx.bot_data["db"], data.split(":", 1)[1], OWNER_ID
@@ -211,34 +207,14 @@ def test_send_reply_txt_document_delivery_failure_is_transient(tmp_path):
 
 
 # ============================================================================
-# 5) `copy_reply` / `full_reply` — فشل تسليم الرد ⇒ display (NEW-DEF-04)
+# 5) `full_reply` — فشل تسليم الرد ⇒ display (NEW-DEF-04)
 # ============================================================================
-@pytest.mark.parametrize("exc", [
-    pytest.param(TimedOut(), id="timedout"),
-    pytest.param(BadRequest("chat not found"), id="badrequest"),
-])
-def test_copy_reply_delivery_failure_is_transient(exc, tmp_path):
-    bot = FailSendBot(fail_message=exc)
-    _update, ctx, raised = _run_cb(
-        h.copy_reply, tmp_path, ExchangeClient(CONV55, reply="ردي"), "copy:A", 8400, bot=bot
-    )
-    assert raised is None  # فشل العرض مُلتقَط، مش منتَشر
-    assert ctx.bot_data["db"].update_outcome(8400) == uo.FAILED_TRANSIENT
-
-
 def test_full_reply_delivery_failure_is_transient(tmp_path):
     bot = FailSendBot(fail_message=TimedOut())
     _update, ctx, _r = _run_cb(
         h.full_reply, tmp_path, ExchangeClient(CONV55, reply="ر" * 5000), "full:A", 8401, bot=bot
     )
     assert ctx.bot_data["db"].update_outcome(8401) == uo.FAILED_TRANSIENT
-
-
-def test_copy_reply_success_still_ignored(tmp_path):
-    _update, ctx, _r = _run_cb(
-        h.copy_reply, tmp_path, ExchangeClient(CONV55, reply="ردي"), "copy:A", 8402
-    )
-    assert ctx.bot_data["db"].update_outcome(8402) == uo.EXPLICITLY_IGNORED
 
 
 # ============================================================================
@@ -473,7 +449,6 @@ class _FailingEditQ(CQ):
 
 
 _REPLY_HANDLERS = [
-    pytest.param(h.copy_reply, "copy:A", id="copy_reply"),
     pytest.param(h.full_reply, "full:A", id="full_reply"),
     pytest.param(h.send_reply_txt, "txt:A", id="send_reply_txt"),
 ]
@@ -483,10 +458,6 @@ def _run_reply_handler(handler, tmp_path, client, data, update_id, *, fail_displ
     ctx = _ctx_with(tmp_path, client)
     if fail_display:
         ctx.bot = FailSendBot(fail_message=TimedOut())
-    if data.startswith("copy:"):
-        data = cb_refs.copy_payload(
-            ctx.bot_data["db"], data.split(":", 1)[1], OWNER_ID
-        )
     if data.startswith("full:"):
         data = cb_refs.full_payload(
             ctx.bot_data["db"], data.split(":", 1)[1], OWNER_ID

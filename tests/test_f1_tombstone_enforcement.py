@@ -108,7 +108,6 @@ class CountingClient:
 BOT_READ_HANDLERS = [
     ("open", "open:c1", "edit", SAFE_BOT_MESSAGE),
     ("status", "status", "edit", SAFE_BOT_MESSAGE),
-    ("copy", "copy:c1", "sent", SAFE_BOT_MESSAGE),
     ("full", "full:c1", "sent", SAFE_BOT_MESSAGE),
     ("files", "files:c1:0:0", "edit", SAFE_BOT_FILE_MESSAGE),
     ("file", "file:c1:0:0", "edit", SAFE_BOT_FILE_MESSAGE),
@@ -121,7 +120,6 @@ BOT_DOC_HANDLERS = {"file"}
 _HANDLER_FUNCS = {
     "open": h.open_conversation,
     "status": h.show_status,
-    "copy": h.copy_reply,
     "full": h.full_reply,
     "files": h.list_files,
     "file": h.show_file,
@@ -153,8 +151,6 @@ def test_bot_handler_blocked_when_tombstoned(name, data, where, safe, state, tmp
         data = f"file:c1:{gen}:0"
     elif name == "status":
         data = cb_refs.status_payload(db, "c1", 1)
-    elif name == "copy":
-        data = cb_refs.copy_payload(db, "c1", 1)
     elif name == "full":
         data = cb_refs.full_payload(db, "c1", 1)
     update = _cb_update(1, data)
@@ -184,8 +180,6 @@ def test_bot_handler_ok_when_not_deleted(name, data, where, safe, tmp_path):
         data = f"file:c1:{gen}:0"
     elif name == "status":
         data = cb_refs.status_payload(ctx.bot_data["db"], "c1", 1)
-    elif name == "copy":
-        data = cb_refs.copy_payload(ctx.bot_data["db"], "c1", 1)
     elif name == "full":
         data = cb_refs.full_payload(ctx.bot_data["db"], "c1", 1)
     update = _cb_update(1, data)

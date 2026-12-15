@@ -77,8 +77,6 @@ class IdentityMissingClient(ExchangeClient):
 def _expand(ctx, data):
     if data == "status":
         return cb_refs.status_payload(ctx.bot_data["db"], "A", 1)
-    if data.startswith("copy:"):
-        return cb_refs.copy_payload(ctx.bot_data["db"], data.split(":", 1)[1], 1)
     if data.startswith("txt:"):
         return cb_refs.txt_payload(ctx.bot_data["db"], data.split(":", 1)[1], 1)
     return data
@@ -87,7 +85,7 @@ def _expand(ctx, data):
 def _run(handler, data, client):
     """يشغّل handler كولباك ويرجّع `(ctx, q, exc)`.
 
-    OHB2-SW-07: بعض المسارات (open/copy) بقت ترفع `OperationalApiFailure` عند الفشل
+    OHB2-SW-07: بعض المسارات (open/full) بقت ترفع `OperationalApiFailure` عند الفشل
     التشغيلي بعد عرض الرسالة؛ بنلتقطها هنا عشان الاختبارات تفحص **الرسالة المعروضة**
     (التمييز upstream/unauthorized) وتأكّد سلوك الانتشار في نفس الوقت. المسارات التانية
     (status/txt/watch/...) لسه بترجع عاديًّا ⇒ `exc` تبقى None.
@@ -179,7 +177,6 @@ def test_bot_open_identity_upstream_sets_no_awaiting_route(tmp_path):
 _CALLERS = [
     ("open", h.open_conversation, "open:A"),
     ("status", h.show_status, "status"),
-    ("copy", h.copy_reply, "copy:A"),
     ("txt", h.send_reply_txt, "txt:A"),
     ("delete_prompt", h.delete_conversation_prompt, "delete:A"),
     ("delete_confirm", h.delete_conversation_confirm, "deleteok:A"),
@@ -192,7 +189,7 @@ def test_every_caller_preserves_identity_upstream(name, handler, data):
     ctx, q, _exc = _run(handler, data, IdentityUpstreamClient(CONV55))
     shown = q.edits[-1] if q.edits else None
     if shown is None:
-        # بعض المسارات (copy/txt) بترسل رسالة بدل التعديل.
+        # بعض المسارات (full/txt) بترسل رسالة بدل التعديل.
         shown = ctx.bot.messages[-1][0] if ctx.bot.messages else ""
     assert shown, f"{name}: مفيش أي رد للمستخدم"
     assert shown != UNAUTH_TEXT, f"{name}: upstream اتلبّس كرفض تفويض"

@@ -14,7 +14,7 @@ CALLBACK_DATA_LIMIT = 64  # حد تيليجرام بالبايت
 # OHB2-DEF-010/WP-2: العائلات الوحيدة اللي بتحمل مراجع callback في لوحة
 # الشات. ده **المصدر الوحيد للحقيقة**: `bot.refresh` بيستخدم نفس الـtuple وقت
 # تطبيع البصمة، واختبار ثابت بيتأكد إن الباني فعلاً بيصدر العائلات دي بالظبط.
-REF_FAMILIES: tuple[str, ...] = ("copy", "full", "txt")
+REF_FAMILIES: tuple[str, ...] = ("full", "txt")
 
 
 def preview_ref(_scope: str) -> str:
@@ -36,7 +36,6 @@ _CONVERSATION_CALLBACK_SHAPES: tuple[str, ...] = (
     "txt:{id}",
     "delete:{id}",
     "deleteok:{id}",
-    "copy:{id}",
     "full:{id}",
     "files:{id}:0",
     "files:{id}:0:0",
@@ -138,9 +137,8 @@ FILES = "الملفات"
 DELETE = "🗑 حذف الشات"
 DELETE_CONFIRM = "🗑 أكّد الحذف"
 DELETE_CANCEL = "إلغاء"
-COPY_REPLY = "📄 عرض للنسخ اليدوي"
 FULL_REPLY = "عرض كامل"
-# OHB2-BOT-REPLY-TXT-FILE-BUTTON: زر منفصل لتنزيل الرد الكامل كملف .txt (مش نسخ).
+# OHB2-BOT-REPLY-TXT-FILE-BUTTON: زر منفصل لتنزيل الرد الكامل كملف .txt.
 TXT_REPLY = "ملف النص"
 NOTIFICATIONS = "الإشعارات"
 NOTIF_MENU = "notif:menu"
@@ -199,19 +197,10 @@ def conversation_actions(
     if not conversation_callbacks_fit(conversation_id):
         return long_id_fallback_menu()
     rows: list[list[InlineKeyboardButton]] = []
-    # TASK 55 (المرحلة B): صف النسخ فوق كل حاجة لو فيه رد. الافتراضي (has_reply=False)
-    # بيسيب الشكل القديم بالظبط عشان الاستدعاءات والاختبارات القديمة ما تتكسرش.
+    # TASK 55 (المرحلة B): أزرار عرض الرد تظهر فقط لما يكون فيه رد. الافتراضي
+    # (has_reply=False) بيسيب الشكل القديم بالظبط عشان الاستدعاءات والاختبارات القديمة ما تتكسرش.
     if has_reply:
-        copy_row: list[InlineKeyboardButton] = []
-        if refs is None:
-            copy_cb: str | None = f"copy:{conversation_id}"
-        else:
-            try:
-                copy_cb = f"copy:{refs('copy')}"
-            except CallbackRefCapacityExhausted:
-                copy_cb = None
-        if copy_cb is not None:
-            copy_row.append(_btn(COPY_REPLY, callback_data=copy_cb))
+        reply_row: list[InlineKeyboardButton] = []
         if reply_cut:
             full_cb: str | None
             if refs is None:
@@ -222,9 +211,9 @@ def conversation_actions(
                 except CallbackRefCapacityExhausted:
                     full_cb = None
             if full_cb is not None:
-                copy_row.append(_btn(FULL_REPLY, callback_data=full_cb))
-        if copy_row:
-            rows.append(copy_row)
+                reply_row.append(_btn(FULL_REPLY, callback_data=full_cb))
+        if reply_row:
+            rows.append(reply_row)
         # OHB2-BOT-REPLY-TXT-FILE-BUTTON: زر منفصل تمامًا (callback مختلف) لتنزيل الرد
         # الكامل كملف .txt.
         txt_row: list[InlineKeyboardButton] = []

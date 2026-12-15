@@ -12,9 +12,7 @@ from telegram.constants import ParseMode
 
 from .messages import MAX_PARTS, escape_html, split_message
 
-COPY_PART_LIMIT = 3900  # هامش أمان تحت 4096
-
-# OHB2-BOT-REPLY-TXT-FILE-BUTTON: ملف الرد الكامل كـ .txt (إجراء منفصل عن «نسخ الرد»).
+# OHB2-BOT-REPLY-TXT-FILE-BUTTON: ملف الرد الكامل كـ .txt (إجراء منفصل عن «عرض كامل»).
 TXT_FILENAME = "reply.txt"
 # حد رفع المستندات في Bot API = 50 ميجابايت. بنرفض بوضوح بدل ما نرفع ملف مقصوص.
 TELEGRAM_DOCUMENT_MAX_BYTES = 50 * 1024 * 1024
@@ -43,20 +41,6 @@ async def send_long(chat_id: int, text: str, bot):
         return last
     await _send_report_file(chat_id, text, bot)
     return None
-
-
-async def send_copyable(chat_id: int, text: str, bot) -> None:
-    """يبعت النص جوه <pre> (الضغط على code block في تيليجرام بينسخه كله)."""
-    parts = split_message(text, limit=COPY_PART_LIMIT)
-    if len(parts) <= MAX_PARTS:
-        for part in parts:
-            await bot.send_message(
-                chat_id=chat_id,
-                text=f"<pre>{escape_html(part)}</pre>",
-                parse_mode=ParseMode.HTML,
-            )
-        return
-    await _send_report_file(chat_id, text, bot)
 
 
 async def send_text_document(chat_id: int, text: str, bot, *, reply_to_message_id: int | None = None) -> None:

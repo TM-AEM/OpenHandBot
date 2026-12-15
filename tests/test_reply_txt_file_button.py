@@ -1,8 +1,8 @@
 """OHB2-BOT-REPLY-TXT-FILE-BUTTON: زر «ملف النص» — تنزيل الرد الكامل كملف .txt.
 
-إجراء **منفصل** عن «نسخ الرد» (`copy:`) و«عرض كامل» (`full:`): callback مختلف (`txt:`)
+إجراء **منفصل** عن «عرض كامل» (`full:`): callback مختلف (`txt:`)
 ومسار إرسال مختلف (`send_document`). المصدر هو **الرد الكامل** من الـ API (نفس مصدر
-copy/full)، مش نص رسالة تيليجرام واحدة. كل نداءات تيليجرام مموّهة (مفيش رسايل حقيقية).
+full)، مش نص رسالة تيليجرام واحدة. كل نداءات تيليجرام مموّهة (مفيش رسايل حقيقية).
 """
 from __future__ import annotations
 
@@ -143,11 +143,12 @@ def test_txt_button_absent_without_reply():
 
 
 # -------------------------------------- 2. callback متميّز عن النسخ
-def test_txt_callback_distinct_from_copy_and_full():
+def test_txt_callback_distinct_from_full():
     markup = kb.conversation_actions("A", has_reply=True, reply_cut=True)
     cbs = [b.callback_data for row in markup.inline_keyboard for b in row]
-    assert "copy:A" in cbs and "full:A" in cbs and "txt:A" in cbs
-    assert len({"copy:A", "full:A", "txt:A"}) == 3  # ثلاث إجراءات مختلفة
+    assert "full:A" in cbs and "txt:A" in cbs
+    assert not any(cb.startswith("copy:") for cb in cbs)
+    assert len({"full:A", "txt:A"}) == 2  # إجراءان مختلفان
 
 
 def test_txt_callback_within_telegram_limit():
@@ -655,16 +656,7 @@ def test_send_text_document_uploads_in_memory_utf8():
     assert "reply_to_message_id" not in bot.doc_kwargs[0]  # مفيش ربط لما مفيش رسالة
 
 
-# ---------------------------------- 16/17. النسخ والأزرار القائمة ما اتغيرتش
-def test_copy_reply_behavior_unchanged(tmp_path):
-    ctx = _ctx(tmp_path, FakeClient(reply="رد <b> & </b>"))
-    payload = cb_refs.copy_payload(ctx.bot_data["db"], "A", 1)
-    asyncio.run(h.copy_reply(_update(CQ(payload)), ctx))
-    text = ctx.bot.messages[0][0]
-    assert text.startswith("<pre>") and text.endswith("</pre>")
-    assert "&lt;b&gt;" in text and "&amp;" in text
-    assert ctx.bot.documents == []  # النسخ مش بيعمل ملف
-
+# ---------------------------------- 16/17. عرض كامل والأزرار القائمة ما اتغيرتش
 
 def test_full_reply_behavior_unchanged(tmp_path):
     ctx = _ctx(tmp_path, FakeClient(reply="ب" * 5000))
@@ -676,8 +668,9 @@ def test_full_reply_behavior_unchanged(tmp_path):
 
 def test_existing_keyboard_buttons_preserved():
     cbs = [b.callback_data for row in kb.conversation_actions("A", has_reply=True, reply_cut=True).inline_keyboard for b in row]
-    for expected in ("copy:A", "full:A", "list:0", "delete:A"):
+    for expected in ("full:A", "txt:A", "list:0", "delete:A"):
         assert expected in cbs
+    assert not any(cb.startswith("copy:") for cb in cbs)
     assert not any(cb.startswith("status:") for cb in cbs)
     assert "open:A" not in cbs
     assert "cancelroute" not in cbs

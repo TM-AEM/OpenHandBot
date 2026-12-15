@@ -207,7 +207,7 @@ def test_r02_site_open_ambiguous_delivery_retains_refs(tmp_path):
 
 def test_r02_site_open_success_keeps_refs(tmp_path):
     ctx = _open(tmp_path)
-    assert _count(ctx.bot_data["db"]) == 2  # فيه رد ⇒ copy + txt
+    assert _count(ctx.bot_data["db"]) == 1  # فيه رد ⇒ txt
     assert ctx.bot.sent
 
 

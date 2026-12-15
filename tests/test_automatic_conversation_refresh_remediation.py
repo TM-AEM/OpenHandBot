@@ -362,7 +362,7 @@ def test_invalid_identifier_and_tombstone_stop_safely(tmp_path):
     assert after.active is False and after.superseded is True
 
 
-def test_successful_refresh_updates_exchange_cache_and_copy_reads_it(tmp_path):
+def test_successful_refresh_updates_exchange_cache_and_exchange_reads_it(tmp_path):
     client = FakeClient(exchange=("برومت", "رد جديد"))
     bot = FakeBot()
     clock = Clock()

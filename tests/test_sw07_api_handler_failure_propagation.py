@@ -180,28 +180,7 @@ def test_open_success_unchanged(tmp_path):
 
 
 # --------------------------------------------------------------------------- #
-# 3) copy_reply
-# --------------------------------------------------------------------------- #
-@pytest.mark.parametrize("exc", [ApiError("server", 500), ApiError("انتهى الوقت")])
-def test_copy_reply_operational_failure_propagates(tmp_path, exc):
-    ctx = _ctx(tmp_path, ExchangeClient(CONV, exchange_error=exc))
-    q = FakeQ(cb_refs.copy_payload(ctx.bot_data["db"], "A", 1))
-    with pytest.raises(OperationalApiFailure):
-        asyncio.run(h.copy_reply(_cb_update(q), ctx))
-    # copy_reply بيبعت رسالة جديدة (مش تعديل) — لسه رسالة واحدة، مفيش ازدواج
-    assert ctx.bot.messages and ctx.bot.messages[0][0] == str(exc)
-    assert q.edits == []
-
-
-def test_copy_reply_success_unchanged(tmp_path):
-    ctx = _ctx(tmp_path, ExchangeClient(CONV, "ب", "رد قابل للنسخ"))
-    q = FakeQ(cb_refs.copy_payload(ctx.bot_data["db"], "A", 1))
-    asyncio.run(h.copy_reply(_cb_update(q), ctx))  # مايرميش
-    assert ctx.bot.messages  # رد قابل للنسخ
-
-
-# --------------------------------------------------------------------------- #
-# 4) full_reply
+# 3) full_reply
 # --------------------------------------------------------------------------- #
 def test_full_reply_operational_failure_propagates(tmp_path):
     ctx = _ctx(tmp_path, ExchangeClient(CONV, exchange_error=ApiError("gateway", 503)))
