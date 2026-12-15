@@ -7538,7 +7538,7 @@ separate authorized step.
 
 ## 2026-12-11 — Remove Watcher / manual follow-ups
 
-**Branch:** `agent/remove-watcher` (working tree, uncommitted). Parent commit `9e66ffa`.
+**Branch:** `main` (fast-forwarded from `agent/remove-watcher`). Commit `d9db7e0`; pushed to `origin/main`.
 
 **Goal:** remove the Watcher feature end to end: polling loop, watch/unwatch handlers and
 buttons, watch lifecycle schema, notifier ownership coupling, and all feature tests/docs.
@@ -7577,4 +7577,4 @@ Keep the notifier and outbox behavior intact.
 **Known impact / not verified**
 - The disabled review subsystem still authorizes through legacy `watched.chat_id`; no
   production path creates new watch rows, so review remains limited to existing legacy rows.
-- No commit/push/PR/deploy; independent review and CI are not run.
+- Committed and pushed to `origin/main`; no PR/deploy; independent review and CI are not run.
