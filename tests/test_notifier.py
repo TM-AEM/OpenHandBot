@@ -12,7 +12,6 @@ from telegram.error import RetryAfter, TelegramError
 
 from bot.db import Database
 from bot.notifier import MAX_NOTIFY_RETRIES, Notifier, get_status, is_terminal
-from bot.watcher import Watcher
 
 
 class FakeBot:
@@ -193,84 +192,6 @@ def test_re_enabling_does_not_send_backlog(tmp_path):
 
 
 # ------------------------------------------------------------------- dedupe/watch
-def test_watched_conversation_snapshot_recorded_without_delivery(tmp_path):
-    n, db, bot = make_notifier(tmp_path, one_page([conv("c1", "finished")]))
-    db.add_watched("c1", "عنوان")
-    seed(db, "c1", "running")
-    asyncio.run(n.tick())
-    assert bot.sent == []
-    # اللقطة اتعلمت "محسوبة" رغم إن التسليم اتخطّى (ملكية المراقب).
-    assert db.get_notification_state("c1").notified_status == "finished"
-
-
-def test_no_duplicate_after_unwatch(tmp_path):
-    n, db, bot = make_notifier(tmp_path, one_page([conv("c1", "finished")]))
-    db.add_watched("c1", "عنوان")
-    seed(db, "c1", "running")
-    asyncio.run(n.tick())  # اتخطّى (متزاوج مع المراقب)
-    db.remove_watched("c1")
-    asyncio.run(n.tick())  # بعد إزالة المتابعة
-    assert bot.sent == []  # مفيش إشعار مكرّر
-
-
-def test_watcher_notification_then_notifier_does_not_duplicate(tmp_path):
-    db = Database(str(tmp_path / "t.sqlite3"))
-    db.add_watched("c1", "عنوان")
-
-    class Combined:
-        async def search_conversations(self, limit=20, page_id=None):
-            return {"items": [conv("c1", "finished")], "next_page_id": None}
-
-        async def get_conversations(self, ids):
-            return [conv("c1", "finished")]
-
-        async def get_last_reply(self, cid):
-            return "تم"
-
-    bot = FakeBot()
-    asyncio.run(Watcher(Combined(), db, bot, chat_id=1).tick())
-    assert len(bot.sent) == 1  # المراقب بلّغ
-    db.remove_watched("c1")
-    asyncio.run(Notifier(Combined(), db, bot, chat_id=1).tick())
-    assert len(bot.sent) == 1  # المُبلّغ ما كرّرش
-
-
-def test_watcher_send_during_notifier_fetch_does_not_duplicate(tmp_path):
-    """سباق مؤكّد (NTF-06/07.1): المراقب بيبلّغ *أثناء* مرحلة جلب المُبلّغ.
-
-    المُبلّغ بيقرأ اللقطة قبل الجلب؛ لو اعتمد عليها كان هيعيد نفس الإشعار. القراءة
-    الطازجة وقت قرار التسليم بتسدّ النافذة. الاختبار ده متشابك (مش تتابعي).
-    """
-    db = Database(str(tmp_path / "t.sqlite3"))
-    db.add_watched("c1", "عنوان")
-    db.upsert_notification_state("c1", status="running", notified_status="running", updated_at="t")
-    sent: list[str] = []
-
-    class Bot:
-        async def send_message(self, chat_id=None, text=None, **kw):
-            sent.append(text)
-
-        async def send_document(self, chat_id=None, document=None, **kw):
-            sent.append("DOC")
-
-    class WatcherClient:
-        async def get_conversations(self, ids):
-            return [conv("c1", "finished")]
-
-        async def get_last_reply(self, cid):
-            return "تم"
-
-    class NotifierClient:
-        async def search_conversations(self, limit=20, page_id=None):
-            # محاكاة المراقب وهو ببلّغ *أثناء* جلب المُبلّغ (نفس الحلقة، متشابك).
-            await Watcher(WatcherClient(), db, Bot(), chat_id=1).tick()
-            return {"items": [conv("c1", "finished")], "next_page_id": None}
-
-    asyncio.run(Notifier(NotifierClient(), db, Bot(), chat_id=1).tick())
-    assert len(sent) == 1, f"expected 1 notification, got {len(sent)}: {sent}"
-
-
-# -------------------------------------------------------------------- retries
 def test_telegram_failure_keeps_state_and_retries(tmp_path):
     n, db, bot = make_notifier(tmp_path, one_page([conv("c1", "finished")]), bot=FakeBot(fail=True))
     seed(db, "c1", "running")
@@ -381,68 +302,6 @@ def test_start_stop_single_task(tmp_path):
 
 
 # ------------------------------------------------- sandbox-status alignment (NTF-09)
-class _TerminalClient:
-    def __init__(self, conv):
-        self._conv = conv
-
-    async def search_conversations(self, limit=20, page_id=None):
-        return {"items": [self._conv], "next_page_id": None}
-
-    async def get_conversations(self, ids):
-        return [self._conv]
-
-    async def get_last_reply(self, cid):
-        return "تم"
-
-    async def get_reply_since(self, cid, since):
-        return "تقرير"
-
-
-@pytest.mark.parametrize("sandbox", ["ERROR", "MISSING"])
-def test_watcher_then_notifier_single_notification_for_sandbox_error(tmp_path, sandbox):
-    """عيب مؤكّد (NTF-08/09.1): نفس المحادثة، المراقب والمُبلّغ لازم يستخدموا نفس الحالة.
-
-    execution_status نهائي + sandbox_status=ERROR/MISSING ⇒ الاتنين "sandbox_error"،
-    فإشعار واحد بس، واللقطة متسقة (notified_status == status).
-    """
-    c = {"id": "c1", "title": "عنوان", "execution_status": "finished", "sandbox_status": sandbox}
-    db = Database(str(tmp_path / "t.sqlite3"))
-    db.add_watched("c1", "عنوان")
-    db.set_last_state("c1", "running")
-    db.upsert_notification_state("c1", status="running", notified_status="running", updated_at="t")
-    sent = []
-
-    class Bot:
-        async def send_message(self, chat_id=None, text=None, **kw):
-            sent.append(text)
-
-        async def send_document(self, chat_id=None, document=None, **kw):
-            sent.append("DOC")
-
-    client = _TerminalClient(c)
-    notifier = Notifier(client, db, Bot(), chat_id=1)
-    # نفس ربط التطبيق: المراقب يسجّل عبر المُبلّغ (نقطة التنسيق) قبل إزالة المتابعة.
-    asyncio.run(
-        Watcher(
-            client, db, Bot(), chat_id=1,
-            on_owner_delivery=lambda cid, st, now, expected_watch_seq,
-            expected_generation, expected_transition_seq=None: (
-                notifier.record_notification_sent_if_current(
-                    cid, st, now, expected_watch_seq, expected_generation,
-                    expected_transition_seq,
-                )
-            ),
-        ).tick()
-    )
-    assert len(sent) == 1  # المراقب بلّغ مرة واحدة
-    asyncio.run(notifier.tick())
-    assert len(sent) == 1  # المُبلّغ ما كرّرش نفس الحالة
-    st = db.get_notification_state("c1")
-    assert st.status == "sandbox_error"
-    assert st.notified_status == "sandbox_error"  # لقطة متسقة
-
-
-# --------------------------- NTF-11: persistence-failure retry in the notifier
 class _FailFinalStateDb(Database):
     """بتفشل لما تسجّل حالة نهائية ناجحة (`notified_status == status`)، وبعدها بتنجح.
 
@@ -722,21 +581,6 @@ def test_notifier_marker_write_failure_is_acknowledged_window(tmp_path):
     db.close()
 
 
-def test_notifier_watched_owner_marker_does_not_duplicate(tmp_path):
-    """OHB2-08-01: محادثة مملوكة للمراقب ما بتتكرّرش — المُبلّغ يسجّل اللقطة بدون إرسال."""
-    n, db, bot = make_notifier(tmp_path, one_page([conv("c1", "finished")]))
-    seed(db, "c1", "running")
-    db.add_watched("c1", "عنوان")
-    db.set_last_state("c1", "running")
-
-    asyncio.run(n.tick())
-
-    assert bot.sent == []  # المُبلّغ ما بعتش (ملكية المراقب)
-    assert db.get_notifier_pending("c1") is None  # مفيش علامة معلّقة للمُبلّغ
-    assert db.get_notification_state("c1").notified_status == "finished"
-    db.close()
-
-
 def test_notifier_retry_budget_still_enforced(tmp_path):
     """ميزانية المحاولات لسه شغالة (ما اتغيّرتش) — بعد الحد مايتحاولش تاني."""
     n, db, bot = make_notifier(tmp_path, one_page([conv("c1", "finished")]), bot=_FlakyBot(fails=999))
@@ -1006,19 +850,6 @@ def test_inbox_not_recorded_when_disabled(tmp_path):
     n, db, bot = make_notifier(tmp_path, one_page([conv("c1", "finished")]))
     seed(db, "c1", "running")
     db.set_notifications_enabled(False)
-
-    asyncio.run(n.tick())
-
-    assert bot.sent == []
-    assert db.count_inbox() == 0
-    db.close()
-
-
-def test_inbox_not_recorded_when_watched(tmp_path):
-    """شات متابَع ⇒ المُبلّغ ما يبعتش (المراقب هو المالك) ⇒ مفيش تسجيل في الصندوق."""
-    n, db, bot = make_notifier(tmp_path, one_page([conv("c1", "finished")]))
-    seed(db, "c1", "running")
-    db.add_watched("c1", "t")
 
     asyncio.run(n.tick())
 

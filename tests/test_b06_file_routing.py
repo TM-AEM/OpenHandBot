@@ -1,7 +1,7 @@
 """OHB2-09-06 (B-06-04): مسار ملفات/تفاصيل البوت لازم يعدّي من `FileService`.
 
 المشكلة اللي بنغطّيها: معالجات البوت (`list_files`/`show_file`/`show_status`/
-`watch_conversation`/`open_conversation`/`copy_reply`/`full_reply`)
+`open_conversation`/`copy_reply`/`full_reply`)
 كانت بتستخدم عميل خام (`client.list_files`/`client.read_file` غير المحدود) وتفويض مكرّر.
 الاختبارات دي بتثبت إن المسار بقى يعدّي من **نفس** عقد `FileService`:
 
@@ -177,25 +177,6 @@ def test_show_status_other_owner_denied(tmp_path):
     assert "مش مسموح" in update.callback_query.edits[-1]
 
 
-# ---------------------------------------------------------------- watch
-def test_watch_other_owner_not_added(tmp_path):
-    client = FileFlowClient(conv_owner="someone-else")
-    ctx = _ctx_with(tmp_path, client)
-    update = _cb_update(1, "watch:c1")
-    asyncio.run(h.watch_conversation(update, ctx))
-    assert ctx.bot_data["db"].is_watched("c1") is False
-    assert "مش مسموح" in update.callback_query.edits[-1]
-
-
-def test_watch_owner_adds(tmp_path):
-    client = FileFlowClient()
-    ctx = _ctx_with(tmp_path, client)
-    update = _cb_update(1, "watch:c1")
-    asyncio.run(h.watch_conversation(update, ctx))
-    assert ctx.bot_data["db"].is_watched("c1") is True
-
-
-# ---------------------------------------------------------------- identity cache
 def test_identity_cache_shared_single_users_me_call(tmp_path):
     client = FileFlowClient(files=["a.py"])
     ctx = _ctx_with(tmp_path, client)

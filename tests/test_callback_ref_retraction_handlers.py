@@ -7,7 +7,7 @@
 
 الاختبارات دي بتشغّل الـhandlers الحقيقية وبتتحقق من **صفوف القاعدة** فعلًا، وبتغطي
 الخمسة مواقع إصدار: `_conversation_actions_or_files`، `_open_conversation_view`،
-`watch_conversation`، `show_status`.
+`show_status`.
 """
 from __future__ import annotations
 
@@ -212,34 +212,7 @@ def test_r02_site_open_success_keeps_refs(tmp_path):
 
 
 # ---------------------------------------------------------------- site 3: watch
-def _watch(tmp_path, *, monkeypatch=None, bot=None):
-    ctx = make_ctx(tmp_path, bot=bot or Bot())
-    q = CQ(f"watch:{CID}")
-    asyncio.run(h.watch_conversation(make_update(q), ctx))
-    return ctx
 
-
-def test_r02_site_watch_render_failure_retracts(tmp_path, monkeypatch):
-    ctx = make_ctx(tmp_path)
-    created = _patch_render(monkeypatch, issue=2)
-    q = CQ(f"watch:{CID}")
-    with pytest.raises(ValueError):
-        asyncio.run(h.watch_conversation(make_update(q), ctx))
-    assert len(created) == 2
-    assert _count(ctx.bot_data["db"]) == 0
-
-
-def test_r02_site_watch_ambiguous_delivery_has_no_refs_to_retain(tmp_path):
-    ctx = _watch(tmp_path, bot=Bot(fail_delivery=True))
-    assert _count(ctx.bot_data["db"]) == 0
-
-
-def test_r02_site_watch_success_has_no_refs(tmp_path):
-    ctx = _watch(tmp_path)
-    assert _count(ctx.bot_data["db"]) == 0  # لوحة المتابعة بلا رد ⇒ مفيش مراجع
-
-
-# ------------------------------------------------------------ site 4: status
 def _run_status(tmp_path, *, bot=None):
     ctx = make_ctx(tmp_path, bot=bot or Bot())
     db = ctx.bot_data["db"]

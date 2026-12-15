@@ -542,9 +542,9 @@ async def _authorized_conversation(
     القديم)، ولسه **مفيش أي جلب بيانات محمية** غير الميتاداتا المتفوَّض عليها.
 
     F-1: بنمرّر قاعدة بيانات البوت (`bot_data["db"]`) عشان فرض شاهد الحذف يحصل **قبل**
-    أي نداء بعيد — أي مسار بيمرّ من هنا (فتح/حالة/رد/ملفات/متابعة/حذف)
+    أي نداء بعيد — أي مسار بيمرّ من هنا (فتح/حالة/رد/ملفات/حذف)
     يرفض الشات المتشاهد برسالة «مش موجود» من غير أي كشف. `allow_deleted=True` استثناء
-    مقصود لعمليتي watch/حذف بس.
+    مقصود لمسار الحذف بس.
     """
     conv, _status, message, _exc = await _authorized_conversation_status(
         client, context, conversation_id, allow_deleted=allow_deleted
@@ -586,7 +586,6 @@ async def _invalidate_refresh_target(update: Update, context: ContextTypes.DEFAU
 def _conversation_preview_fingerprint(
     text: str,
     conversation_id: str,
-    watched: bool,
     *,
     has_reply: bool,
     reply_cut: bool,
@@ -599,7 +598,6 @@ def _conversation_preview_fingerprint(
     """
     preview = kb.conversation_actions(
         conversation_id,
-        watched,
         has_reply=has_reply,
         reply_cut=reply_cut,
         files_cb=files_cb,
@@ -745,49 +743,6 @@ async def _is_deleted_with_retry(db, conversation_id: str) -> bool:
             await asyncio.sleep(delay)
 
 
-async def _remove_watched_with_retry(
-    remover, conversation_id: str, update_id=None, now=None, outcome=None
-) -> None:
-    """يُزيل متابعة الشات مع إعادة محاولة **محدودة** للفشل العابر بس (OHB2-SW-06).
-
-    `remover` = `watcher.unwatch` (لو المراقب متاح) أو `db.remove_watched` — الاتنين
-    معاملة `BEGIN IMMEDIATE` ذرّية بتكمّل أي تسليم معلّق ثم تحذف، والاتنين
-    **idempotent** (الحذف المكرّر no-op) فإعادة المحاولة آمنة (مفيش ازدواج أثر خارجي:
-    ما بتلمسش تليجرام).
-
-    `update_id`/`now`/`outcome` بتتمرّر كوسائط **مفتاحية** للمُزيل، فنتيجة التحديث
-    بتتسجّل في نفس معاملة الإزالة (OHB2-WP-07 / NEW-DEF-03).
-
-    نفس سياسة `_is_deleted_with_retry`/`_check_update_processed_with_retry`: الفشل العابر
-    (SQLite BUSY/LOCKED) بيتغطّى بمحاولات قصيرة (`_DEDUPE_RETRY_DELAYS` 0.25/0.5/1.0ث)،
-    وبعد استنفاد الميزانية (أو عند فشل دائم زي I/O/قاعدة تالفة) **بنرفع الاستثناء الأصلي**
-    (بـ traceback) بدل ما نبلعه. `asyncio.CancelledError` (BaseException) مايتـcaughtش هنا
-    خالص ⇒ الإلغاء ينتشر زي ما هو.
-    """
-    attempt = 0
-    while True:
-        try:
-            if outcome is None:
-                # توافق: مُزيل بسيط بمعامل واحد (اختبارات/استخدام مستقل).
-                remover(conversation_id)
-            else:
-                remover(
-                    conversation_id,
-                    update_id=update_id, now=now, outcome=outcome,
-                )
-            return
-        except Exception as exc:  # noqa: BLE001 — التصنيف بيقرّر: عابر يُعاد، دائم يُرفع
-            if not _is_transient_sqlite_error(exc) or attempt >= len(_DEDUPE_RETRY_DELAYS):
-                raise
-            delay = _DEDUPE_RETRY_DELAYS[attempt]
-            attempt += 1
-            log.warning(
-                "إلغاء متابعة الشات (%s): فشل SQLite عابر (%s) — إعادة محاولة %d/%d بعد %.2fث",
-                conversation_id, type(exc).__name__, attempt, len(_DEDUPE_RETRY_DELAYS), delay,
-            )
-            await asyncio.sleep(delay)
-
-
 def _is_operational_api_failure(exc: ApiError) -> bool:
     """OHB2-SW-07: هل الـ `ApiError` فشل upstream **حقيقي** لازم ينتشر بعد عرضه؟
 
@@ -842,7 +797,7 @@ async def dedupe_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     فقط: أوامر، تنقّل، أزرار قراءة) مش مسجّلة «معالَج»، فإعادة تسليمها بتعيد الرد. أغلبها
     قراءة/idempotent. التبديل `notif:toggle` (اللي بيغيّر حالة دائمة صغيرة) **بقى**
     مسجّلًا ذرّيًا مع التبديل (`Database.toggle_notifications_once`) — P3. باقي الأزرار
-    اللي بتغيّر حالة صغيرة (`watch:`/`unwatch:`) قابلة للتكرار عمدًا: الضغطة المكرّرة
+    اللي بتغيّر حالة صغيرة قابلة للتكرار عمدًا: الضغطة المكرّرة
     بتعيد نفس الأثر (upsert/إزالة) فمفيش ضرر، ومنعها كان يحتاج مسارًا موازيًا بلا قيمة.
     الالتزام القائم «تحديث واحد ⇒ قرار إرسال/إنشاء واحد» محفوظ بالكامل.
 
@@ -1597,7 +1552,6 @@ async def _open_conversation_view(
         return False
     _store_exchange(context, conversation_id, user_text, reply)
     db = context.bot_data["db"]
-    watched = db.is_watched(conversation_id)
     # R-01: النص من **نفس** الباني المشترك اللي `refresh` بيستخدمه، فالملاحظة بتاعة
     # المعرّف الطويل (F-05) موجودة في المسارين وبصمة المحتوى متطابقة.
     text, reply_cut = kb.conversation_view_text(
@@ -1613,7 +1567,6 @@ async def _open_conversation_view(
     with _issued_refs(context, conversation_id, update.effective_user.id) as refs:
         markup = kb.conversation_actions(
             conversation_id,
-            watched,
             has_reply=reply is not None,
             reply_cut=reply_cut,
             files_cb=files_cb,
@@ -1625,7 +1578,6 @@ async def _open_conversation_view(
         preview_fingerprint = _conversation_preview_fingerprint(
             text,
             conversation_id,
-            watched,
             has_reply=reply is not None,
             reply_cut=reply_cut,
             files_cb=files_cb,
@@ -1975,189 +1927,6 @@ async def send_reply_txt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await _safe_send_html(context.bot, chat_id, "تعذّر إرسال ملف النص دلوقتي، جرّب تاني.")
         return
     mark_explicitly_ignored(update, context)
-
-
-async def list_watches(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    q = update.callback_query
-    await _invalidate_refresh_target(update, context)
-    await _safe_answer(q)
-    if not _allowed(update, context.bot_data["config"]):
-        # OHB2-MANUAL-POLLING-HANDLER-OUTCOME: رفض تفويض مقصود ⇒ نتيجة صريحة.
-        _authorization_ignored(update, context)
-        return
-    page = int(q.data.split(":", 1)[1])
-    items = context.bot_data["db"].list_watched()
-    if not items:
-        await _safe_edit(q, "مفيش شاتات متابَعة.", reply_markup=kb.main_menu())
-        # OHB2-WP-07 (NEW-DEF-03 / NAV-04): المسح + النتيجة في **معاملة واحدة**، بعد العرض.
-        # قبل كده كان `clear_awaiting` بيـcommit في أول المعالج و`mark_explicitly_ignored`
-        # في نهاية كل فرع (commit تانٍ) ⇒ عطل بينهم يسيب حالة ممسوحة بلا نتيجة، وفشل
-        # `list_watched()`/`_safe_edit` كان يمسح الحالة قبل ما يفشل (fail-open للحدّ).
-        context.bot_data["db"].clear_awaiting_and_record_outcome(
-            update.effective_user.id, _update_id(update), outbox.now_iso(),
-            update_outcomes.EXPLICITLY_IGNORED,
-        )
-        return
-    start = page * PAGE_SIZE
-    chunk = items[start : start + PAGE_SIZE]
-    if not chunk:
-        page, start = 0, 0
-        chunk = items[:PAGE_SIZE]
-    has_more = len(items) > start + PAGE_SIZE
-    await _safe_edit(
-        q,
-        f"متابعاتي (صفحة {page + 1}) — {len(items)} شات:" + _long_id_note_for_items(chunk),
-        reply_markup=kb.watches_menu(chunk, page, has_more),
-    )
-    context.bot_data["db"].clear_awaiting_and_record_outcome(
-        update.effective_user.id, _update_id(update), outbox.now_iso(),
-        update_outcomes.EXPLICITLY_IGNORED,
-    )
-
-
-def _terminal_watch_message(conv: dict) -> str:
-    """رسالة صريحة عند طلب متابعة شات وصل لحالة نهائية بالفعل."""
-    state = get_status(conv)
-    label = state_label(state) or "حالة نهائية"
-    text = (
-        "الشات ده وصل لحالة نهائية بالفعل — مفيش متابعة جديدة اتسجلت."
-        f"\nالحالة: {label}"
-    )
-    if state == "waiting_for_confirmation":
-        text += "\nالشات مستني تأكيدك، افتح الموقع للمتابعة."
-    return text
-
-
-async def watch_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    q = update.callback_query
-    await _invalidate_refresh_target(update, context)
-    await _safe_answer(q)
-    if not _allowed(update, context.bot_data["config"]):
-        # OHB2-MANUAL-POLLING-HANDLER-OUTCOME: رفض تفويض مقصود ⇒ نتيجة صريحة.
-        _authorization_ignored(update, context)
-        return
-    conversation_id = q.data.split(":", 1)[1]
-    client = context.bot_data["client"]
-    db = context.bot_data["db"]
-    # OHB2-WATCH-CAS-ATOMIC-LIFECYCLE-SNAPSHOT: صف المتابعة وgeneration من SELECT
-    # واحد، قبل أي انتظار شبكة. لا توجد قراءتان منفصلتان يمكن أن يتسلل بينهما تغيير.
-    initial_watch, initial_watch_generation = db.get_watch_snapshot(conversation_id)
-    initial_watch_seq = initial_watch.watch_seq if initial_watch is not None else None
-    had_initial_watch = initial_watch is not None
-    # OHB2-09-06/A2-02: نفس عقد ملكية الشات قبل الإضافة (مفيش شات غير مملوك للمتابعة).
-    # F-1: `allow_deleted=True` — زر «متابعة» إعادة تفاعل صريح (طبقة القاعدة بتشيل الشاهد
-    # عبر `reengage=True`)، فمش مسار قراءة.
-    conv, status, message, auth_exc = await _authorized_conversation_status(
-        client, context, conversation_id, allow_deleted=True
-    )
-    if conv is None:
-        await _safe_edit(q, message)
-        # OHB2-WP-03 (DEF-004): الفشل التشغيلي (5xx/429/بلا كود) ⇒ `failed_transient`
-        # غير مؤهّل (fail-closed)؛ الرفض النهائي المتوقّع ⇒ تجاهل صريح مؤهّل.
-        if status is FileStatus.UPSTREAM_ERROR and not _is_expected_upstream_rejection(auth_exc):
-            mark_operational_failure(update, context, "watch_upstream_failure")
-            return
-        mark_explicitly_ignored(update, context)
-        return
-
-    state = get_status(conv)
-    if is_terminal(state):
-        # الحالة النهائية موجودة بالفعل: لا ننشئ صفًا لا يستطيع legacy watcher رؤية
-        # انتقاله (لأن last_state سيساوي الحالة النهائية نفسها). نعرض النتيجة فورًا
-        # ونترك أي صف قديم كما هو؛ الضغطة لا تدّعي تسجيل متابعة جديدة.
-        mark_explicitly_ignored(update, context)
-        watched = db.is_watched(conversation_id)
-        with _issued_refs(context, conversation_id, update.effective_user.id) as refs:
-            markup = kb.conversation_actions(
-                conversation_id,
-                watched,
-                files_cb=_files_open_cb(context, conversation_id),
-                refs=refs.issue,
-            )
-        await _safe_edit(q, _terminal_watch_message(conv), reply_markup=markup)
-        return
-
-    # NTF-19: لو الشات متابَع بالفعل، الضغطة دي إعادة نداء مكرّرة (double-tap) ⇒ نحافظ على
-    # المعرّف والعلامة المعلّقة (new_lifecycle=False). لو مش متابَع، الصف مش موجود فالـ INSERT
-    # بيعمل دورة جديدة بمعرّف جديد تلقائيًا.
-    # OHB2-WP-07 (NEW-DEF-03): الإضافة + `last_state` + نتيجة `durable_completed` في
-    # **معاملة واحدة** (كانوا 3 commits منفصلة ⇒ عطل بينهم يسيب متابعة بلا نتيجة).
-    registered = db.add_watched_and_record_outcome(
-        conversation_id, conv.get("title", ""), q.message.chat_id,
-        None if had_initial_watch else state,
-        _update_id(update), outbox.now_iso(),
-        update_outcomes.DURABLE_COMPLETED,
-        new_lifecycle=False, reengage=True,
-        expected_watch_seq=initial_watch_seq,
-        require_existing=had_initial_watch,
-        expected_watch_generation=initial_watch_generation,
-    )
-    if not registered:
-        # لا نعلن نجاحًا لم يحدث. الحالة الأشيع هنا: Watcher أكمل الصف أثناء انتظار
-        # الشبكة (أو تغيّرت دورة المتابعة)، فلا يجوز إعادة إنشائه من snapshot قديم.
-        if had_initial_watch:
-            text = "المتابعة دي خلصت أو اتغيّرت أثناء التسجيل — مفيش متابعة جديدة اتسجلت."
-        else:
-            text = "تعذّر تسجيل المتابعة — الشات مش متاح دلوقتي."
-        await _safe_edit(q, text)
-        mark_explicitly_ignored(update, context)
-        return
-    # R-02: بناء اللوحة عمل محلي — لو فشل، المراجع الصادرة تتسحب قبل أي تسليم.
-    with _issued_refs(context, conversation_id, update.effective_user.id) as refs:
-        markup = kb.conversation_actions(
-            conversation_id,
-            True,
-            files_cb=_files_open_cb(context, conversation_id),
-            refs=refs.issue,
-        )
-    await _safe_edit(
-        q,
-        "تمام، الشات اتضاف للمتابعة ✅",
-        reply_markup=markup,
-    )
-
-
-async def unwatch_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    q = update.callback_query
-    await _invalidate_refresh_target(update, context)
-    await _safe_answer(q)
-    if not _allowed(update, context.bot_data["config"]):
-        # OHB2-MANUAL-POLLING-HANDLER-OUTCOME: رفض تفويض مقصود ⇒ نتيجة صريحة.
-        _authorization_ignored(update, context)
-        return
-    conversation_id = q.data.split(":", 1)[1]
-    # NTF-17: نمرّ عبر المراقب (لو موجود) عشان أي تسليم معلّق في الذاكرة يتكمّل ذرّيًا،
-    # ومايحصلش إرسال مكرّر بعد إزالة المتابعة.
-    # OHB2-WP-07 (NEW-DEF-03): الإزالة **و** نتيجة `durable_completed` في معاملة واحدة.
-    # السطح القابل للاستبدال (`remover`) يفضل زي ما هو (SW-06 بيعتمد عليه لإعادة المحاولة)،
-    # بس بنمرّر النتيجة كوسائط مفتاحية عشان تتسجّل في نفس المعاملة.
-    watcher = context.bot_data.get("watcher")
-    remover = watcher.unwatch if watcher is not None else context.bot_data["db"].remove_watched
-    try:
-        # OHB2-SW-06: إعادة محاولة **محدودة** للفشل العابر (SQLite BUSY/LOCKED) بس.
-        await _remove_watched_with_retry(
-            remover, conversation_id, _update_id(update), outbox.now_iso(),
-            update_outcomes.DURABLE_COMPLETED,
-        )
-    except sqlite3.Error:
-        # OHB2-SW-06: الفشل الدائم (أو استنفاد إعادة المحاولات) مايتحوّلش لنجاح كاذب —
-        # نعرض رسالة متنقّحة + زر المحاولة، وبعدين **نرفع الاستثناء الأصلي** (بـ traceback)
-        # عشان المتصل/الإطار يشوف الفشل (مفيش ابتلاع، وفرصة إعادة محاولة حقيقية قائمة).
-        log.exception("تعذّر إزالة متابعة الشات %s", conversation_id)
-        # نبني نفس قائمة المتابعات تاني عشان زر المحاولة يفضل متاح (الشات لسه متابَع).
-        try:
-            items = context.bot_data["db"].list_watched()
-            markup = kb.watches_menu(items[:PAGE_SIZE], 0, len(items) > PAGE_SIZE)
-        except sqlite3.Error:
-            markup = None
-        await _safe_edit(
-            q,
-            "تعذّر إلغاء المتابعة دلوقتي (خطأ مؤقت في قاعدة البيانات). جرّب تاني."
-            + _long_id_note(conversation_id),
-            reply_markup=markup,
-        )
-        raise
-    await _safe_edit(q, "تمام، اتشال من المتابعة.")
 
 
 async def delete_conversation_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

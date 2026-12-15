@@ -117,7 +117,7 @@ CREATION_DISCARDED = "discarded"
 
 # OHB2-POST-PUB-01/F02: حالة إكمال الأثر المحلي لطلب الشات الجديد (إشعار الرابط +
 # تسجيل المتابعة). نفس عقد الـ outbox: `status=done` = الـ POST الخارجي اتأكد، و
-# `notify_state` = الأثر المحلي خلص. الـ watcher وقاعدة «مايتعادش الـ POST أبدًا» بيفضلوا
+# `notify_state` = الأثر المحلي خلص. قاعدة «مايتعادش الـ POST أبدًا» بتفضل
 # على `status` (done نهائي) — الإكمال المحلي مستقل تمامًا.
 CREATION_NOTIFY_NONE = ""
 CREATION_NOTIFY_PENDING = "pending"
@@ -533,14 +533,15 @@ COMPLETION_KIND_CREATION = "creation"
 
 # OHB2-08-05: صندوق الإشعارات (history) — سجل **تراكمي** للإشعارات اللي اتسلّمت فعلًا
 # على تيليجرام، عشان المستخدم يرجع يشوفها بعد ما الرسالة تتوه في الشات.
-# ده **مش** مصدر حقيقة جديد للتسليم: `notification_state`/`watched`/`notifier_pending`
+# ده **مش** مصدر حقيقة جديد للتسليم: `notification_state`/`notifier_pending`
 # هما اللي بيحكموا هل الإشعار اتبعت ولا لأ. الصندوق بيسجّل **بعد** نجاح الإرسال بس،
 # فبيبقى متسق مع التسليم الفعلي (مفيش ازدواج ومفيش إشعار وهمي).
 # أنواع الإشعارات (kind) اللي بتتكتب في الصندوق.
-INBOX_KIND_TERMINAL = "terminal"       # شات متابَع وصل حالة نهائية (المراقب)
-INBOX_KIND_TIMEOUT = "timeout"         # انتهت مهلة متابعة (24 ساعة)
-INBOX_KIND_MISSING = "missing"         # شات متابَع اختفى من OpenHands
-INBOX_KIND_STALE_REPORT = "stale_report"  # مفيش تقرير جديد بعد البرومبت
+# الأنواع القديمة محفوظة لقراءة صفوف تاريخية فقط؛ لا كاتب جديد ليها.
+INBOX_KIND_TERMINAL = "terminal"
+INBOX_KIND_TIMEOUT = "timeout"
+INBOX_KIND_MISSING = "missing"
+INBOX_KIND_STALE_REPORT = "stale_report"
 INBOX_KIND_PROACTIVE = "proactive"     # إشعار استباقي عام (المُبلّغ)
 # OHB2-OPENHANDS-WAIT-UNTIL-TERMINAL-STATUS: حالة جلب التقرير، منفصلة عن حالة المزود.
 REPORT_STATE_NOT_REQUESTED = "not_requested"
@@ -755,38 +756,17 @@ def normalize_message_identity(
 
 @dataclass
 class Watched:
+    """Legacy conversation-ownership row.
+
+    No background component writes or schedules these rows. They are retained for the
+    disabled review subsystem, which uses the persisted chat_id as its ownership proof.
+    """
+
     conversation_id: str
     title: str
     last_state: str | None
     chat_id: int | None = None
-    # وقت (UTC ISO) آخر برومبت اتبعت للشات ده. لو موجود، المراقب ما يعلنش الانتهاء
-    # غير لو لقى تقرير أحدث منه (U01). NULL = متابعة يدوية بدون برومبت.
-    submitted_at: str | None = None
     added_at: str | None = None
-    # TASK 54: عدد محاولات إشعار الانتهاء الفاشلة المتتالية. بيترجع 0 عند بداية دورة
-    # إشعار جديدة (حالة غير منتهية جديدة) أو عند إضافة/تحديث المتابعة، وبيمنع تكرار
-    # نفس الإشعار بلا حد بعد استنفاد ميزانية المحاولات.
-    retry_count: int = 0
-    # NTF-13: حالة انتهاء اتّبعت لتليجرام (اتقبلت) لكن تسجيلها الدائم لسه معلّق. NULL =
-    # مفيش تسليم معلّق. بتتكتب بعد نجاح الإرسال وقبل التسجيل، وبتتمسح بعد التسجيل الدائم.
-    pending_delivery_state: str | None = None
-    # NTF-19: معرّف ثابت لكل دورة متابعة (عمود دائم `watch_seq`)، بيتولّد عند الإنشاء/التجديد.
-    # التلميحات in-memory (`_marker_pending`) بتتبط بيه، فمتابعة جديدة بمعرّف جديد ما تتأثّرش
-    # بتلميح قديم. مش مشتقّ من hash() ولا من الوقت.
-    watch_seq: str = ""
-    # آخر وقت نجح فيه استطلاع OpenHands لهذه المتابعة (UTC ISO). NULL = لم ينجح
-    # استطلاع بعد، أو بدأت دورة متابعة/برومبت جديدة. يُستخدم للتشخيص واستعادة
-    # السياق بعد restart، ولا يعني أن المهمة انتهت.
-    last_verified_at: str | None = None
-    # حالة جلب التقرير النهائي. مستقلة عن حالة المزود: pending يعني أن المزود أكّد
-    # terminal لكن التقرير لم يظهر بعد، ولا يعني النجاح أو الفشل.
-    report_state: str | None = None
-    # عدد محاولات الاستطلاع الفاشلة المتتالية وموعد المحاولة القادمة (UTC ISO).
-    poll_failures: int = 0
-    next_check_at: str | None = None
-    # Transient lifecycle generation captured with the row in one read. It is not
-    # persisted on `watched`; every watcher write must match this value atomically.
-    generation: int = 0
 
 
 @dataclass
@@ -839,7 +819,7 @@ class NotificationState:
     # نهائية. بيزيد **مرة واحدة عند اكتشاف** انتقال جديد (مش عند التسليم)، ويثبت خلال كل
     # إعادات المحاولة لنفس الانتقال ⇒ إعادة الاستطلاع/إعادة التشغيل لنفس الانتقال تعيد نفس
     # الرقم (idempotent)، وانتقال جديد لنفس الحالة (finished→running→finished) بياخد رقمًا
-    # جديدًا ⇒ حدث منفصل. ده الهوية الموحّدة بين المراقب والمُبلّل.
+    # جديدًا ⇒ حدث منفصل. ده الهوية الموحّدة لكل كتّاب الإشعارات.
     transition_seq: int = 0
     # OHB2-08-05 (Batch 3R-FIX2): الحالة النهائية اللي «عصر» `transition_seq` الحالي بيخصّها.
     # بتمنع ترقية العدّاد مرتين لنفس الانتقال المتكرّر، وبتتصفّر عند رؤية حالة غير نهائية
@@ -1164,7 +1144,7 @@ class InboxItem:
     delivered_at: str | None = None
     last_error: str | None = None
     next_retry_at: str | None = None
-    # OHB2-08-05 (Batch 3R): وجهة التسليم المحفوظة مع الحدث (المراقب/المُبلّغ) عشان
+    # OHB2-08-05 (Batch 3R): وجهة التسليم المحفوظة مع الحدث (المُبلّغ) عشان
     # إعادة المحاولة/الاسترجاع يقدروا يبعتوا الحدث حتى لو صف المتابعة اتشال.
     chat_id: int | None = None
     # OHB2-08-05 (Batch 3R-FIX2): الحالة **المرصودة** عند إنشاء الحدث — **وصفية** بس
@@ -1176,7 +1156,7 @@ class InboxItem:
     transition_seq: int | None = None
     # OHB2-08-05 (Batch 3R-FIX2-F1): رمز حجز ذرّي (claim lease) لمحاولة تسليم جارية. NULL =
     # مش محجوز (متاح للاسترجاع). بيتكتب في معاملة ذرّية قبل الإرسال وبيتشال بعد المحاولة،
-    # فبيمنع المراقب والمُبلّل من إرسال نفس الحدث معًا في نفس اللحظة. مش هُوية دائمة.
+    # فبيمنع المُبلّل من إرسال نفس الحدث مرتين في نفس اللحظة. مش هُوية دائمة.
     claim_token: str | None = None
     # وقت أخذ الحجز (ISO). بيسمح بحجز له مدة صلاحية: حجز قديم (من عملية وقعت) بيتحرّر تلقائيًا.
     claim_at: str | None = None
@@ -1184,10 +1164,6 @@ class InboxItem:
     # (ظاهر في الصندوق العادي). وقت ISO = مؤرشف (مخفي من العادي، بيظهر في عرض الأرشيف).
     # الأرشفة **قابلة للعكس** (`archived_at` بس، مفيش أي مساس بالتسليم/العملية/القراءة).
     archived_at: str | None = None
-    # F4: هوية دورة المتابعة **وقت إنشاء الحدث**، مش وقت استرجاعه. `None` في
-    # `origin_watch_generation` = صف قديم/غير موثوق ⇒ ممنوع يكتب `notification_state`.
-    origin_watch_seq: str | None = None
-    origin_watch_generation: int | None = None
 
     @property
     def unread(self) -> bool:
@@ -1269,7 +1245,7 @@ class Database:
     def __init__(self, path: str) -> None:
         self._conn = sqlite3.connect(path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
-        # WAL + busy_timeout عشان الكتابة من الـ handlers والمراقب في وقت واحد
+        # WAL + busy_timeout عشان الكتابة من الـ handlers والمُبلّل في وقت واحد
         # ما ترميش "database is locked".
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA busy_timeout=5000")
@@ -1282,17 +1258,6 @@ class Database:
             raise RuntimeError(
                 "PRAGMA foreign_keys=ON لم يُفعَّل على اتصال الإنتاج (fail-closed)"
             )
-        # NTF-20: hook اختياري ينسّق التلميح in-memory للتسليم المعلّق قبل بدء دورة متابعة
-        # جديدة. المراقب بيسجّله (زي set_owner_delivery) عشان كل مستدعي `add_watched`
-        # (handlers/outbox/creation) يستفيد من غير ما يعرف المراقب.
-        self.on_new_watch_lifecycle = None
-        # OHB2-08-03: hook اختياري **مكمّل** ينسّق دليل التسليم in-memory (تلميح
-        # `_marker_pending` اللي بيتسجّل لما كتابة العلامة الدائمة نفسها تفشل) عند إزالة
-        # المتابعة. المراقب بيسجّله (زي `on_new_watch_lifecycle`)، فأي مسار إزالة (الـ
-        # handlers أو fallback `db.remove_watched` لما المراقب مش متاح) ينسّق
-        # التلميح بدل ما يسيبه معلّق ⇒ مايحصلش إشعار مكرّر. اختياري: لو None (استخدام
-        # مستقل) السلوك زي ما هو. بيرمي لو فشل، فالإزالة ما تتكمّلش (fail-safe).
-        self.on_unwatch = None
         # OHB2-POST-PUB-01/F06: نتيجة فحص التكامل عند بدء التشغيل. None = لسه ماتفحصش،
         # True = سليم، False = فشل/غير مؤكد. الـ readiness بيعتمد عليها (ما بيعلنش READY
         # قبل ما الفحص المطلوب ينجح فعلاً).
@@ -1311,24 +1276,7 @@ class Database:
                 title           TEXT NOT NULL DEFAULT '',
                 last_state      TEXT,
                 chat_id         INTEGER,
-                submitted_at    TEXT,
-                added_at        TEXT,
-                retry_count     INTEGER NOT NULL DEFAULT 0,
-                pending_delivery_state TEXT,
-                watch_seq       TEXT,
-                last_verified_at TEXT,
-                report_state    TEXT,
-                poll_failures   INTEGER NOT NULL DEFAULT 0,
-                next_check_at   TEXT
-            );
-            -- OHB2-WATCH-CAS-NO-INITIAL-ROW-RACE: دليل دورة متابعة دائم، صف واحد
-            -- لكل محادثة. يبقى بعد حذف صف `watched` (وبعد حذف المحادثة) حتى يستطيع
-            -- handler قديم اكتشاف أن دورة أحدث حدثت أثناء authorization. لا يوجد
-            -- سجل لكل حدث؛ النمو محدود بعدد المحادثات لا بعدد دورات watch/unwatch.
-            CREATE TABLE IF NOT EXISTS watch_lifecycles (
-                conversation_id TEXT PRIMARY KEY,
-                generation      INTEGER NOT NULL DEFAULT 0,
-                updated_at      TEXT
+                added_at        TEXT
             );
             CREATE TABLE IF NOT EXISTS user_state (
                 telegram_id INTEGER PRIMARY KEY,
@@ -1470,9 +1418,7 @@ class Database:
                 transition_seq  INTEGER,
                 claim_token     TEXT,
                 claim_at        TEXT,
-                archived_at     TEXT,
-                origin_watch_seq        TEXT,
-                origin_watch_generation INTEGER
+                archived_at     TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_inbox_unread ON notification_inbox(read_at);
             CREATE INDEX IF NOT EXISTS idx_inbox_conversation
@@ -1938,58 +1884,13 @@ class Database:
         columns = {r["name"] for r in self._conn.execute("PRAGMA table_info(watched)")}
         if "chat_id" not in columns:
             self._conn.execute("ALTER TABLE watched ADD COLUMN chat_id INTEGER")
+        if "added_at" not in columns:
+            self._conn.execute("ALTER TABLE watched ADD COLUMN added_at TEXT")
         state_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(user_state)")}
         if state_cols and "awaiting_at" not in state_cols:
             self._conn.execute("ALTER TABLE user_state ADD COLUMN awaiting_at TEXT")
         if state_cols and "awaiting_title" not in state_cols:
             self._conn.execute("ALTER TABLE user_state ADD COLUMN awaiting_title TEXT")
-        if "submitted_at" not in columns:
-            self._conn.execute("ALTER TABLE watched ADD COLUMN submitted_at TEXT")
-        if "added_at" not in columns:
-            self._conn.execute("ALTER TABLE watched ADD COLUMN added_at TEXT")
-        # TASK 54: عدّاد محاولات إشعار الانتهاء. عمود إضافي بقيمة افتراضية 0، فالصفوف
-        # القديمة بتاخد ميزانية محاولات كاملة من غير أي فقد بيانات.
-        if "retry_count" not in columns:
-            self._conn.execute(
-                "ALTER TABLE watched ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0"
-            )
-        # NTF-13: علامة تسليم معلّق (write-ahead). بتتكتب **بعد** ما تيليجرام يقبل رسالة
-        # انتهاء و**قبل** التسجيل الدائم، عشان إزالة المتابعة من أي مسار (أو إعادة تشغيل)
-        # تكمّل التسجيل الدائم بدل ما تتسيب حالة قديمة يعيد المُبلّغ إرسالها. عمود إضافي
-        # بقيمة NULL افتراضية ⇒ مفيش فقد بيانات للصفوف القديمة.
-        if "pending_delivery_state" not in columns:
-            self._conn.execute("ALTER TABLE watched ADD COLUMN pending_delivery_state TEXT")
-        # NTF-19: معرّف دورة المتابعة (عمود إضافي غير مدمّر). الصفوف القديمة بتاخد NULL ثم
-        # تتعبّى فورًا بمعرّف ثابت مولّد من SQLite (تحت)، فكل قراءة ترجّع نفس المعرّف.
-        if "watch_seq" not in columns:
-            self._conn.execute("ALTER TABLE watched ADD COLUMN watch_seq TEXT")
-        # OHB2-OPENHANDS-WAIT-UNTIL-TERMINAL-STATUS: آخر استطلاع ناجح. عمود إضافي
-        # nullable ⇒ الصفوف القديمة تفضل صالحة؛ لا يُستخدم كدليل انتهاء.
-        if "last_verified_at" not in columns:
-            self._conn.execute("ALTER TABLE watched ADD COLUMN last_verified_at TEXT")
-        # OHB2-OPENHANDS-WAIT-UNTIL-TERMINAL-STATUS: حالة جلب التقرير، وعدد محاولات
-        # الاستطلاع الفاشلة، وموعد المحاولة القادمة. كلها nullable/افتراضية ⇒ ترقية
-        # غير مدمّرة لقواعد موجودة.
-        if "report_state" not in columns:
-            self._conn.execute("ALTER TABLE watched ADD COLUMN report_state TEXT")
-        if "poll_failures" not in columns:
-            self._conn.execute(
-                "ALTER TABLE watched ADD COLUMN poll_failures INTEGER NOT NULL DEFAULT 0"
-            )
-        if "next_check_at" not in columns:
-            self._conn.execute("ALTER TABLE watched ADD COLUMN next_check_at TEXT")
-        # NTF-19: نعبّي المعرّف للصفوف القديمة بمعرّف ثابت **مولّد من SQLite** (randomblob)
-        # عشان القراءات المتكرّرة ترجّع نفس المعرّف (مايتولّدش عشوائيًا في كل قراءة).
-        self._conn.execute(
-            "UPDATE watched SET watch_seq = lower(hex(randomblob(16))) WHERE watch_seq IS NULL"
-        )
-        # OHB2-WATCH-CAS-NO-INITIAL-ROW-RACE: الصفوف الموجودة قبل إضافة الجدول
-        # تاخد دورة أساسية = 1؛ لا تُحذف أي صفوف ولا تتغيّر بيانات المتابعة.
-        self._conn.execute(
-            "INSERT OR IGNORE INTO watch_lifecycles(conversation_id, generation, updated_at) "
-            "SELECT conversation_id, 1, COALESCE(added_at, ?) FROM watched",
-            (datetime.now(timezone.utc).isoformat(),),
-        )
         # outbox اتعمل في 04A-4 من غير attempts؛ نضيفه لقواعد موجودة.
         outbox_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(outbox)")}
         if outbox_cols and "attempts" not in outbox_cols:
@@ -2148,7 +2049,7 @@ class Database:
         if inbox_cols and "chat_id" not in inbox_cols:
             self._conn.execute("ALTER TABLE notification_inbox ADD COLUMN chat_id INTEGER")
         # OHB2-08-05 (Batch 3R-FIX): الحالة المرصودة عند إنشاء الحدث — هوية الانتقال
-        # المنطقية المشتركة بين المراقب والمُبلّل. عمود إضافي nullable (الصفوف القديمة
+        # المنطقية المشتركة لكتّاب الإشعارات. عمود إضافي nullable (الصفوف القديمة
         # بتاخد NULL ⇒ مفيش فقد بيانات ولا تأثّر على القيد الموحّد).
         if inbox_cols and "transition_status" not in inbox_cols:
             self._conn.execute(
@@ -2179,16 +2080,6 @@ class Database:
             self._conn.execute(
                 "ALTER TABLE notification_inbox ADD COLUMN archived_at TEXT"
             )
-        # F4: هوية دورة المتابعة الأصلية للحدث. إضافي nullable: الصفوف القديمة
-        # تاخد NULL ⇒ تفشل بأمان عند محاولة كتابة `notification_state`.
-        if inbox_cols and "origin_watch_seq" not in inbox_cols:
-            self._conn.execute(
-                "ALTER TABLE notification_inbox ADD COLUMN origin_watch_seq TEXT"
-            )
-        if inbox_cols and "origin_watch_generation" not in inbox_cols:
-            self._conn.execute(
-                "ALTER TABLE notification_inbox ADD COLUMN origin_watch_generation INTEGER"
-            )
         if inbox_cols:
             self._conn.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_inbox_event_key "
@@ -2200,7 +2091,7 @@ class Database:
             self._conn.execute("DROP INDEX IF EXISTS idx_inbox_transition_unique")
             # OHB2-08-05 (Batch 3R-FIX2): قيد التفرّد الموحّد على **هوية الانتقال**
             # (`transition_seq`)، مش على وصف الحالة. ده اللي بيمنع ازدواج الإشعار لنفس
-            # الانتقال بين المراقب والمُبلّل، وفي نفس الوقت **مايحجبش** انتقالًا حقيقيًا
+            # الانتقال بين دورات المُبلّل، وفي نفس الوقت **مايحجبش** انتقالًا حقيقيًا
             # مختلفًا بنفس الحالة (ليه رقم عصر مختلف). الصفوف المعلّقة بس داخلة، والقديمة
             # (transition_seq=NULL) برّا. بيتعمل بعد ضمان الأعمدة عشان القواعد القديمة.
             self._conn.execute(
@@ -3670,516 +3561,6 @@ class Database:
             updated_at=row["updated_at"],
         )
 
-    # ----------------------------------------------------------------- watched
-    def get_watch_generation(self, conversation_id: str) -> int:
-        """يرجّع عدّاد دورة المتابعة الدائم (0 لو لا توجد دورة مسجّلة).
-
-        العدّاد محفوظ في `watch_lifecycles`، اللي يبقى موجودًا بعد حذف صف
-        `watched`؛ لذلك يصلح كدليل حياة (lifespan evidence) لا يفقده الـhandler
-        عند إعادة التسجيل من snapshot قديم.
-        """
-        row = self._conn.execute(
-            "SELECT generation FROM watch_lifecycles WHERE conversation_id=?",
-            (conversation_id,),
-        ).fetchone()
-        return int(row["generation"]) if row is not None else 0
-
-    def _bump_watch_generation_nocommit(self, conversation_id: str, now: str) -> None:
-        """يزيد عدّاد دورة المتابعة داخل معاملة المستدعي (بدون commit)."""
-        self._conn.execute(
-            "INSERT INTO watch_lifecycles(conversation_id, generation, updated_at) "
-            "VALUES(?, 1, ?) ON CONFLICT(conversation_id) DO UPDATE SET "
-            "generation=watch_lifecycles.generation+1, "
-            "updated_at=excluded.updated_at",
-            (conversation_id, now),
-        )
-
-    def add_watched(
-        self, conversation_id: str, title: str = "", chat_id: int | None = None,
-        *, new_lifecycle: bool = True, reengage: bool = False,
-    ) -> None:
-        # TASK 54: إضافة/تحديث المتابعة = بداية دورة إشعار جديدة ⇒ نصفّر عدّاد المحاولات
-        # عشان الإشعار الجديد ياخد ميزانية كاملة (مش ميزانية محاولات إشعار قديم).
-        # NTF-19: `new_lifecycle=True` (الافتراضي) = دورة متابعة جديدة ⇒ معرّف جديد
-        # (`watch_seq`)، فمتابعة جديدة ما تتأثّرش بتلميح in-memory قديم.
-        # NTF-20: لو فيه علامة تسليم معلّق **دائمة** (تسليم ممكن تيليجرام يكون قبله بالفعل
-        # بس تسجيله الدائم لسه معلّق)، ما نمسحهاش ونرميها — بنسجّلها (`notified_status=الحالة`)
-        # وبنمسح العلامة **في نفس المعاملة**، قبل ما نعمل الدورة الجديدة. كده الدليل ما
-        # يتفقدش (مفيش إشعار مكرّر من المُبلّغ) والدورة الجديدة تبدأ نظيفة. لو التسجيل فشل،
-        # المعاملة كلها بترجع والعلامة تفضل ⇒ إعادة محاولة آمنة (مفيش حذف صامت).
-        # `new_lifecycle=False` = إعادة نداء مكرّرة لنفس المتابعة (double-tap/إعادة محاولة):
-        # بنحدّث العنوان/الشات بس، وبنحافظ على المعرّف والعلامة المعلّقة وعدّاد المحاولات.
-        now = datetime.now(timezone.utc).isoformat()
-        # NTF-20: قبل بدء دورة جديدة، ننسّق أي تلميح in-memory للتسليم المعلّق (لو المراقب
-        # سجّل الـ hook). ده بيمنع فقد دليل تسليم اتّبعت فعلاً لما الـ handlers/outbox
-        # يبدأوا دورة جديدة من غير ما يعرفوا المراقب.
-        if new_lifecycle and self.on_new_watch_lifecycle is not None:
-            self.on_new_watch_lifecycle(conversation_id)
-        conn = self._conn
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            if not self._add_watched_nocommit(
-                conversation_id, title, chat_id, new_lifecycle=new_lifecycle,
-                reengage=reengage, now=now,
-            ):
-                conn.rollback()
-                return
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-
-    def _add_watched_nocommit(
-        self,
-        conversation_id: str,
-        title: str,
-        chat_id: int | None,
-        *,
-        new_lifecycle: bool,
-        reengage: bool,
-        now: str,
-    ) -> bool:
-        """جسم `add_watched` **داخل معاملة المستدعي** (بدون commit).
-
-        ترجّع False لو الشات عليه شاهد حذف دائم و`reengage=False` (المستدعي يعمل rollback)،
-        وTrue لو الصف اتكتب. الـ hook `on_new_watch_lifecycle` **بره** الدالة دي (بيكتب
-        في معاملته الخاصة).
-        """
-        conn = self._conn
-        # OHB2-C7 (RESURRECTION-FIX): منع الإحياء. لو الشات عليه شاهد حذف دائم، أي
-        # مسار إنشاء/تحديث متابعة (worker/outbox/استرجاع) بيترفض — إلا لو المستخدم
-        # أعاد التفاعل صريح (`reengage=True`، من مسار watch/prompt) فبنشيل الشاهد
-        # ونكمل دورة نظيفة. الفحص جوه BEGIN IMMEDIATE ⇒ محصّن ضد حذف متزامن.
-        if self.is_deleted(conversation_id):
-            if not reengage:
-                return False
-            self._clear_tombstone_nocommit(conversation_id)
-        if new_lifecycle:
-            row = conn.execute(
-                "SELECT pending_delivery_state FROM watched WHERE conversation_id=?",
-                (conversation_id,),
-            ).fetchone()
-            if row is not None and row["pending_delivery_state"]:
-                # تسجيل التسليم القديم قبل بدء الدورة الجديدة (نفس المعاملة).
-                self._mark_pending_delivered(
-                    conversation_id, row["pending_delivery_state"], now
-                )
-            conn.execute(
-                "INSERT INTO watched"
-                "(conversation_id, title, chat_id, added_at, retry_count, watch_seq) "
-                "VALUES(?, ?, ?, ?, 0, lower(hex(randomblob(16)))) "
-                "ON CONFLICT(conversation_id) DO UPDATE SET title=excluded.title, "
-                "chat_id=COALESCE(excluded.chat_id, watched.chat_id), "
-                "added_at=COALESCE(watched.added_at, excluded.added_at), "
-                "retry_count=0, pending_delivery_state=NULL, "
-                "last_verified_at=NULL, report_state=NULL, poll_failures=0, next_check_at=NULL, "
-                "watch_seq=lower(hex(randomblob(16)))",
-                (conversation_id, title, chat_id, now),
-            )
-        else:
-            conn.execute(
-                "INSERT INTO watched"
-                "(conversation_id, title, chat_id, added_at, retry_count, watch_seq) "
-                "VALUES(?, ?, ?, ?, 0, lower(hex(randomblob(16)))) "
-                "ON CONFLICT(conversation_id) DO UPDATE SET title=excluded.title, "
-                "chat_id=COALESCE(excluded.chat_id, watched.chat_id)",
-                (conversation_id, title, chat_id, now),
-            )
-        self._bump_watch_generation_nocommit(conversation_id, now)
-        return True
-
-    def add_watched_and_record_outcome(
-        self,
-        conversation_id: str,
-        title: str,
-        chat_id: int | None,
-        last_state: str | None,
-        update_id: int | None,
-        now: str,
-        outcome: str,
-        *,
-        new_lifecycle: bool = True,
-        reengage: bool = False,
-        reason: str | None = None,
-        expected_watch_seq: str | None = None,
-        require_existing: bool = False,
-        expected_watch_generation: int | None = None,
-    ) -> bool:
-        """OHB2-WP-07 (NEW-DEF-03): يضيف المتابعة **و`last_state`** ويسجّل النتيجة ذرّيًّا.
-
-        `watch_conversation` كان بيعمل `add_watched` (commit) ثم `set_last_state` (commit
-        تاني) ثم `mark_durable_completed` (commit تالت). أي عطل بينهم كان يسيب متابعة
-        **بلا نتيجة** (حجب حدّ الإقرار) أو بلا `last_state`. هنا التلاتة في **معاملة
-        واحدة** (`BEGIN IMMEDIATE`): إما كلهم يتحفظوا أو كلهم يتراجعوا. تعديل تيليجرام
-        يفضل **برّه** المعاملة (SQLite وتيليجرام مش معاملة موزّعة — عقد OHB2 §F.1).
-
-        `require_existing=True` يضيف شرط دورة متابعة (compare-and-swap) داخل نفس
-        المعاملة: لازم الصف الحالي موجود و`watch_seq` مطابق. ده يمنع handler قديم من
-        إعادة إنشاء صف حذفه Watcher أثناء انتظار الشبكة. في الحالة دي `last_state`
-        يفضل `None` عشان ما يكتبش snapshot قديم فوق قرار أحدث.
-
-        `expected_watch_generation` هو شرط دورة المتابعة **الدائم** (في
-        `watch_lifecycles.generation`). يلزم مطابقته قبل أي كتابة، حتى لو
-        `watched` كان غير موجود وقت الالتقاط؛ فدورة أُنشئت أو حُذفت أثناء
-        authorization تغيّر العدّاد وتُبطل العملية القديمة. `None` يحفظ سلوك
-        المستدعين القدامى.
-
-        ترجّع True لو الصف اتكتب، وFalse لو الشات محذوف و`reengage=False` أو شرط
-        الدورة لم يتحقق (مفيش كتابة، ومفيش نتيجة كمان — المستدعي بيتعامل معاها زي
-        `add_watched`).
-        """
-        if new_lifecycle and self.on_new_watch_lifecycle is not None:
-            self.on_new_watch_lifecycle(conversation_id)
-        conn = self._conn
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            if expected_watch_generation is not None:
-                gen_row = conn.execute(
-                    "SELECT generation FROM watch_lifecycles WHERE conversation_id=?",
-                    (conversation_id,),
-                ).fetchone()
-                current_generation = (
-                    int(gen_row["generation"]) if gen_row is not None else 0
-                )
-                if current_generation != expected_watch_generation:
-                    conn.rollback()
-                    return False
-            if require_existing:
-                row = conn.execute(
-                    "SELECT watch_seq FROM watched WHERE conversation_id=?",
-                    (conversation_id,),
-                ).fetchone()
-                if row is None or row["watch_seq"] != expected_watch_seq:
-                    conn.rollback()
-                    return False
-            if not self._add_watched_nocommit(
-                conversation_id, title, chat_id, new_lifecycle=new_lifecycle,
-                reengage=reengage, now=now,
-            ):
-                conn.rollback()
-                return False
-            if last_state is not None:
-                self._set_last_state_nocommit(conversation_id, last_state)
-            if update_id is not None:
-                self.mark_update_outcome(update_id, now, outcome, reason=reason, commit=False)
-            conn.commit()
-            return True
-        except Exception:
-            conn.rollback()
-            raise
-
-    def _mark_pending_delivered(self, conversation_id: str, status: str, now: str) -> None:
-        """NTF-20: يسجّل حالة تسليم معلّقة (`notified_status`) **داخل معاملة المستدعي**
-        بدون commit مستقل — يُستخدم لتسوية التسليم قبل بدء دورة متابعة جديدة."""
-        self.record_notification_sent(conversation_id, status, now, _commit=False)
-
-    def reconcile_pending_delivery(self, conversation_id: str) -> str | None:
-        """NTF-20: يسوّي أي علامة تسليم معلّق **دائمة** قبل بدء دورة متابعة جديدة.
-
-        بيرجّع الحالة اللي اتسجّلت (أو None لو مفيش علامة معلّقة). التسجيل والمسح في
-        معاملة واحدة (`BEGIN IMMEDIATE`): لو التسجيل فشل، العلامة تفضل ⇒ إعادة محاولة
-        آمنة. كتابة ضيّقة (عمود واحد + `notification_state`)، ما بتلمسش `watch_seq` ولا
-        دورة المتابعة. المراقب بيستخدمها عشان ينسّق الدورة الجديدة مع التلميح in-memory.
-        """
-        conn = self._conn
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            row = conn.execute(
-                "SELECT pending_delivery_state FROM watched WHERE conversation_id=?",
-                (conversation_id,),
-            ).fetchone()
-            if row is None or not row["pending_delivery_state"]:
-                conn.commit()
-                return None
-            status = row["pending_delivery_state"]
-            self._mark_pending_delivered(
-                conversation_id, status, datetime.now(timezone.utc).isoformat()
-            )
-            conn.execute(
-                "UPDATE watched SET pending_delivery_state=NULL WHERE conversation_id=?",
-                (conversation_id,),
-            )
-            conn.commit()
-            return status
-        except Exception:
-            conn.rollback()
-            raise
-
-    def set_pending_delivery(self, conversation_id: str, state: str) -> None:
-        """NTF-13: علامة write-ahead — تسليم انتهاء اتّبعت (اتقبل) لكن لسه ماتسجّلش دائمًا.
-
-        بتتكتب **بعد** نجاح الإرسال و**قبل** التسجيل الدائم. بتستخدمها إزالة المتابعة
-        لإكمال التسجيل من أي مسار، والمراقب للاسترجاع بعد إعادة التشغيل. كتابة ضيّقة
-        (عمود واحد) عشان مايتدهسش باقي الأعمدة.
-        """
-        self._conn.execute(
-            "UPDATE watched SET pending_delivery_state=? WHERE conversation_id=?",
-            (state, conversation_id),
-        )
-        self._conn.commit()
-
-    def set_pending_delivery_if_current(
-        self,
-        conversation_id: str,
-        state: str,
-        expected_watch_seq: str,
-        expected_generation: int,
-    ) -> bool:
-        """CAS: يكتب علامة التسليم فقط لو الدورة والـgeneration ما زالوا مطابقين."""
-        conn = self._conn
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            if not self._watch_current_nocommit(
-                conn, conversation_id, expected_watch_seq, expected_generation
-            ):
-                conn.rollback()
-                return False
-            self.set_pending_delivery(conversation_id, state)
-            return True
-        except Exception:
-            conn.rollback()
-            raise
-
-    def clear_pending_delivery(self, conversation_id: str) -> None:
-        """NTF-13: يمسح علامة التسليم المعلّق (بعد نجاح التسجيل الدائم)."""
-        self._conn.execute(
-            "UPDATE watched SET pending_delivery_state=NULL WHERE conversation_id=?",
-            (conversation_id,),
-        )
-        self._conn.commit()
-
-    def clear_pending_delivery_if_current(
-        self,
-        conversation_id: str,
-        expected_watch_seq: str,
-        expected_generation: int,
-    ) -> bool:
-        """CAS: يمسح علامة التسليم فقط لو الدورة والـgeneration ما زالوا مطابقين."""
-        conn = self._conn
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            if not self._watch_current_nocommit(
-                conn, conversation_id, expected_watch_seq, expected_generation
-            ):
-                conn.rollback()
-                return False
-            self.clear_pending_delivery(conversation_id)
-            return True
-        except Exception:
-            conn.rollback()
-            raise
-
-    def mark_submitted(self, conversation_id: str, submitted_at: str) -> None:
-        """يسجّل وقت إرسال آخر برومبت للشات (بيتحدّث مع كل برومبت جديد).
-
-        `last_verified_at` و`report_state` و`poll_failures` و`next_check_at` تُصفَّر لأن
-        نجاح استطلاع/تقرير الدورة السابقة لا يثبت شيئًا عن الدورة الجديدة.
-        """
-        self._conn.execute(
-            "UPDATE watched SET submitted_at=?, last_verified_at=NULL, report_state=NULL, "
-            "poll_failures=0, next_check_at=NULL WHERE conversation_id=?",
-            (submitted_at, conversation_id),
-        )
-        self._conn.commit()
-
-    def remove_watched(
-        self,
-        conversation_id: str,
-        *,
-        update_id: int | None = None,
-        now: str | None = None,
-        outcome: str | None = None,
-        reason: str | None = None,
-    ) -> bool:
-        """يشيل المتابعة، ويكمّل تسجيل أي تسليم معلّق — في معاملة ذرّية واحدة (NTF-15).
-
-        لو فيه علامة تسليم معلّق (اتّبعت لتليجرام بس تسجيله الدائم فشل)، بنسجّلها في
-        `notification_state` **قبل** حذف الصف، والاتنين في معاملة واحدة (`BEGIN IMMEDIATE`
-        + commit/rollback). كده لو التسجيل فشل، الحذف ما بيحصلش (مفيش ازدواج صامت)،
-        والاستثناء بيطلع للمستدعي. لو مفيش صف أصلاً، الحذف بيكمل عادي (سلوك متسق).
-
-        OHB2-08-03: قبل أي كتابة، بننسّق دليل التسليم in-memory عبر `on_unwatch` (لو
-        المراقب سجّله) — يثبّت أي تلميح مطابق كعلامة دائمة جوه نفس المعاملة، فالـ fallback
-        (لما المراقب مش متاح) ما يفقدش دليل تسليم اتّبعت فعلًا ⇒ مفيش إشعار مكرّر.
-
-        OHB2-WP-07 (NEW-DEF-03): لو `outcome` متمرّر (ومعه `update_id`)، بيتسجّل نتيجة
-        التحديث **في نفس المعاملة** (مع الإزالة وإكمال التسليم المعلّق) ⇒ مستحيل تتحفظ
-        إزالة بلا نتيجة أو نتيجة بلا إزالة. القيم الافتراضية (`None`) تحفظ السلوك القديم
-        بالحرف (إزالة فقط، بلا كتابة نتيجة). تعديل تيليجرام يفضل **برّه** المعاملة.
-        """
-        if self.on_unwatch is not None:
-            self.on_unwatch(conversation_id)
-        now = now or datetime.now(timezone.utc).isoformat()
-        conn = self._conn
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            self._remove_watched_nocommit(conversation_id, now)
-            if outcome is not None and update_id is not None:
-                self.mark_update_outcome(
-                    update_id, now, outcome, reason=reason, commit=False,
-                )
-            conn.commit()
-            return True
-        except Exception:
-            conn.rollback()
-            raise
-
-    def _remove_watched_nocommit(self, conversation_id: str, now: str) -> None:
-        """جسم `remove_watched` **داخل معاملة المستدعي** (بدون commit).
-
-        بيكمّل تسجيل أي تسليم معلّق (`pending_delivery_state`) ثم يحذف الصف — الاتنين
-        في نفس معاملة المستدعي. الحذف المكرّر no-op (idempotent). زيادة عدّاد
-        دورة المتابعة تحدث فقط لو كان هناك صف فعلي، وتبقى في نفس المعاملة.
-        """
-        conn = self._conn
-        row = conn.execute(
-            "SELECT pending_delivery_state FROM watched WHERE conversation_id=?",
-            (conversation_id,),
-        ).fetchone()
-        pending = row["pending_delivery_state"] if row else None
-        if pending:
-            # كتابة ضيّقة جوه نفس المعاملة (مفيش commit مستقل)، عشان التسجيل والحذف
-            # ينجحوا أو يفشلوا مع بعض.
-            self.record_notification_sent(conversation_id, pending, now, _commit=False)
-        deleted = conn.execute(
-            "DELETE FROM watched WHERE conversation_id=?", (conversation_id,)
-        ).rowcount
-        if deleted:
-            self._bump_watch_generation_nocommit(conversation_id, now)
-
-    def remove_watched_completing(
-        self,
-        conversation_id: str,
-        pending_status: str,
-        now: str | None = None,
-        *,
-        update_id: int | None = None,
-        outcome: str | None = None,
-        reason: str | None = None,
-    ) -> bool:
-        """يزيل المتابعة ويكمّل تسليمًا معلّقًا **معروفًا للمستدعي** في معاملة واحدة (NTF-17).
-
-        زي `remove_watched` بس الحالة المعلّقة بتيجي من المستدعي (الحالة اللي اتّبعت فعلًا
-        لما كتابة العلامة الدائمة نفسها فشلت). العلامة الدائمة، لو موجودة، بتاخد الأولوية
-        على القيمة المارّرة. بيرجّع True لو كان فيه صف واتشال، وFalse لو مفيش صف (no-op).
-        بيرمي لو التسجيل فشل (مفيش حذف جزئي — الذرّية محفوظة).
-
-        OHB2-08-03: بننسّق دليل in-memory عبر `on_unwatch` قبل أي كتابة (زي `remove_watched`).
-
-        OHB2-WP-07 (NEW-DEF-03): لو `outcome` متمرّر (ومعه `update_id`)، بيتسجّل نتيجة
-        التحديث في **نفس المعاملة** كمان. الافتراضي (`None`) يحفظ السلوك القديم.
-        """
-        if self.on_unwatch is not None:
-            self.on_unwatch(conversation_id)
-        now = now or datetime.now(timezone.utc).isoformat()
-        conn = self._conn
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            removed = self._remove_watched_completing_nocommit(
-                conversation_id, pending_status, now
-            )
-            if outcome is not None and update_id is not None:
-                self.mark_update_outcome(
-                    update_id, now, outcome, reason=reason, commit=False
-                )
-            conn.commit()
-            return removed
-        except Exception:
-            conn.rollback()
-            raise
-
-    def _remove_watched_completing_nocommit(
-        self, conversation_id: str, pending_status: str, now: str
-    ) -> bool:
-        """جسم `remove_watched_completing` **داخل معاملة المستدعي** (بدون commit).
-
-        ترجّع True لو كان فيه صف واتشال، وFalse لو مفيش صف (no-op، مفيش كتابة).
-        """
-        conn = self._conn
-        row = conn.execute(
-            "SELECT pending_delivery_state FROM watched WHERE conversation_id=?",
-            (conversation_id,),
-        ).fetchone()
-        if row is None:
-            return False
-        status = row["pending_delivery_state"] or pending_status
-        self.record_notification_sent(conversation_id, status, now, _commit=False)
-        conn.execute("DELETE FROM watched WHERE conversation_id=?", (conversation_id,))
-        self._bump_watch_generation_nocommit(conversation_id, now)
-        return True
-
-    def remove_watched_if_seq(
-        self,
-        conversation_id: str,
-        expected_watch_seq: str,
-        *,
-        expected_generation: int | None = None,
-    ) -> bool:
-        """NTF-23: إزالة ذرّية **مشروطة** بمعرّف دورة المتابعة (compare-and-swap).
-
-        بتحذف الصف بس لو `watch_seq` لسه مطابق للمعرّف الملتقَط (`expected_watch_seq`)،
-        وبتكمّل أي تسليم معلّق في نفس المعاملة. بتمنع سباق الإزالة من لقطة قديمة (NTF-22
-        M-1): لو دورة جديدة اتعملت أثناء `await` الشبكة، الـ `DELETE ... AND watch_seq=?`
-        بيفشل (صفري) فالدورة الجديدة تفضل سليمة.
-
-        OHB2-WATCH-WATCHER-SIDE-CAS: لو `expected_generation` متمرّر، الشرط بيشمل
-        `watch_lifecycles.generation` كذلك. `watch_seq` وحده ما بيكفيش لإعادة النداء
-        المكرّرة (double-tap) اللي بتحافظ على نفس `watch_seq` وتغيّر الـgeneration.
-
-        القرار كله في معاملة `BEGIN IMMEDIATE` واحدة؛ لو الدورة اتغيّرت (أو الصف مش
-        موجود)، بنرجّع False **بدون أي أثر** — مفيش لمس للعلامة المعلّقة ولا
-        `notification_state` (ما نكمّلش/نمسحش دليل دورة تانية).
-
-        بيرجّع True لو الصف المطابق اتشال، وFalse لو الصف مش موجود أو الدورة اتغيّرت.
-        بيرمي لو التسجيل فشل (المعاملة كلها بترجع، والصف بيفضل — retry آمن).
-
-        OHB2-08-03: بننسّق دليل in-memory عبر `on_unwatch` قبل أي كتابة. الـ hook مربوط
-        بمعرّف دورة المتابعة، فلو الدورة اتغيّرت (الصف مش هيتشال) التلميح المطابق للدورة
-        الحالية بيتثبّت كعلامة دائمة — إصلاح تلقائي غير ضار (الدليل مضمون بغض النظر عن
-        نتيجة الـ CAS).
-        """
-        if self.on_unwatch is not None:
-            self.on_unwatch(conversation_id)
-        conn = self._conn
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            guard_sql = ""
-            guard_params: tuple = ()
-            if expected_generation is not None:
-                guard_sql = (
-                    " AND COALESCE((SELECT l.generation FROM watch_lifecycles l "
-                    "WHERE l.conversation_id=?), 0)=?"
-                )
-                guard_params = (conversation_id, int(expected_generation))
-            row = conn.execute(
-                "SELECT pending_delivery_state FROM watched "
-                "WHERE conversation_id=? AND watch_seq=?" + guard_sql,
-                (conversation_id, expected_watch_seq, *guard_params),
-            ).fetchone()
-            if row is None:
-                conn.commit()
-                return False  # الصف مش موجود أو الدورة اتغيّرت ⇒ مفيش أثر
-            pending = row["pending_delivery_state"]
-            cur = conn.execute(
-                "DELETE FROM watched WHERE conversation_id=? AND watch_seq=?" + guard_sql,
-                (conversation_id, expected_watch_seq, *guard_params),
-            )
-            if cur.rowcount == 0:
-                conn.rollback()
-                return False  # اتغيّر بين الـ SELECT والـ DELETE ⇒ مفيش أثر
-            now = datetime.now(timezone.utc).isoformat()
-            if pending:
-                # التسجيل جوه نفس المعاملة، **بعد** تثبيت الحذف المطابق (مفيش commit مستقل).
-                self.record_notification_sent(
-                    conversation_id, pending, now, _commit=False,
-                )
-            self._bump_watch_generation_nocommit(conversation_id, now)
-            conn.commit()
-            return True
-        except Exception:
-            conn.rollback()
-            raise
-
     # ------------------------------------------- deletion tombstone (OHB2-C7)
     def is_deleted(self, conversation_id: str) -> bool:
         """هل الشات عليه شاهد حذف دائم؟ (بيستخدمه كل مسار إعادة إنشاء/إحياء)."""
@@ -4528,41 +3909,23 @@ class Database:
         """حذف محلي آمن لشات في **معاملة ذرّية واحدة** (OHB2-C7).
 
         يشيل كل الأثر المحلي المرتبط بالشات من غير أي نداء خارجي (مفيش حذف بعيد):
-        - `watched`: المتابعة + أي علامة تسليم معلّقة (ننسّقها عبر `on_unwatch` أولاً حتى
-          ما يتفقدش دليل تسليم اتّبعت فعلًا ⇒ مفيش إشعار مكرّر بعد الحذف).
+        - `watched`: صفوف الملكية القديمة المرتبطة بالشات تُحذف (مفيش إحياء بعد الحذف).
         - `outbox` غير المنتهي (`pending`/`claimed`): نشطبه كـ `discarded` (CAS من حالتين)
           فمستحيل يتبعت بعده. حالات `sending`/`unknown` (الـ POST ممكن يكون بدأ) **مابنلمسهاش**
           — احترامًا للغموض (مفيش إدّعاء إلغاء، ومفيش إعادة POST تلقائية).
         - `creation_jobs` غير المنتهي (`pending`/`claimed`): نشطبه كـ `discarded` بنفس المنطق.
         - `completion_pending` (كل الأنواع): يتحذف (الآثار المحلية المعلّقة للشات الملغي).
         - `notification_state` / `notifier_pending` / `notifier_retry_not_before`:
-          يتحذفوا عشان المُبلّل/المراقب ما يكتشفوش الشات المحذوف كـ «جديد» ويبعتوا إشعار.
+          يتحذفوا عشان المُبلّل ما يكتشفش الشات المحذوف كـ «جديد» ويبعت إشعار.
         - `notification_inbox`: بيتسيب **كأثر** (تدقيق) — بيتم وسم تسليمه المعلّق كـ `superseded`
           ومسح الحجز/موعد الإعادة عشان مايتسلّمش بعد الحذف، من غير حذف الصفوف.
         - `user_state` (توجيه برومت معلّق لنفس الشات): يتفكّك (عشان مايتوجّهش لشات ملغي).
-        - `watch_lifecycles`: **بيتبقى عمدًا** كدليل دورة دائم؛ حذفه كان يسمح لـhandler
-          قديم بإعادة إنشاء متابعة بعد الحذف. صف واحد فقط لكل محادثة، وبلا محتوى.
-        - `watcher` hints in-memory: تتنضّف عبر `on_unwatch`.
 
         بترجّع ملخّص عددّي (للأثر). idempotent: شات محذوف مسبقًا ⇒ أصفار (مفيش خطأ).
         """
-        if self.on_unwatch is not None:
-            self.on_unwatch(conversation_id)
         conn = self._conn
         conn.execute("BEGIN IMMEDIATE")
         try:
-            row = conn.execute(
-                "SELECT pending_delivery_state FROM watched WHERE conversation_id=?",
-                (conversation_id,),
-            ).fetchone()
-            if row is not None and row["pending_delivery_state"]:
-                self.record_notification_sent(
-                    conversation_id, row["pending_delivery_state"], now, _commit=False
-                )
-            watched_deleted = conn.execute(
-                "DELETE FROM watched WHERE conversation_id=?", (conversation_id,)
-            ).rowcount
-            self._bump_watch_generation_nocommit(conversation_id, now)
             outbox_discarded = conn.execute(
                 "UPDATE outbox SET status=?, error=?, updated_at=? WHERE conversation_id=? "
                 "AND status IN (?, ?)",
@@ -4593,6 +3956,9 @@ class Database:
                 "AND delivery_status IN ('pending', 'failed')",
                 (conversation_id,),
             ).rowcount
+            watched_deleted = conn.execute(
+                "DELETE FROM watched WHERE conversation_id=?", (conversation_id,)
+            ).rowcount
             views_deleted = conn.execute(
                 "DELETE FROM conversation_views WHERE conversation_id=?", (conversation_id,)
             ).rowcount
@@ -4620,78 +3986,88 @@ class Database:
             conn.rollback()
             raise
         return {
-            "watched_deleted": int(watched_deleted),
             "outbox_discarded": int(outbox_discarded),
             "creation_discarded": int(creation_discarded),
             "completion_deleted": int(completion_deleted),
+            "watched_deleted": int(watched_deleted),
             "notif_state_deleted": int(notif_state_deleted),
             "inbox_superseded": int(inbox_superseded),
             "views_deleted": int(views_deleted),
         }
 
-    def list_watched(self) -> list[Watched]:
-        """كل صفوف المتابعة **غير المتشاهدة حذفًا** (منع إفصاح عنوان شات محذوف).
+    def add_watched(
+        self,
+        conversation_id: str,
+        title: str = "",
+        chat_id: int | None = None,
+        *,
+        new_lifecycle: bool = True,
+        reengage: bool = False,
+    ) -> None:
+        """Legacy ownership seed retained for the disabled review subsystem and tests.
 
-        OHB2-RESIDUAL: بنستبعد أي `conversation_id` عليه شاهد حذف دائم — الحذف المؤكّد
-        بيشيل صف المتابعة أصلًا، لكن خلال نافذة `deleting`/`uncertain` الصف بيفضل موجود؛
-        الاستبعاد هنا يمنع ظهور عنوانه في قوايم البوت (وبيمنح المراقب نفس
-        النتيجة اللي بيفرضها حرسه الخاص). الصفوف نفسها ما بتتحذفش (استرجاع الحذف/الإحياء
-        الصريح يفضلوا شغالين)، بنستبعدها من العرض بس.
+        No production path calls this. Background scheduling, polling, notifications and
+        lifecycle generations are removed; only the ownership row is persisted.
         """
-        rows = self._conn.execute(
-            "SELECT w.conversation_id, w.title, w.last_state, w.chat_id, w.submitted_at, "
-            "w.added_at, w.retry_count, w.pending_delivery_state, w.watch_seq, "
-            "w.last_verified_at, w.report_state, w.poll_failures, w.next_check_at, "
-            "COALESCE(l.generation, 0) AS generation "
-            "FROM watched w LEFT JOIN watch_lifecycles l "
-            "ON l.conversation_id = w.conversation_id "
-            "WHERE NOT EXISTS (SELECT 1 FROM deleted_conversations d "
-            "WHERE d.conversation_id = w.conversation_id)"
-        ).fetchall()
-        return [self._watched_from_row(r) for r in rows]
-
-    def _watched_from_row(self, r) -> Watched:
-        return Watched(
-            r["conversation_id"], r["title"], r["last_state"], r["chat_id"],
-            r["submitted_at"], r["added_at"], r["retry_count"], r["pending_delivery_state"],
-            r["watch_seq"], r["last_verified_at"], r["report_state"], r["poll_failures"],
-            r["next_check_at"], int(r["generation"]),
+        del new_lifecycle
+        if self.is_deleted(conversation_id):
+            if not reengage:
+                return
+            self._clear_tombstone_nocommit(conversation_id)
+            self._conn.commit()
+        self._conn.execute(
+            "INSERT INTO watched(conversation_id, title, last_state, chat_id, added_at) "
+            "VALUES(?, ?, '', ?, ?) "
+            "ON CONFLICT(conversation_id) DO UPDATE SET "
+            "title=excluded.title, "
+            "chat_id=COALESCE(excluded.chat_id, watched.chat_id), "
+            "added_at=COALESCE(watched.added_at, excluded.added_at)",
+            (conversation_id, title or "", chat_id, datetime.now(timezone.utc).isoformat()),
         )
+        self._conn.commit()
+
+    def list_watched(self) -> list[Watched]:
+        """Legacy ownership rows (read-only; background scheduling is removed)."""
+        rows = self._conn.execute(
+            "SELECT conversation_id, title, last_state, chat_id, added_at "
+            "FROM watched ORDER BY added_at, conversation_id"
+        ).fetchall()
+        return [
+            self._watched_from_row(row)
+            for row in rows
+            if not self.is_deleted(row["conversation_id"])
+        ]
 
     def get_watched(self, conversation_id: str) -> Watched | None:
-        """يجيب صف متابعة واحد (بالحقول الطازجة، خاصة pending_delivery_state) أو None."""
-        r = self._conn.execute(
-            "SELECT w.conversation_id, w.title, w.last_state, w.chat_id, w.submitted_at, "
-            "w.added_at, w.retry_count, w.pending_delivery_state, w.watch_seq, "
-            "w.last_verified_at, w.report_state, w.poll_failures, w.next_check_at, "
-            "COALESCE(l.generation, 0) AS generation "
-            "FROM watched w LEFT JOIN watch_lifecycles l "
-            "ON l.conversation_id = w.conversation_id WHERE w.conversation_id=?",
-            (conversation_id,),
-        ).fetchone()
-        return self._watched_from_row(r) if r is not None else None
+        """Legacy ownership read used only by the disabled review subsystem.
 
-    def get_watch_snapshot(self, conversation_id: str) -> tuple[Watched | None, int]:
-        """صف المتابعة وعدّاد دورته من **نفس لقطة القراءة** (SELECT واحد).
-
-        القراءتان المنفصلتان كانتا تسمحان بتغيّر بينهما؛ الاستعلام الواحد يقرأ
-        `watched` و`watch_lifecycles` من نفس snapshot، وغياب أي منهما لا يفسد
-        الآخر: صف متابعة قديم بلا lifecycle يرجع generation=0.
+        Background writes, lifecycle generation, polling, and notification delivery are
+        removed. Existing rows are retained for owner/chat authorization; new rows are
+        never created by production code.
         """
-        r = self._conn.execute(
-            "SELECT w.conversation_id, w.title, w.last_state, w.chat_id, w.submitted_at, "
-            "w.added_at, w.retry_count, w.pending_delivery_state, w.watch_seq, "
-            "w.last_verified_at, w.report_state, w.poll_failures, w.next_check_at, "
-            "COALESCE(l.generation, 0) AS generation "
-            "FROM (SELECT ? AS conversation_id) q "
-            "LEFT JOIN watched w ON w.conversation_id=q.conversation_id "
-            "LEFT JOIN watch_lifecycles l ON l.conversation_id=q.conversation_id",
+        row = self._conn.execute(
+            "SELECT conversation_id, title, last_state, chat_id, added_at "
+            "FROM watched WHERE conversation_id=?",
             (conversation_id,),
         ).fetchone()
-        if r is None:  # defensive: the scalar subquery always yields one row
-            return None, 0
-        watched = self._watched_from_row(r) if r["conversation_id"] is not None else None
-        return watched, int(r["generation"])
+        return self._watched_from_row(row) if row is not None else None
+
+    def is_watched(self, conversation_id: str) -> bool:
+        """Legacy ownership check (read-only; no background behavior depends on it)."""
+        row = self._conn.execute(
+            "SELECT 1 FROM watched WHERE conversation_id=?", (conversation_id,)
+        ).fetchone()
+        return row is not None
+
+    @staticmethod
+    def _watched_from_row(row) -> Watched:
+        return Watched(
+            conversation_id=row["conversation_id"],
+            title=row["title"],
+            last_state=row["last_state"],
+            chat_id=row["chat_id"],
+            added_at=row["added_at"],
+        )
 
     # ------------------------------------------------------ conversation views
     _VIEW_COLUMNS = (
@@ -5027,275 +4403,6 @@ class Database:
         if now_dt is None or due is None:
             return 0.0
         return max(0.0, (due - now_dt).total_seconds())
-
-    def increment_watched_retry(self, conversation_id: str) -> int:
-        """يزوّد عدّاد محاولات إشعار الانتهاء ذرّياً ويرجّع القيمة الجديدة (TASK 54).
-
-        الـ UPDATE والقراءة في جملة واحدة (RETURNING)، فالقرار "استنفدنا الحد؟" مبني على
-        عدّاد حقيقي مش snapshot قديم — مستحيل يتخطّى الحد أو يتكرّر الإشعار النهائي.
-        """
-        row = self._conn.execute(
-            "UPDATE watched SET retry_count=retry_count+1 WHERE conversation_id=? "
-            "RETURNING retry_count",
-            (conversation_id,),
-        ).fetchone()
-        self._conn.commit()
-        return int(row["retry_count"]) if row else 0
-
-    def increment_watched_retry_if_seq(self, conversation_id: str, expected_watch_seq: str) -> int:
-        """NTF-23: يزوّد عدّاد المحاولات ذرّياً **مشروطًا** بمعرّف دورة المتابعة.
-
-        زي `increment_watched_retry` بس بشرط `watch_seq` (compare-and-swap). لو الدورة
-        اتغيّرت (متابعة جديدة أثناء await)، ما بنزوّدش العدّاد الجديد بقرار قديم —
-        بنرجّع 0 (يعني «مافيش صف مطابق»). الـ UPDATE والقراءة في جملة واحدة.
-        """
-        row = self._conn.execute(
-            "UPDATE watched SET retry_count=retry_count+1 "
-            "WHERE conversation_id=? AND watch_seq=? RETURNING retry_count",
-            (conversation_id, expected_watch_seq),
-        ).fetchone()
-        self._conn.commit()
-        return int(row["retry_count"]) if row else 0
-
-    def increment_watched_retry_if_current(
-        self,
-        conversation_id: str,
-        expected_watch_seq: str,
-        expected_generation: int,
-    ) -> int:
-        """يزوّد العدّاد فقط لو الصف ما زال بنفس دورة المتابعة والـgeneration."""
-        row = self._conn.execute(
-            "UPDATE watched SET retry_count=retry_count+1 "
-            "WHERE conversation_id=? AND watch_seq=? AND COALESCE(("
-            "SELECT l.generation FROM watch_lifecycles l WHERE l.conversation_id=?), 0)=? "
-            "RETURNING retry_count",
-            (conversation_id, expected_watch_seq, conversation_id, int(expected_generation)),
-        ).fetchone()
-        self._conn.commit()
-        return int(row["retry_count"]) if row else 0
-
-    def advance_watched_state(self, conversation_id: str, state: str) -> None:
-        """يسجّل الحالة المسجَّلة ويصفّر عدّاد المحاولات (TASK 54).
-
-        الحالة اللي بتوصل هنا غالبًا مش منتهية، لكن بعد تأكيد `finished` بدون تقرير
-        بنسجّلها نهائية مؤقتًا مع استمرار المتابعة؛ التصفير والكتابة في جملة واحدة
-        (ذرّية) عشان مفيش حالة وسطية.
-        """
-        self._conn.execute(
-            "UPDATE watched SET last_state=?, retry_count=0 WHERE conversation_id=?",
-            (state, conversation_id),
-        )
-        self._conn.commit()
-
-    def advance_watched_state_if_current(
-        self,
-        conversation_id: str,
-        state: str,
-        expected_watch_seq: str,
-        expected_generation: int,
-    ) -> bool:
-        """CAS: يكتب الحالة فقط لو الدورة والـgeneration ما زالوا مطابقين."""
-        conn = self._conn
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            if not self._watch_current_nocommit(
-                conn, conversation_id, expected_watch_seq, expected_generation
-            ):
-                conn.rollback()
-                return False
-            self.advance_watched_state(conversation_id, state)
-            return True
-        except Exception:
-            conn.rollback()
-            raise
-
-    def mark_watched_verified(
-        self, conversation_id: str, verified_at: str, next_check_at: str | None = None
-    ) -> None:
-        """يسجّل آخر استطلاع ناجح وموعد المحاولة القادمة (تشخيص/استعادة فقط)."""
-        self._conn.execute(
-            "UPDATE watched SET last_verified_at=?, poll_failures=0, next_check_at=? "
-            "WHERE conversation_id=?",
-            (verified_at, next_check_at, conversation_id),
-        )
-        self._conn.commit()
-
-    def mark_watched_verified_if_current(
-        self,
-        conversation_id: str,
-        verified_at: str,
-        next_check_at: str | None,
-        expected_watch_seq: str,
-        expected_generation: int,
-    ) -> bool:
-        """CAS: يسجّل نجاح الاستطلاع فقط لو الدورة والـgeneration ما زالوا مطابقين."""
-        cur = self._conn.execute(
-            "UPDATE watched SET last_verified_at=?, poll_failures=0, next_check_at=? "
-            "WHERE conversation_id=? AND watch_seq=? AND COALESCE(("
-            "SELECT l.generation FROM watch_lifecycles l WHERE l.conversation_id=?), 0)=?",
-            (verified_at, next_check_at, conversation_id, expected_watch_seq,
-             conversation_id, int(expected_generation)),
-        )
-        self._conn.commit()
-        return cur.rowcount == 1
-
-    def mark_poll_failure(
-        self, conversation_ids: list[str], next_check_at: str
-    ) -> int:
-        """يزيد عدّاد فشل الاستطلاع ويحفظ موعد المحاولة القادمة.
-
-        يرجّع أعلى عدّاد بعد التحديث (0 لو لا يوجد صف). لا يغيّر `last_state` ولا
-        `report_state`، فلا يتحول فشل الشبكة إلى اكتمال أو فشل مزود.
-        """
-        if not conversation_ids:
-            return 0
-        placeholders = ",".join("?" for _ in conversation_ids)
-        rows = self._conn.execute(
-            "UPDATE watched SET poll_failures=poll_failures+1, next_check_at=? "
-            f"WHERE conversation_id IN ({placeholders}) RETURNING poll_failures",
-            (next_check_at, *conversation_ids),
-        ).fetchall()
-        self._conn.commit()
-        return max((int(r["poll_failures"]) for r in rows), default=0)
-
-    def set_poll_next_check(self, conversation_ids: list[str], next_check_at: str) -> None:
-        """يحدّث موعد المحاولة القادمة بعد حساب backoff بناءً على عدّاد الفشل."""
-        if not conversation_ids:
-            return
-        placeholders = ",".join("?" for _ in conversation_ids)
-        self._conn.execute(
-            f"UPDATE watched SET next_check_at=? WHERE conversation_id IN ({placeholders})",
-            (next_check_at, *conversation_ids),
-        )
-        self._conn.commit()
-
-    def mark_poll_failure_if_current(
-        self,
-        conversation_id: str,
-        next_check_at: str,
-        expected_watch_seq: str,
-        expected_generation: int,
-    ) -> int:
-        """CAS: يسجّل فشل استطلاع فقط لو الدورة والـgeneration ما زالوا مطابقين."""
-        row = self._conn.execute(
-            "UPDATE watched SET poll_failures=poll_failures+1, next_check_at=? "
-            "WHERE conversation_id=? AND watch_seq=? AND COALESCE(("
-            "SELECT l.generation FROM watch_lifecycles l WHERE l.conversation_id=?), 0)=? "
-            "RETURNING poll_failures",
-            (next_check_at, conversation_id, expected_watch_seq, conversation_id,
-             int(expected_generation)),
-        ).fetchone()
-        self._conn.commit()
-        return int(row["poll_failures"]) if row else 0
-
-    def set_poll_next_check_if_current(
-        self,
-        conversation_id: str,
-        next_check_at: str,
-        expected_watch_seq: str,
-        expected_generation: int,
-    ) -> bool:
-        """CAS: يحدّث موعد الاستطلاع فقط لو الدورة والـgeneration ما زالوا مطابقين."""
-        cur = self._conn.execute(
-            "UPDATE watched SET next_check_at=? "
-            "WHERE conversation_id=? AND watch_seq=? AND COALESCE(("
-            "SELECT l.generation FROM watch_lifecycles l WHERE l.conversation_id=?), 0)=?",
-            (next_check_at, conversation_id, expected_watch_seq, conversation_id,
-             int(expected_generation)),
-        )
-        self._conn.commit()
-        return cur.rowcount == 1
-
-    def set_report_state(self, conversation_id: str, state: str) -> None:
-        """يحفظ حالة جلب التقرير (مستقلة عن حالة المزود)."""
-        self._conn.execute(
-            "UPDATE watched SET report_state=? WHERE conversation_id=?",
-            (state, conversation_id),
-        )
-        self._conn.commit()
-
-    def set_report_state_if_current(
-        self,
-        conversation_id: str,
-        state: str,
-        expected_watch_seq: str,
-        expected_generation: int,
-    ) -> bool:
-        """CAS: يكتب حالة التقرير فقط لو الدورة والـgeneration ما زالوا مطابقين."""
-        conn = self._conn
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            if not self._watch_current_nocommit(
-                conn, conversation_id, expected_watch_seq, expected_generation
-            ):
-                conn.rollback()
-                return False
-            self.set_report_state(conversation_id, state)
-            return True
-        except Exception:
-            conn.rollback()
-            raise
-
-    def is_watched(self, conversation_id: str) -> bool:
-        row = self._conn.execute(
-            "SELECT 1 FROM watched WHERE conversation_id=?", (conversation_id,)
-        ).fetchone()
-        return row is not None
-
-    def set_last_state(self, conversation_id: str, state: str) -> None:
-        self._set_last_state_nocommit(conversation_id, state)
-        self._conn.commit()
-
-    def _set_last_state_nocommit(self, conversation_id: str, state: str) -> None:
-        """يحدّث `last_state` **جوه معاملة المستدعي** (بدون commit)."""
-        self._conn.execute(
-            "UPDATE watched SET last_state=? WHERE conversation_id=?", (state, conversation_id)
-        )
-
-    def update_watched_title(self, conversation_id: str, title: str) -> bool:
-        """يحدّث عنوان شات متابَع (القرار: المراقب بيخزّن العنوان الطازج).
-
-        - تحديث السجل المطابق بس.
-        - مفيش كتابة لو العنوان مش موجود/فاضي أو ما اتغيّرش (مفيش كتابات زيادة).
-        - مفيش كتابة لو السجل مش موجود (اتشال/اتمسح) — ما بنعملش صف جديد.
-        بيرجّع True لو فيه كتابة فعليّة، وFalse غير كده.
-        """
-        title = (title or "").strip()
-        if not title:
-            return False
-        row = self._conn.execute(
-            "SELECT title FROM watched WHERE conversation_id=?", (conversation_id,)
-        ).fetchone()
-        if row is None:
-            return False
-        if (row["title"] or "").strip() == title:
-            return False
-        self._conn.execute(
-            "UPDATE watched SET title=? WHERE conversation_id=?", (title, conversation_id)
-        )
-        self._conn.commit()
-        return True
-
-    def update_watched_title_if_current(
-        self,
-        conversation_id: str,
-        title: str,
-        expected_watch_seq: str,
-        expected_generation: int,
-    ) -> bool:
-        """CAS: يحدّث العنوان فقط لو الدورة والـgeneration ما زالوا مطابقين."""
-        title = (title or "").strip()
-        if not title:
-            return False
-        cur = self._conn.execute(
-            "UPDATE watched SET title=? "
-            "WHERE conversation_id=? AND watch_seq=? AND title IS NOT ? AND COALESCE(("
-            "SELECT l.generation FROM watch_lifecycles l WHERE l.conversation_id=?), 0)=?",
-            (title, conversation_id, expected_watch_seq, title, conversation_id,
-             int(expected_generation)),
-        )
-        self._conn.commit()
-        return cur.rowcount == 1
 
     # -------------------------------------------------------------- user state
     # حالة توجيه الرسالة الجاية.
@@ -7751,8 +6858,8 @@ class Database:
         """
         if ref_kind == COMPLETION_KIND_OUTBOX:
             row = self._conn.execute(
-                "SELECT o.id, o.conversation_id, o.chat_id, o.updated_at, w.title "
-                "FROM outbox o LEFT JOIN watched w ON w.conversation_id = o.conversation_id "
+                "SELECT o.id, o.conversation_id, o.chat_id, o.updated_at, '' AS title "
+                "FROM outbox o "
                 "WHERE o.id=? AND o.status=? AND o.chat_id IS NOT NULL "
                 "  AND o.conversation_id IS NOT NULL AND o.conversation_id != ''",
                 (ref_id, OUTBOX_SENT),
@@ -7957,11 +7064,10 @@ class Database:
     ) -> None:
         """يحدّث لقطة محادثة واحدة بأعمدة ضيّقة (مفيش استبدال صف كامل ببيانات قديمة).
 
-        بيبني `UPDATE` بالأعمدة المتمرّرة بس، فكاتب متزامن (زي المراقب بيسجّل إشعار
-        نجح) مايتدهسش. الصف بيتعمل لو مش موجود (INSERT OR IGNORE)، وبعدها تحديث ضيّق.
+        بيبني `UPDATE` بالأعمدة المتمرّرة بس، فكاتب متزامن مايتدهسش. الصف بيتعمل لو مش
+        موجود (INSERT OR IGNORE)، وبعدها تحديث ضيّق.
 
-        `_commit=False` بيخلي النداء ينضمّ لمعاملة المستدعي بدل ما يعمل commit خاص بيه
-        (مستخدم في `remove_watched` عشان التسجيل والحذف يبقوا معاملة واحدة).
+        `_commit=False` بيخلي النداء ينضمّ لمعاملة المستدعي بدل ما يعمل commit خاص بيه.
         """
         # OHB2-C7 (RESURRECTION-FIX): شات متشاهد حذف ⇒ ما نعملش/نحدّثش لقطة إشعار
         # (منع إشعار قديم عن شات ملغي). محصّن ضد حذف متزامن: الحذف بيكتب الشاهد داخل
@@ -8021,8 +7127,6 @@ class Database:
         *,
         terminal: bool,
         now: str,
-        expected_watch_seq: str | None = None,
-        expected_generation: int | None = None,
     ) -> int:
         """OHB2-08-05 (Batch 3R-FIX2): يسجّل **اكتشاف** انتقال ويرجّع هويته الدائمة.
 
@@ -8034,7 +7138,7 @@ class Database:
           الانتقال التالي لنفس الحالة النهائية ياخد رقمًا جديدًا (finished→running→finished).
 
         بيُحدّث `status` (الحالة المرصودة) دائمًا. `BEGIN IMMEDIATE` بيخلي التسلسل ذرّيًا
-        بين العاملين. المراقب والمُبلّل بينادوا عليها ⇒ يشوفوا **نفس** الهوية لنفس الانتقال.
+        بين العاملين. كتّاب الإشعارات بينادوا عليها ⇒ يشوفوا **نفس** الهوية لنفس الانتقال.
         """
         conn = self._conn
         conn.execute("BEGIN IMMEDIATE")
@@ -8042,15 +7146,6 @@ class Database:
             # OHB2-C7 (RESURRECTION-FIX): مفيش إعادة إنشاء لقطة إشعار لشات متشاهد حذف
             # (سباق ممكن: المُبلّل قرأ لقطة قديمة قبل الحذف ثم نادى note_transition بعده).
             if self.is_deleted(conversation_id):
-                conn.rollback()
-                return 0
-            if (
-                expected_watch_seq is not None
-                and expected_generation is not None
-                and not self._watch_current_nocommit(
-                    conn, conversation_id, expected_watch_seq, expected_generation
-                )
-            ):
                 conn.rollback()
                 return 0
             row = conn.execute(
@@ -8088,111 +7183,50 @@ class Database:
     ) -> None:
         """يسجّل إن إشعار الحالة ده اتبعت فعلًا (تليجرام أكّد النجاح).
 
-        بيتنادى من أي مالك إشعار (المراقب أو المُبلّغ) بعد نجاح الإرسال بس، عشان المُبلّغ
-        العام ما يعيدش إشعار نفس الحالة لو المتابعة اتشالت بعد ما المراقب بلّغ. النداء ده
-        صريح ومقصود (مش أثر جانبي مستتر): نقطة التنسيق الوحيدة بين النظامين.
+        بيتنادى بعد نجاح الإرسال بس، عشان المُبلّغ ما يعيدش إشعار نفس الحالة.
 
-        `_commit=False` بيخلي الكتابة تنضمّ لمعاملة المستدعي (مستخدم في `remove_watched`).
+        `_commit=False` بيخلي الكتابة تنضمّ لمعاملة المستدعي.
         """
         self.upsert_notification_state(
             conversation_id, status=status, notified_status=status, retry_count=0,
             updated_at=now, _commit=_commit,
         )
 
-    def _notification_state_write_is_current_nocommit(
+    def _notification_state_transition_is_current_nocommit(
         self,
         conn,
         conversation_id: str,
-        expected_watch_seq: str | None,
-        expected_generation: int | None,
         expected_transition_seq: int | None,
     ) -> bool:
-        """هل هوية الحدث تسمح بكتابة `notification_state`؟ (داخل معاملة المستدعي).
-
-        الفحص لا يبدأ/ينهي معاملة؛ المستدعي هو المسؤول عن `BEGIN IMMEDIATE` وعن
-        الـcommit/rollback. `expected_generation=None` = صف قديم/غير موثوق ⇒ رفض.
-        """
-        if expected_generation is None:
-            return False
-        if expected_watch_seq is None:
-            watched_row = conn.execute(
-                "SELECT 1 FROM watched WHERE conversation_id=?",
-                (conversation_id,),
-            ).fetchone()
-            gen_row = conn.execute(
-                "SELECT generation FROM watch_lifecycles WHERE conversation_id=?",
-                (conversation_id,),
-            ).fetchone()
-            current_generation = int(gen_row["generation"]) if gen_row else 0
-            if watched_row is not None or current_generation != int(expected_generation):
-                return False
-        elif not self._watch_current_nocommit(
-            conn, conversation_id, expected_watch_seq, expected_generation
-        ):
-            watched_row = conn.execute(
-                "SELECT 1 FROM watched WHERE conversation_id=?",
-                (conversation_id,),
-            ).fetchone()
-            gen_row = conn.execute(
-                "SELECT generation FROM watch_lifecycles WHERE conversation_id=?",
-                (conversation_id,),
-            ).fetchone()
-            current_generation = int(gen_row["generation"]) if gen_row else 0
-            if (
-                watched_row is not None
-                or current_generation != int(expected_generation) + 1
-            ):
-                return False
-        if expected_transition_seq is not None:
-            row = conn.execute(
-                "SELECT transition_seq FROM notification_state "
-                "WHERE conversation_id=?",
-                (conversation_id,),
-            ).fetchone()
-            current_seq = (
-                int(row["transition_seq"])
-                if row is not None and row["transition_seq"] is not None
-                else None
-            )
-            if current_seq != expected_transition_seq:
-                return False
-        return True
+        """هل عصر الانتقال الحالي مطابق للهوية الملتقطة؟ (داخل معاملة المستدعي)."""
+        if expected_transition_seq is None:
+            return True
+        row = conn.execute(
+            "SELECT transition_seq FROM notification_state WHERE conversation_id=?",
+            (conversation_id,),
+        ).fetchone()
+        current = (
+            int(row["transition_seq"])
+            if row is not None and row["transition_seq"] is not None
+            else None
+        )
+        return current == expected_transition_seq
 
     def record_notification_sent_if_current(
         self,
         conversation_id: str,
         status: str,
         now: str,
-        expected_watch_seq: str | None,
-        expected_generation: int | None,
         expected_transition_seq: int | None = None,
     ) -> bool:
-        """CAS: يسجّل التسليم فقط لو هوية الحدث ما زالت مطابقة.
-
-        `expected_watch_seq=None` معناها أن التسليم يخص محادثة **غير متابَعة** وقت
-        الالتقاط (مسار استرجاع حدث معلّق)؛ في الحالة دي نرفض لو ظهر صف متابعة جديد،
-        ونقارن الـgeneration فقط. `expected_generation=None` معناها صف حدث قديم/غير
-        موثوق ⇒ نرفض قبل فتح أي معاملة (fail-closed). `expected_transition_seq` (اختياري)
-        بيقفل سباق استرجاع حدث معلّق: لو ظهر انتقال أحدث بين قراءة الحدث والكتابة، نرفض
-        بدل ما ندوس على `notification_state` الجديدة. كل الفحص والكتابة داخل
-        `BEGIN IMMEDIATE` واحدة.
-
-        استثناء محكوم: لو الدورة الأصلية **انتهت للتو** (مفيش `watched` حاليًا،
-        والـgeneration زاد مرة واحدة بس)، بنسمح بتسوية تسليمها. ده مش دورة أحدث؛
-        بيمنع ازدواج المُبلّل بعد انتهاء المتابعة. أي rewatch/دورة أحدث بتخلي
-        `watched` موجودًا أو الـgeneration أكبر من +1 ⇒ رفض.
-        """
-        if expected_generation is None:
+        """CAS: يسجّل التسليم فقط لو عصر الانتقال الحالي ما زال مطابقًا."""
+        if expected_transition_seq is None:
             return False
         conn = self._conn
         conn.execute("BEGIN IMMEDIATE")
         try:
-            if not self._notification_state_write_is_current_nocommit(
-                conn,
-                conversation_id,
-                expected_watch_seq,
-                expected_generation,
-                expected_transition_seq,
+            if not self._notification_state_transition_is_current_nocommit(
+                conn, conversation_id, expected_transition_seq
             ):
                 conn.rollback()
                 return False
@@ -8287,10 +7321,9 @@ class Database:
         `recorded_state` = الحالة المكتوبة عند `persisted=True`، وإلا None.
         أي استثناء قبل commit ⇒ rollback، والعلامة تبقى، ولا يُرجع outcome.
 
-        F4-01: التسوية لا تكتب `notification_state` إلا لو حدث الصندوق المرتبط بالعلامة
-        ما زال يحمل هوية دورته الأصلية (`origin_watch_seq`/`origin_watch_generation`)
-        و`transition_seq` المطابق. العلامة القديمة غير المرتبطة بحدث تُعامل كأصل
-        `(None, 0)` وتُفحص بنفس الـCAS. عند الرفض: يُعلَّم الحدث `delivered` فقط إن
+        التسوية لا تكتب `notification_state` إلا لو حدث الصندوق المرتبط بالعلامة
+        ما زال يحمل `transition_seq` المطابق. العلامة القديمة غير المرتبطة بحدث
+        تُعامل كأصل `(None, 0)` وتُفحص بنفس الـCAS. عند الرفض: يُعلَّم الحدث `delivered` فقط إن
         كان موجودًا (تليجرام قبل الرسالة فعلًا)، وتُمسح العلامة، ولا تُكتب
         `notification_state` الجديدة. ده يفصل تسليم تليجرام عن نجاح التسجيل المحلي.
 
@@ -8314,20 +7347,15 @@ class Database:
             state = row["state"]
             event_id = row["event_id"]
             marker_seq = row["transition_seq"]
-            expected_watch_seq: str | None = None
-            expected_generation: int | None = 0
             expected_transition_seq = marker_seq
             event_row = None
             authorized = False
             if event_id is not None:
                 event_row = conn.execute(
-                    "SELECT origin_watch_seq, origin_watch_generation, transition_seq "
-                    "FROM notification_inbox WHERE id=?",
+                    "SELECT transition_seq FROM notification_inbox WHERE id=?",
                     (int(event_id),),
                 ).fetchone()
                 if event_row is not None:
-                    expected_watch_seq = event_row["origin_watch_seq"]
-                    expected_generation = event_row["origin_watch_generation"]
                     event_seq = event_row["transition_seq"]
                     if (
                         marker_seq is not None
@@ -8339,22 +7367,12 @@ class Database:
                         expected_transition_seq = (
                             event_seq if event_seq is not None else marker_seq
                         )
-                        authorized = self._notification_state_write_is_current_nocommit(
-                            conn,
-                            conversation_id,
-                            expected_watch_seq,
-                            expected_generation,
-                            expected_transition_seq,
+                        authorized = self._notification_state_transition_is_current_nocommit(
+                            conn, conversation_id, expected_transition_seq
                         )
             else:
-                # علامة قديمة/غير مرتبطة بحدث: المنتج الوحيد لها هو المُبلّل الاستباقي
-                # لمحادثة غير متابَعة ⇒ الأصل المعلوم هو (None, 0)، ويُفحص بدقة.
-                authorized = self._notification_state_write_is_current_nocommit(
-                    conn,
-                    conversation_id,
-                    expected_watch_seq,
-                    expected_generation,
-                    expected_transition_seq,
+                authorized = self._notification_state_transition_is_current_nocommit(
+                    conn, conversation_id, expected_transition_seq
                 )
             if authorized:
                 self.record_notification_sent(
@@ -8448,61 +7466,6 @@ class Database:
         )
         self._conn.commit()
 
-    def _watch_current_nocommit(
-        self, conn, conversation_id: str, expected_watch_seq: str, expected_generation: int
-    ) -> bool:
-        """هل الصف الحالي ما زال بنفس `watch_seq` والـgeneration؟ (داخل معاملة المستدعي)."""
-        row = conn.execute(
-            "SELECT 1 FROM watched w LEFT JOIN watch_lifecycles l "
-            "ON l.conversation_id=w.conversation_id "
-            "WHERE w.conversation_id=? AND w.watch_seq=? AND COALESCE(l.generation, 0)=?",
-            (conversation_id, expected_watch_seq, int(expected_generation)),
-        ).fetchone()
-        return row is not None
-
-    def set_retry_not_before_if_current(
-        self,
-        conversation_id: str,
-        not_before_iso: str,
-        expected_watch_seq: str,
-        expected_generation: int,
-    ) -> bool:
-        """CAS: يجدول RetryAfter فقط لو الدورة والـgeneration ما زالوا مطابقين."""
-        conn = self._conn
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            if not self._watch_current_nocommit(
-                conn, conversation_id, expected_watch_seq, expected_generation
-            ):
-                conn.rollback()
-                return False
-            self.set_retry_not_before(conversation_id, not_before_iso)
-            return True
-        except Exception:
-            conn.rollback()
-            raise
-
-    def clear_retry_not_before_if_current(
-        self,
-        conversation_id: str,
-        expected_watch_seq: str,
-        expected_generation: int,
-    ) -> bool:
-        """CAS: يمسح موعد RetryAfter فقط لو الدورة والـgeneration ما زالوا مطابقين."""
-        conn = self._conn
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            if not self._watch_current_nocommit(
-                conn, conversation_id, expected_watch_seq, expected_generation
-            ):
-                conn.rollback()
-                return False
-            self.clear_retry_not_before(conversation_id)
-            return True
-        except Exception:
-            conn.rollback()
-            raise
-
     # ------------------------------------------------ notification inbox (OHB2-08-05)
     # OHB2-08-05 (Batch 3R): الصندوق بقى سجل **دائم للأحداث المُكتشَفة**، مش سجل للتسليمات
     # الناجحة بس. الحدث بيتسجّل عند لحظة اكتشافه المنطقية (`add_inbox_event`،
@@ -8521,8 +7484,6 @@ class Database:
         chat_id: int | None = None,
         transition_status: str | None = None,
         transition_seq: int | None = None,
-        origin_watch_seq: str | None = None,
-        origin_watch_generation: int | None = None,
     ) -> int | None:
         """يسجّل حدث إشعار **دائم** (delivery_status='pending') ويرجّع المعرّف.
 
@@ -8538,17 +7499,12 @@ class Database:
         بنفس (المحادثة، `transition_seq`)، القيد الموحّد بيرفض الصف الجديد وبنرجّع `None`
         (مفيش ازدواج لنفس الانتقال). انتقال مختلف لنفس الحالة ليه رقم مختلف ⇒ صف منفصل.
 
-        `origin_watch_seq`/`origin_watch_generation` = هوية دورة المتابعة **وقت إنشاء
-        الحدث**. لازم تتمرّر من كل منتج إنتاجي؛ `origin_watch_generation=None` معناها
-        صف قديم/غير موثوق، وممنوع يكتب `notification_state` لاحقًا.
         """
         return self._insert_inbox(
             conversation_id, title, kind, message, now,
             event_key=event_key, chat_id=chat_id,
             delivery_status=INBOX_DELIVERY_PENDING, delivered_at=None,
             transition_status=transition_status, transition_seq=transition_seq,
-            origin_watch_seq=origin_watch_seq,
-            origin_watch_generation=origin_watch_generation,
         )
 
     def add_inbox_item(
@@ -8587,8 +7543,6 @@ class Database:
         delivered_at: str | None,
         transition_status: str | None = None,
         transition_seq: int | None = None,
-        origin_watch_seq: str | None = None,
-        origin_watch_generation: int | None = None,
     ) -> int | None:
         text = message or ""
         if len(text) > INBOX_MAX_MESSAGE_CHARS:
@@ -8605,13 +7559,11 @@ class Database:
                 "INSERT INTO notification_inbox"
                 "(conversation_id, title, kind, message, created_at, read_at, event_key, "
                 " delivery_status, delivery_attempts, delivered_at, chat_id, "
-                " transition_status, transition_seq, origin_watch_seq, "
-                " origin_watch_generation) "
-                "VALUES(?, ?, ?, ?, ?, NULL, ?, ?, 0, ?, ?, ?, ?, ?, ?) "
+                " transition_status, transition_seq) "
+                "VALUES(?, ?, ?, ?, ?, NULL, ?, ?, 0, ?, ?, ?, ?) "
                 "ON CONFLICT(event_key) WHERE event_key IS NOT NULL DO NOTHING",
                 (conversation_id, title or "", kind or "", text, now, event_key,
-                 delivery_status, delivered_at, chat_id, transition_status, transition_seq,
-                 origin_watch_seq, origin_watch_generation),
+                 delivery_status, delivered_at, chat_id, transition_status, transition_seq),
             )
             if cur.rowcount == 0:
                 # نفس الحدث اتسجّل قبل كده (نفس event_key) ⇒ مفيش صف جديد.
@@ -8623,7 +7575,7 @@ class Database:
             return new_id
         except sqlite3.IntegrityError:
             # OHB2-08-05 (Batch 3R-FIX2): القيد الموحّد (المحادثة، `transition_seq`) رفض
-            # صفًا ثانيًا لنفس **الانتقال** (مثلاً المُبلّل لقى نفس الانتقال اللي المراقب
+            # صفًا ثانيًا لنفس **الانتقال** (مثلاً المُبلّل لقى نفس الانتقال المسجّل
             # سجّله). مش خطأ: نرجّع None (مفيش حدث جديد). أي IntegrityError تانية (مثلاً
             # event_key) بتتفشّل عادي من الـ except العام تحت.
             conn.rollback()
@@ -8671,7 +7623,7 @@ class Database:
         OHB2-08-05 (Batch 3R-FIX2-N2): هوية الانتقال **الكانونية** للمحادثة دلوقتي = أعلى
         `transition_seq` معلّق. المُبلّل بيستخدمها لتحديد إذا الحدث المعلّق هو *العصر الحالي*
         (يتولّاه عادي) ولا **متجاوز** (superseded، انتقال أحدث عدّاه) — في الحالة التانية
-        لسه بيتولّاه لو المتابعة **عالقة** (مسار المراقب مش هيعيد المحاولة) عشان ما يعلقش
+        لسه بيتولّاه لو المتابعة **عالقة** عشان ما يعلقش
         للأبد (عيب N-2). بيرجّع `None` لو مفيش أي صف انتقال معلّق.
         """
         row = self._conn.execute(
@@ -8743,7 +7695,7 @@ class Database:
         "id, conversation_id, title, kind, message, created_at, read_at, event_key, "
         "delivery_status, delivery_attempts, last_attempt_at, delivered_at, last_error, "
         "next_retry_at, chat_id, transition_status, transition_seq, claim_token, claim_at, "
-        "archived_at, origin_watch_seq, origin_watch_generation"
+        "archived_at"
     )
 
     @staticmethod
@@ -8754,7 +7706,7 @@ class Database:
             r["delivery_status"], r["delivery_attempts"], r["last_attempt_at"],
             r["delivered_at"], r["last_error"], r["next_retry_at"], r["chat_id"],
             r["transition_status"], r["transition_seq"], r["claim_token"], r["claim_at"],
-            r["archived_at"], r["origin_watch_seq"], r["origin_watch_generation"],
+            r["archived_at"],
         )
 
     @staticmethod
@@ -9064,15 +8016,12 @@ class Database:
         *,
         limit: int = 20,
         kinds: tuple[str, ...] | None = None,
-        exclude_watched: bool = True,
         unclaimed: bool = False,
         claim_cutoff: str | None = None,
     ) -> list[InboxItem]:
         """أحداث تسليم معلّقة **حان وقتها** (next_retry_at فاضي/عدّى)، الأقدم أولًا.
 
-        `kinds` = أنواع الإشعارات المسموحة (لكل مالك تسليم مساحته). `exclude_watched=True`
-        يستثني محادثات المراقب الحالية (اللي المراقب مالك تسليمها في مساره النشط) عشان
-        حلقة الاسترجاع ما تبعتش مكرّر بالتوازي مع مسار المراقب النشط.
+        `kinds` = أنواع الإشعارات المسموحة (لكل مالك تسليم مساحته).
 
         `unclaimed=True` (Batch 3R-FIX2-F1) يستثني الصفوف **المحجوزة** (`claim_token` مش
         فاضي) — أي حدث بتُحاول تسليمه لحظة كده من عامل تاني — **إلا** الحجز المنتهي
@@ -9088,8 +8037,6 @@ class Database:
             placeholders = ",".join("?" for _ in kinds)
             clauses.append(f"kind IN ({placeholders})")
             params.extend(kinds)
-        if exclude_watched:
-            clauses.append("conversation_id NOT IN (SELECT conversation_id FROM watched)")
         if unclaimed:
             clauses.append(
                 "(claim_token IS NULL OR (claim_at IS NOT NULL AND claim_at<=?))"

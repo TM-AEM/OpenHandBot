@@ -13,7 +13,7 @@ import os
 import threading
 from datetime import datetime, timezone
 
-from bot.attachments import AttachmentReaper, OpportunisticSweeper
+from bot.attachments import AttachmentReaper
 from bot.db import ATTACHMENT_BATCH_DELIVERED, ATTACHMENT_ITEM_STORED, Database
 
 OWNER_ID = 111
@@ -242,28 +242,6 @@ def test_F01_startup_path_uses_safe_async_sweep(tmp_path):
 
     asyncio.run(reaper.sweep_async(now=datetime.now(timezone.utc)))
 
-    assert seen and all(t != loop_thread for t in seen)
-
-
-def test_F01_watcher_path_uses_safe_async_sweep(tmp_path):
-    """F-01: مسار tick المراقب (`maybe_sweep_async` زي `bot/watcher.py`) بيحذف برّه الحلقة."""
-    db, store, reaper = make_reaper(tmp_path, items=2)
-    sweeper = OpportunisticSweeper(reaper, min_interval=0.0, clock=lambda: 1000.0)
-    loop_thread = threading.get_ident()
-    seen: list[int] = []
-    real = reaper._remove_file
-
-    def spy(token):
-        seen.append(threading.get_ident())
-        return real(token)
-
-    reaper._remove_file = spy
-
-    from datetime import datetime, timezone
-
-    rep = asyncio.run(sweeper.maybe_sweep_async(now=datetime.now(timezone.utc)))
-
-    assert rep is not None and rep.files_deleted == 2
     assert seen and all(t != loop_thread for t in seen)
 
 

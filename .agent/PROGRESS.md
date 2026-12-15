@@ -7535,3 +7535,46 @@ stash. Existing user changes preserved.
 **Notion:** `NOTION_BLOCKED` (no `NOTION*` env, no CLI/MCP); complete entry prepared.
 **Next:** owner/independent review of the atomic outcome and single-owner tests; CI on a
 separate authorized step.
+
+## 2026-12-11 — Remove Watcher / manual follow-ups
+
+**Branch:** `agent/remove-watcher` (working tree, uncommitted). Parent commit `9e66ffa`.
+
+**Goal:** remove the Watcher feature end to end: polling loop, watch/unwatch handlers and
+buttons, watch lifecycle schema, notifier ownership coupling, and all feature tests/docs.
+Keep the notifier and outbox behavior intact.
+
+**Acceptance criteria**
+1. `bot/watcher.py` and all imports/usages are gone; app starts/stops only existing workers.
+2. No `watch:`/`unwatch:`/`watched:` handlers, keyboards, callback scopes or tests remain.
+3. Notifier still delivers proactive transitions, recovers pending events, and respects
+   notifications-disabled and tombstone guards.
+4. Conversation deletion removes the legacy ownership row and `add_watched` cannot
+   resurrect a tombstoned conversation unless explicitly re-engaged.
+5. Full pytest, pyflakes, quality gates and security checks pass; coverage baseline is
+   re-measured and documented.
+
+**Changes**
+- Deleted `bot/watcher.py`; removed app construction/start/stop and notifier owner-delivery
+  wiring; removed watch handlers, keyboards, callback scopes and config/env/docs.
+- Removed `watch_lifecycles` and unused Watcher-only `watched` columns/migrations.
+- Kept the legacy read-only `watched` ownership row for the disabled review subsystem;
+  deletion now deletes the row; `list_watched` hides tombstoned rows.
+- Notifier: restored proactive pending-event recovery after the Watcher removal.
+- Tests: deleted Watcher-only suites and removed watch assertions from mixed suites.
+
+**Verification**
+- `python -m pytest -q` → **3837 passed, 60 subtests passed**.
+- Python 3.11.18 (uv venv): same 3837 passed; coverage 12231/13926.
+- Python 3.13.15 coverage: 12246/13926 (87.9362%).
+- `python -m pyflakes bot/ automation/ tools/ main.py tests/` → exit 0.
+- `python3 tools/check_quality_gates.py` → exit 0.
+- `bandit -r ... -lll -s B613` → exit 0 (High 0); `pip_audit -r requirements-dev.txt` → no known vulnerabilities.
+- `node --test tests/frontend/*.test.js` → no frontend test directory (trivial 0 tests).
+- `docs/quality/COVERAGE-BASELINE.md` re-baselined for the removed Watcher code on both
+  Python versions.
+
+**Known impact / not verified**
+- The disabled review subsystem still authorizes through legacy `watched.chat_id`; no
+  production path creates new watch rows, so review remains limited to existing legacy rows.
+- No commit/push/PR/deploy; independent review and CI are not run.

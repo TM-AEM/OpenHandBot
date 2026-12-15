@@ -1,7 +1,7 @@
 """TASK 04B-06: القرار 4 — الميزات المؤجّلة مخفية عن المستخدم، والبيانات الأساسية لسه موجودة.
 
 بنثبت إن:
-- الأزرار/القوايم مش بتعرض الملفات/إدارة المتابعات.
+- الأزرار/القوايم مش بتعرض الملفات.
 - تسجيل الـ handlers بيرجّع نقاط الدخول دي بعيد (مفيش pattern مستني).
 - العمليات الأساسية (شاتاتي/شات جديد/رد/تحديث/حالة) لسه متاحة.
 - الكود والجداول مش متحذفين (الدوال والجداول لسه موجودين) — يعني إخفاء مش حذف.
@@ -43,7 +43,6 @@ def _make_config(tmp_path):
 def test_deferred_features_are_restored_by_default():
     """OHB2-09-06/07: الميزات المؤجّلة اتسترجعت (مفعّلة افتراضيًا)."""
     assert not features.is_hidden("files")
-    assert not features.is_hidden("followups")
 
 
 def test_core_actions_remain_available_in_menu_and_conversation():
@@ -57,21 +56,16 @@ def test_core_actions_remain_available_in_menu_and_conversation():
 
 
 def test_deferred_callbacks_are_restored_in_user_facing_menus():
-    """OHB2-09-06: الأزرار المسترجَعة بقت ظاهرة في القوايم."""
-    menu = _callbacks(kb.main_menu())
-    unwatched = _callbacks(kb.conversation_actions("c1", watched=False))
-    watched = _callbacks(kb.conversation_actions("c1", watched=True))
-    for cb in ("watched:0", "files:c1:0"):
-        assert cb in (menu + unwatched), cb
-    assert "watch:c1" in unwatched
-    assert "unwatch:c1" in watched
+    """OHB2-09-06: زر الملفات المسترجَع ظاهر في قائمة المحادثة."""
+    convo = _callbacks(kb.conversation_actions("c1"))
+    assert "files:c1:0" in convo
 
 
 def test_app_registers_deferred_handlers_when_restored(tmp_path):
     """OHB2-09-06: تسجيل الـ handlers المسترجَعة بيفرّج نقاط الدخول دي."""
     app = build_application(_make_config(tmp_path))
     pats = _patterns(app)
-    for prefix in (r"^files:", r"^file:", r"^watch:", r"^unwatch:", r"^watched:"):
+    for prefix in (r"^files:", r"^file:"):
         assert prefix in pats, prefix
     # الأساسيات لسه متسجّلة.
     for prefix in (r"^list:", r"^open:", r"^status:", r"^newchat$"):
@@ -82,19 +76,18 @@ def test_hide_switch_still_hides_when_enabled(monkeypatch, tmp_path):
     """آلية الإخفاء لسه شغّالة: لو المفتاح اتشغّل، نقاط الدخول تختفي تاني (بدون حذف)."""
     monkeypatch.setattr(features, "DEFERRED_FEATURES_HIDDEN", True)
     menu = _callbacks(kb.main_menu())
-    convo = _callbacks(kb.conversation_actions("c1", watched=True))
-    for prefix in ("files:", "file:", "watch:", "unwatch:", "watched:"):
+    convo = _callbacks(kb.conversation_actions("c1"))
+    for prefix in ("files:", "file:"):
         assert not any(cb.startswith(prefix) for cb in (menu + convo)), prefix
     app = build_application(_make_config(tmp_path))
     pats = _patterns(app)
-    for prefix in (r"^files:", r"^file:", r"^watch:", r"^unwatch:", r"^watched:"):
+    for prefix in (r"^files:", r"^file:"):
         assert prefix not in pats, prefix
 
 
 def test_hiding_does_not_delete_implementations_or_schema():
     # الدوال لسه موجودة (إخفاء مش حذف).
-    for fn in ("list_files", "show_file",
-               "list_watches", "watch_conversation", "unwatch_conversation"):
+    for fn in ("list_files", "show_file"):
         assert callable(getattr(h, fn))
     # جداول قاعدة البيانات لسه موجودة زي ما هي (نفس الـ schema).
     import bot.db as db

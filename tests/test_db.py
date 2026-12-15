@@ -18,18 +18,8 @@ def test_add_and_list_watched(tmp_path):
     assert watched[0].title == "عنوان"
 
 
-def test_remove_watched(tmp_path):
-    db = make_db(tmp_path)
-    db.add_watched("c1")
-    db.remove_watched("c1")
-    assert db.list_watched() == []
 
 
-def test_set_last_state(tmp_path):
-    db = make_db(tmp_path)
-    db.add_watched("c1")
-    db.set_last_state("c1", "running")
-    assert db.list_watched()[0].last_state == "running"
 
 
 def test_awaiting_roundtrip(tmp_path):
@@ -48,13 +38,6 @@ def test_add_watched_is_idempotent(tmp_path):
     assert db.list_watched()[0].title == "b"
 
 
-def test_is_watched(tmp_path):
-    db = make_db(tmp_path)
-    assert db.is_watched("c1") is False
-    db.add_watched("c1")
-    assert db.is_watched("c1") is True
-    db.remove_watched("c1")
-    assert db.is_watched("c1") is False
 
 
 def test_add_watched_stores_chat_id(tmp_path):
@@ -342,203 +325,24 @@ def test_list_open_outbox_excludes_terminal(tmp_path):
 
 
 # ---------------------------------------------- TASK 54: watched retry_count
-def test_watched_retry_count_defaults_zero(tmp_path):
-    db = make_db(tmp_path)
-    db.add_watched("c1", "عنوان")
-    assert db.list_watched()[0].retry_count == 0
-
-
-def test_increment_watched_retry_is_atomic_and_returns_new_count(tmp_path):
-    db = make_db(tmp_path)
-    db.add_watched("c1")
-    assert db.increment_watched_retry("c1") == 1
-    assert db.increment_watched_retry("c1") == 2
-    assert db.list_watched()[0].retry_count == 2
-
-
-def test_increment_watched_retry_missing_record_returns_zero(tmp_path):
-    db = make_db(tmp_path)
-    assert db.increment_watched_retry("nope") == 0
-
-
-def test_advance_watched_state_resets_retry_count(tmp_path):
-    db = make_db(tmp_path)
-    db.add_watched("c1")
-    db.increment_watched_retry("c1")
-    db.increment_watched_retry("c1")
-    assert db.list_watched()[0].retry_count == 2
-    db.advance_watched_state("c1", "running")
-    w = db.list_watched()[0]
-    assert w.last_state == "running"
-    assert w.retry_count == 0  # بداية دورة إشعار جديدة ⇒ ميزانية كاملة
-
-
-def test_add_watched_resets_retry_count_new_lifecycle(tmp_path):
-    db = make_db(tmp_path)
-    db.add_watched("c1", "عنوان")
-    db.increment_watched_retry("c1")
-    db.increment_watched_retry("c1")
-    assert db.list_watched()[0].retry_count == 2
-    db.add_watched("c1", "عنوان محدّث")  # متابعة جديدة ⇒ تصفير
-    assert db.list_watched()[0].retry_count == 0
-
-
-def test_retry_count_persists_across_reopen(tmp_path):
-    path = str(tmp_path / "t.sqlite3")
-    db = make_db(tmp_path)
-    db.add_watched("c1")
-    db.increment_watched_retry("c1")
-    db.increment_watched_retry("c1")
-    db.increment_watched_retry("c1")
-    db.close()
-
-    reopened = Database(path)
-    assert reopened.list_watched()[0].retry_count == 3  # نجا من إعادة الفتح
-    reopened.close()
-
-
-def test_migration_adds_retry_count_to_existing_watched(tmp_path):
-    import sqlite3
-
-    path = str(tmp_path / "old.sqlite3")
-    conn = sqlite3.connect(path)
-    conn.executescript(
-        "CREATE TABLE watched (conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '',"
-        " last_state TEXT, chat_id INTEGER);"
-        "CREATE TABLE user_state (telegram_id INTEGER PRIMARY KEY, awaiting_conversation_id TEXT,"
-        " awaiting_kind TEXT);"
-    )
-    conn.execute("INSERT INTO watched(conversation_id, title) VALUES('c1','قديم')")
-    conn.commit()
-    conn.close()
-
-    db = Database(path)  # الترحيل يضيف العمود من غير ما يفقد الصف
-    w = db.list_watched()[0]
-    assert w.conversation_id == "c1"
-    assert w.retry_count == 0  # الصف القديم ياخد ميزانية كاملة
-    assert db.increment_watched_retry("c1") == 1
 
 
 
 
-# ================================= NTF-19: stable watch identity ==========================
-def test_watch_seq_present_and_persisted(tmp_path):
-    db = make_db(tmp_path)
-    db.add_watched("c1", "t")
-    seq = db.get_watched("c1").watch_seq
-    assert seq  # معرّف غير فاضي
-    db2 = Database(str(tmp_path / "t.sqlite3"))  # إعادة فتح (restart)
-    assert db2.get_watched("c1").watch_seq == seq  # ثابت عبر إعادة التشغيل
 
 
-def test_watch_seq_stable_across_reads_and_unrelated_updates(tmp_path):
-    db = make_db(tmp_path)
-    db.add_watched("c1", "t")
-    seq = db.get_watched("c1").watch_seq
-    assert db.get_watched("c1").watch_seq == seq
-    assert db.list_watched()[0].watch_seq == seq
-    db.set_last_state("c1", "running")  # تحديث حقل غير متعلّق
-    db.update_watched_title("c1", "عنوان جديد")
-    assert db.get_watched("c1").watch_seq == seq  # ما اتغيّرش
-    assert db.list_watched()[0].watch_seq == seq
 
 
-def test_delete_and_recreate_gets_new_identity_even_same_timestamp(tmp_path):
-    db = make_db(tmp_path)
-    db.add_watched("c1", "t")
-    first = db.get_watched("c1").watch_seq
-    # نفرض نفس وقت الإنشاء بالظبط (محاكاة نفس دقة الوقت) — المعرّف لازم يفضل مختلف.
-    db._conn.execute("UPDATE watched SET added_at=? WHERE conversation_id=?", ("FIXED", "c1"))
-    db._conn.commit()
-    db.remove_watched("c1")
-    db.add_watched("c1", "t")
-    db._conn.execute("UPDATE watched SET added_at=? WHERE conversation_id=?", ("FIXED", "c1"))
-    db._conn.commit()
-    second = db.get_watched("c1").watch_seq
-    assert first != second  # معرّف جديد رغم تطابق الطابع الزمني
 
 
-def test_migration_adds_watch_seq_to_existing_rows(tmp_path):
-    import sqlite3
-
-    path = str(tmp_path / "old.sqlite3")
-    conn = sqlite3.connect(path)
-    conn.executescript(
-        "CREATE TABLE watched (conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '',"
-        " last_state TEXT, chat_id INTEGER, added_at TEXT, retry_count INTEGER NOT NULL DEFAULT 0,"
-        " pending_delivery_state TEXT);"
-    )
-    conn.execute("INSERT INTO watched(conversation_id, title, added_at) VALUES('c1','قديم','2020')")
-    conn.commit()
-    conn.close()
-
-    db = Database(path)  # الترحيل بيضيف العمود
-    cols = {r["name"] for r in db._conn.execute("PRAGMA table_info(watched)")}
-    assert "watch_seq" in cols
-    legacy_seq = db.get_watched("c1").watch_seq
-    assert legacy_seq  # الصف القديم ليه معرّف صالح
-    # القراءات المتكرّرة (وكمان إعادة الفتح) ترجّع نفس المعرّف
-    assert db.get_watched("c1").watch_seq == legacy_seq
-    assert db.list_watched()[0].watch_seq == legacy_seq
-    assert Database(path).get_watched("c1").watch_seq == legacy_seq
 
 
-def test_rewatch_new_timestamp_gets_new_identity(tmp_path):
-    db = make_db(tmp_path)
-    db.add_watched("c1", "t")
-    db._conn.execute("UPDATE watched SET added_at=? WHERE conversation_id=?", ("2020", "c1"))
-    db._conn.commit()
-    first = db.get_watched("c1").watch_seq
-    db.add_watched("c1", "t")  # وقت أحدث ⇒ دورة جديدة ⇒ معرّف جديد
-    assert db.get_watched("c1").watch_seq != first
 
 
-# ============================ NTF-20: pending delivery across new lifecycle ================
-def _seed_ns(db, cid="c1", status="running"):
-    db.add_watched(cid, "t")
-    db.set_last_state(cid, "running")
-    db.upsert_notification_state(cid, status=status, notified_status=status, updated_at="t")
 
 
-def test_new_lifecycle_reconciles_durable_pending(tmp_path):
-    """NTF-20: دورة جديدة مع علامة دائمة ⇒ تتسجّل (notified_status) وتُمسح، والدليل محفوظ."""
-    db = make_db(tmp_path)
-    _seed_ns(db)
-    db.set_pending_delivery("c1", "finished")
-    db.add_watched("c1", "t", new_lifecycle=True)
-    assert db.get_watched("c1").pending_delivery_state is None
-    assert db.get_notification_state("c1").notified_status == "finished"  # مفيش فقد
 
 
-def test_new_lifecycle_without_pending_starts_clean(tmp_path):
-    db = make_db(tmp_path)
-    _seed_ns(db)
-    old = db.get_watched("c1").watch_seq
-    db.add_watched("c1", "t", new_lifecycle=True)
-    w = db.get_watched("c1")
-    assert w.pending_delivery_state is None
-    assert w.watch_seq != old  # معرّف جديد
-
-
-def test_duplicate_callback_preserves_durable_pending(tmp_path):
-    db = make_db(tmp_path)
-    _seed_ns(db)
-    db.set_pending_delivery("c1", "finished")
-    old = db.get_watched("c1").watch_seq
-    db.add_watched("c1", "t", new_lifecycle=False)  # إعادة نداء مكرّرة
-    w = db.get_watched("c1")
-    assert w.pending_delivery_state == "finished"  # الدليل محفوظ
-    assert w.watch_seq == old  # المعرّف محفوظ
-
-
-def test_reconcile_pending_delivery_records_and_clears(tmp_path):
-    db = make_db(tmp_path)
-    _seed_ns(db)
-    db.set_pending_delivery("c1", "finished")
-    assert db.reconcile_pending_delivery("c1") == "finished"
-    assert db.get_watched("c1").pending_delivery_state is None
-    assert db.get_notification_state("c1").notified_status == "finished"
-    assert db.reconcile_pending_delivery("c1") is None  # مفيش حاجة تاني
 
 
 class _RecordFailsOnReconcileDb(Database):
@@ -548,55 +352,15 @@ class _RecordFailsOnReconcileDb(Database):
         raise sqlite3.OperationalError("disk I/O error (record)")
 
 
-def test_new_lifecycle_reconcile_failure_preserves_state(tmp_path):
-    import sqlite3
-
-    db = _RecordFailsOnReconcileDb(str(tmp_path / "t.sqlite3"))
-    _seed_ns(db)
-    db.set_pending_delivery("c1", "finished")
-    old = db.get_watched("c1").watch_seq
-    with pytest.raises(sqlite3.OperationalError):
-        db.add_watched("c1", "t", new_lifecycle=True)
-    w = db.get_watched("c1")
-    assert w.pending_delivery_state == "finished"  # العلامة محفوظة
-    assert w.watch_seq == old  # الدورة الجديدة ما اتعملتش
-    assert db.get_notification_state("c1").notified_status == "running"  # مفيش تسجيل جزئي
 
 
 # ==================== NTF-23: compare-and-swap removal by watch_seq ========================
-def test_remove_watched_if_seq_removes_matching_lifecycle(tmp_path):
-    db = make_db(tmp_path)
-    db.add_watched("c1", "t")
-    seq = db.get_watched("c1").watch_seq
-    assert db.remove_watched_if_seq("c1", seq) is True
-    assert not db.is_watched("c1")
 
 
-def test_remove_watched_if_seq_missing_row_returns_false(tmp_path):
-    db = make_db(tmp_path)
-    assert db.remove_watched_if_seq("nope", "whatever") is False
 
 
-def test_remove_watched_if_seq_changed_lifecycle_returns_false_and_preserves(tmp_path):
-    db = make_db(tmp_path)
-    db.add_watched("c1", "t")
-    old_seq = db.get_watched("c1").watch_seq
-    db.add_watched("c1", "t", new_lifecycle=True)  # دورة جديدة
-    new_seq = db.get_watched("c1").watch_seq
-    assert new_seq != old_seq
-    assert db.remove_watched_if_seq("c1", old_seq) is False  # CAS فشل
-    assert db.is_watched("c1")  # الدورة الجديدة سليمة
-    assert db.get_watched("c1").watch_seq == new_seq
 
 
-def test_remove_watched_if_seq_completes_pending_in_same_tx(tmp_path):
-    db = make_db(tmp_path)
-    _seed_ns(db)
-    db.set_pending_delivery("c1", "finished")
-    seq = db.get_watched("c1").watch_seq
-    assert db.remove_watched_if_seq("c1", seq) is True
-    assert not db.is_watched("c1")
-    assert db.get_notification_state("c1").notified_status == "finished"  # الدليل محفوظ
 
 
 class _RecordFailsOnCasDb(Database):
@@ -606,37 +370,10 @@ class _RecordFailsOnCasDb(Database):
         raise sqlite3.OperationalError("disk I/O error (record)")
 
 
-def test_remove_watched_if_seq_rolls_back_on_record_failure(tmp_path):
-    db = _RecordFailsOnCasDb(str(tmp_path / "t.sqlite3"))
-    _seed_ns(db)
-    db.set_pending_delivery("c1", "finished")
-    seq = db.get_watched("c1").watch_seq
-    with pytest.raises(sqlite3.OperationalError):
-        db.remove_watched_if_seq("c1", seq)
-    assert db.is_watched("c1")  # الحذف اترجع
-    assert db.get_watched("c1").pending_delivery_state == "finished"  # العلامة محفوظة
 
 
-def test_remove_watched_if_seq_changed_lifecycle_does_not_touch_pending(tmp_path):
-    """NTF-23: CAS فاشل (دورة جديدة) ما يلمسش دليل الدورة الجديدة."""
-    db = make_db(tmp_path)
-    _seed_ns(db)
-    old_seq = db.get_watched("c1").watch_seq
-    db.add_watched("c1", "t", new_lifecycle=True)  # دورة جديدة
-    db.set_pending_delivery("c1", "finished")  # دليل خاص بالدورة الجديدة
-    assert db.remove_watched_if_seq("c1", old_seq) is False
-    assert db.is_watched("c1")
-    assert db.get_watched("c1").pending_delivery_state == "finished"  # ما اتمسحش
 
 
-def test_increment_watched_retry_if_seq_cas(tmp_path):
-    db = make_db(tmp_path)
-    db.add_watched("c1", "t")
-    seq = db.get_watched("c1").watch_seq
-    assert db.increment_watched_retry_if_seq("c1", seq) == 1
-    db.add_watched("c1", "t", new_lifecycle=True)  # دورة جديدة
-    assert db.increment_watched_retry_if_seq("c1", seq) == 0  # CAS فشل
-    assert db.get_watched("c1").retry_count == 0  # العدّاد الجديد ما اتلمسش
 
 
 # =====================================================================

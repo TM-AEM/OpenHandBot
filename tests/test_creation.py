@@ -71,7 +71,7 @@ def test_creation_request_persisted_before_post(tmp_path):
     assert job.status == "done"
     assert job.conversation_id == "conv-1"
     assert job.task_id == "task-1"  # الـ API رجّعه فعلاً
-    assert db.is_watched("conv-1")
+    assert not db.is_watched("conv-1")
 
 
 def test_confirmed_creation_not_repeated_after_restart(tmp_path):

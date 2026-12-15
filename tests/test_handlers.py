@@ -247,49 +247,6 @@ def _seed_outbox(db, conversation_id="c1", chat_id=99, text="برومت"):
     return db.add_outbox(conversation_id, chat_id, text, "2026-01-01T00:00:00+00:00")
 
 
-def test_deliver_outbox_baselines_actual_state_not_assumed_running(tmp_path):
-    # U01 / TASK 04A-3: لو الشات كان منتهي قبل الإرسال، لازم نخزّن الحالة الفعلية
-    # (finished) مش "running" مفترضة — عشان المراقب مايدّيش انتقال وهمي ويسلّم تقرير قديم.
-    client = DeliverClient(
-        {"id": "c1", "title": "شات", "execution_status": "finished", "sandbox_status": "RUNNING"}
-    )
-    ctx = _ctx_with(tmp_path, client)
-    db = ctx.bot_data["db"]
-    oid = _seed_outbox(db)
-    asyncio.run(h._deliver_outbox(client, db, ctx.bot, oid))
-
-    watched = db.list_watched()
-    assert len(watched) == 1
-    assert watched[0].conversation_id == "c1"
-    assert watched[0].last_state == "finished"
-    assert watched[0].last_state != "running"
-    assert client.sent_prompts == [("c1", "برومت")]
-    assert db.get_outbox(oid).status == "sent"
-
-
-def test_deliver_outbox_baselines_running_state(tmp_path):
-    client = DeliverClient(
-        {"id": "c1", "title": "شات", "execution_status": "running", "sandbox_status": "RUNNING"}
-    )
-    ctx = _ctx_with(tmp_path, client)
-    db = ctx.bot_data["db"]
-    oid = _seed_outbox(db)
-    asyncio.run(h._deliver_outbox(client, db, ctx.bot, oid))
-
-    assert db.list_watched()[0].last_state == "running"
-
-
-def test_deliver_outbox_handles_missing_state_as_unknown(tmp_path):
-    # حالة malformed/مفقودة → برضه مش "running" (fail closed).
-    client = DeliverClient({"id": "c1", "title": "شات", "sandbox_status": "RUNNING"})
-    ctx = _ctx_with(tmp_path, client)
-    db = ctx.bot_data["db"]
-    oid = _seed_outbox(db)
-    asyncio.run(h._deliver_outbox(client, db, ctx.bot, oid))
-
-    assert db.list_watched()[0].last_state == ""
-
-
 def test_show_status_reports_state(tmp_path):
     client = DetailClient({"id": "c1", "title": "شات", "execution_status": "running", "sandbox_status": "RUNNING"})
     ctx = _ctx_with(tmp_path, client)
@@ -668,65 +625,6 @@ def test_show_file_sends_document(tmp_path):
     assert len(ctx.bot.documents) == 1
 
 
-def test_list_watches_empty(tmp_path):
-    ctx = _ctx_with(tmp_path, DetailClient(None))
-    update = _cb_update(1, "watched:0")
-    asyncio.run(h.list_watches(update, ctx))
-    assert "مفيش" in update.callback_query.edits[-1]
-
-
-def test_list_watches_shows_items(tmp_path):
-    ctx = _ctx_with(tmp_path, DetailClient(None))
-    ctx.bot_data["db"].add_watched("c1", "شات", chat_id=99)
-    update = _cb_update(1, "watched:0")
-    asyncio.run(h.list_watches(update, ctx))
-    assert "متابعاتي" in update.callback_query.edits[-1]
-
-
-def test_watch_conversation_adds_to_db(tmp_path):
-    ctx = _ctx_with(tmp_path, DetailClient({"id": "c1", "title": "شات", "execution_status": "running"}))
-    update = _cb_update(1, "watch:c1")
-    asyncio.run(h.watch_conversation(update, ctx))
-    assert ctx.bot_data["db"].is_watched("c1")
-    assert ctx.bot_data["db"].list_watched()[0].chat_id == 99
-
-
-def test_watch_foreign_conversation_is_not_added(tmp_path):
-    """OHB2-LEGACY-UI-CLEANUP (نقل من `test_a2_conversation_authz`): عقد الملكية قبل
-    أي إضافة — شات مملوك لمستخدم تاني مايتضافش للمتابعة، والمستخدم يشوف رسالة رفض."""
-    ctx = _ctx_with(
-        tmp_path,
-        DetailClient({"id": "c1", "title": "شات", "execution_status": "running",
-                      "created_by_user_id": "someone-else"}),
-    )
-    update = _cb_update(1, "watch:c1")
-    asyncio.run(h.watch_conversation(update, ctx))
-    assert not ctx.bot_data["db"].is_watched("c1")
-    assert ctx.bot_data["db"].list_watched() == []
-    assert update.callback_query.edits  # رفض مرئي، مفيش نجاح كاذب
-
-
-def test_watch_null_owner_conversation_fails_closed(tmp_path):
-    """`created_by_user_id` ناقص ⇒ فشل مغلق: مفيش متابعة (مش اعتماد على غياب البيانات)."""
-    ctx = _ctx_with(
-        tmp_path,
-        DetailClient({"id": "c1", "title": "شات", "execution_status": "running",
-                      "created_by_user_id": None}),
-    )
-    update = _cb_update(1, "watch:c1")
-    asyncio.run(h.watch_conversation(update, ctx))
-    assert not ctx.bot_data["db"].is_watched("c1")
-    assert ctx.bot_data["db"].list_watched() == []
-
-
-def test_unwatch_conversation_removes(tmp_path):
-    ctx = _ctx_with(tmp_path, DetailClient(None))
-    ctx.bot_data["db"].add_watched("c1")
-    update = _cb_update(1, "unwatch:c1")
-    asyncio.run(h.unwatch_conversation(update, ctx))
-    assert not ctx.bot_data["db"].is_watched("c1")
-
-
 # ------------------------------------------------------- outbox delivery (U03)
 class OutboxBot:
     """بوت تيليجرام fake مع رسائل مرصودة وفشل اختياري."""
@@ -1063,7 +961,6 @@ def test_create_chat_direct_persists_and_finishes(tmp_path):
     jobs = db.list_creation_jobs_by_status("done")
     assert len(jobs) == 1
     assert jobs[0].conversation_id == "conv-42"
-    assert db.is_watched("conv-42")
 
 
 def test_create_chat_direct_ambiguous_is_unknown(tmp_path):
@@ -1416,69 +1313,6 @@ def test_exchange_cache_evicts_oldest(tmp_path):
     assert "c0" not in cache  # الأقدم اتشال
     assert f"c{h.EXCHANGE_CACHE_MAX + 4}" in cache
 
-
-
-# ================================= NTF-17.2: R-2 (user-facing unwatch error) ================
-class _RemoveFailsDb(Database):
-    """remove_watched يرمي خطأ SQLite (فحص مسار الفشل)."""
-
-    def remove_watched(self, conversation_id, **_kw):
-        raise sqlite3.OperationalError("disk I/O error")
-
-
-class _RemoveFailsWatcher:
-    """مراقب fake: unwatch يرمي خطأ SQLite."""
-
-    def unwatch(self, conversation_id, **_kw):
-        raise sqlite3.OperationalError("disk I/O error")
-
-
-def test_unwatch_db_failure_shows_error_and_keeps_retry(tmp_path):
-    ctx = _ctx_with(tmp_path, DetailClient(None))
-    ctx.bot_data["db"].add_watched("c1")
-    ctx.bot_data["db"] = _RemoveFailsDb(str(tmp_path / "t2.sqlite3"))
-    ctx.bot_data["db"].add_watched("c1")
-    update = _cb_update(1, "unwatch:c1")
-    # OHB2-SW-06: الفشل الدائم (disk I/O) **ينتشر** بدل ما يتحوّل لنجاح صامت.
-    with pytest.raises(sqlite3.Error):
-        asyncio.run(h.unwatch_conversation(update, ctx))
-    edits = update.callback_query.edits
-    assert len(edits) == 1
-    assert "تعذّر" in edits[0]  # رسالة خطأ واضحة
-    assert "اتشال" not in edits[0]  # مايدّعيش النجاح
-    markup = update.callback_query.edits_markup[0]
-    cbs = [b.callback_data for row in markup.inline_keyboard for b in row]
-    assert "unwatch:c1" in cbs  # زر المحاولة متاح
-
-
-def test_unwatch_success_still_reports_removal(tmp_path):
-    ctx = _ctx_with(tmp_path, DetailClient(None))
-    ctx.bot_data["db"].add_watched("c1")
-    update = _cb_update(1, "unwatch:c1")
-    asyncio.run(h.unwatch_conversation(update, ctx))
-    assert update.callback_query.edits == ["تمام، اتشال من المتابعة."]
-    assert not ctx.bot_data["db"].is_watched("c1")
-
-
-def test_unwatch_via_watcher_failure_shows_error(tmp_path):
-    ctx = _ctx_with(tmp_path, DetailClient(None))
-    ctx.bot_data["db"].add_watched("c1")
-    ctx.bot_data["watcher"] = _RemoveFailsWatcher()
-    update = _cb_update(1, "unwatch:c1")
-    # OHB2-SW-06: فشل المراقب (فشل دائم) ينتشر كذلك.
-    with pytest.raises(sqlite3.Error):
-        asyncio.run(h.unwatch_conversation(update, ctx))
-    assert "تعذّر" in update.callback_query.edits[0]
-    assert ctx.bot_data["db"].is_watched("c1")  # لسه متابَع
-
-
-def test_unwatch_non_owner_ignored(tmp_path):
-    ctx = _ctx_with(tmp_path, DetailClient(None))
-    ctx.bot_data["db"].add_watched("c1")
-    update = _cb_update(999, "unwatch:c1")  # مش المالك
-    asyncio.run(h.unwatch_conversation(update, ctx))
-    assert update.callback_query.edits == []
-    assert ctx.bot_data["db"].is_watched("c1")
 
 
 # =====================================================================

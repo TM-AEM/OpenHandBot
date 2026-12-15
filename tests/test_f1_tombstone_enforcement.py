@@ -28,8 +28,7 @@ import pytest
 
 import bot.handlers as h
 from bot import outbox
-from bot.db import INBOX_KIND_TERMINAL, Database
-from bot.watcher import Watcher
+from bot.db import Database
 from tests import cb_refs
 from tests.test_handlers import FakeMessage, _cb_update, _ctx_with
 from tests.test_b06_file_routing import _seed_files
@@ -278,21 +277,6 @@ def test_bot_send_prompt_fails_closed_on_db_error(tmp_path, monkeypatch):
     assert db.get_awaiting(1) == (CID, "reply")  # التوجيه ما اتستهلكش (لا فقد)
 
 
-def test_bot_watch_on_tombstoned_still_reengages(tmp_path):
-    """زر «متابعة» في البوت لسه إعادة تفاعل صريح على شات متشاهد (ما اتكسرش)."""
-    from tests.test_b06_file_routing import FileFlowClient
-
-    client = FileFlowClient()
-    ctx = _ctx_with(tmp_path, client)
-    db = ctx.bot_data["db"]
-    db.delete_conversation(CID, outbox.now_iso(), remote_confirmed=True)
-    update = _cb_update(1, "watch:c1")
-    asyncio.run(h.watch_conversation(update, ctx))
-    assert client.list_calls == 0  # الـ watch مابيقراش ملفات
-    assert db.is_deleted(CID) is False  # الشاهد اتشال
-    assert db.get_watched(CID) is not None
-
-
 def test_bot_delete_retry_on_tombstoned_reaches_remote(tmp_path):
     """إعادة محاولة الحذف في البوت على شات متشاهد (uncertain) بتسوّي الوجود بلا DELETE مكرّر."""
     client = CountingClient()
@@ -341,106 +325,6 @@ def test_bot_delete_prompt_non_owner_still_rejected(tmp_path):
     asyncio.run(h.delete_conversation_prompt(update, ctx))
     assert update.callback_query.edits[-1] == "مش مسموح لك بالوصول للشات ده."
     assert update.callback_query.edits_markup[-1] is None
-
-
-# ============================================================ watcher (HIGH من المراجعة)
-class WatcherClient:
-    """عميل مراقب بيعدّ النداءات البعيدة (get_conversations/get_last_reply) + عنوان سرّي."""
-
-    def __init__(self):
-        self.conv_calls: list[tuple] = []
-        self.reply_calls: list[str] = []
-        self.title = SECRET_TITLE
-        self.reply = SECRET_REPLY
-
-    async def get_conversations(self, ids):
-        self.conv_calls.append(tuple(ids))
-        return [
-            {"id": i, "title": self.title, "execution_status": "finished"} for i in ids
-        ]
-
-    async def get_last_reply(self, conversation_id):
-        self.reply_calls.append(conversation_id)
-        return self.reply
-
-
-class WatcherBot:
-    def __init__(self):
-        self.sent: list[str] = []
-
-    async def send_message(self, chat_id=None, text=None, parse_mode=None, **kw):
-        self.sent.append(text)
-
-    async def send_document(self, chat_id=None, document=None, **kw):
-        self.sent.append("DOC")
-
-
-@pytest.mark.parametrize("state", TOMBSTONE_STATES)
-def test_watcher_skips_tombstoned_no_remote_no_send(state, tmp_path):
-    """HIGH من المراجعة: المراقب مايلمسش شات متشاهد — صفر نداء بعيد وصفر إرسال.
-
-    قبل الإصلاح: صف المتابعة بيفضل موجود في deleting/uncertain، فالمراقب كان بيجيب الحالة
-    ويبعت «انتهى الشات» بمحتوى الشات المحذوف. بعد الإصلاح: بيتخطّى بالكامل.
-    """
-    db = Database(str(tmp_path / f"w-{state}.sqlite3"))
-    db.add_watched(CID, SECRET_TITLE)
-    _seed_tombstone(db, state)
-    client = WatcherClient()
-    bot = WatcherBot()
-    asyncio.run(Watcher(client, db, bot, chat_id=1).tick())
-    assert client.conv_calls == [], (state, client.conv_calls)
-    assert client.reply_calls == [], (state, client.reply_calls)
-    assert bot.sent == [], (state, bot.sent)
-    assert SECRET_TITLE not in " ".join(bot.sent)
-
-
-def test_watcher_fails_closed_on_db_error(tmp_path, monkeypatch):
-    """قاعدة غير متاحة أثناء فحص الشاهد ⇒ المراقب يتخطّى (فشل مغلق)، صفر نداء/إرسال."""
-    db = Database(str(tmp_path / "w-dberr.sqlite3"))
-    db.add_watched(CID, SECRET_TITLE)
-    client = WatcherClient()
-    bot = WatcherBot()
-    w = Watcher(client, db, bot, chat_id=1)
-
-    def boom(*_a, **_k):
-        raise RuntimeError("database is locked")
-
-    monkeypatch.setattr(db, "is_deleted", boom)
-    asyncio.run(w.tick())
-    assert client.conv_calls == []
-    assert bot.sent == []
-
-
-def test_watcher_normal_conversation_still_watched(tmp_path):
-    """تحكّم موجب: شات غير محذوف لسه بيتتابع (مفيش كسر للسلوك العادي)."""
-    db = Database(str(tmp_path / "w-ok.sqlite3"))
-    db.add_watched(CID, "عنوان")
-    client = WatcherClient()
-    bot = WatcherBot()
-    asyncio.run(Watcher(client, db, bot, chat_id=1).tick())
-    assert client.conv_calls == [(CID,)]
-    assert len(bot.sent) == 1 and "انتهى الشات" in bot.sent[0]
-
-
-def test_watcher_pending_event_for_tombstoned_not_delivered(tmp_path):
-    """حدث صندوق معلّق لشات اتشاهد **بعد** تسجيل الحدث مايتسلّمش (صفر إرسال).
-
-    الاختبار بيُنشئ الحدث والشات **حيّين** الأول (لأن `_insert_inbox` نفسه يرفض الإدراج
-    لشات متشاهد)، وبعدين يضع الشاهد ويشغّل دورة. من غير حرس المراقب الحدث كان هيتسلّم
-    ويبعت `SECRET_REPLY`؛ بعده بيتخطّى.
-    """
-    db = Database(str(tmp_path / "w-pending.sqlite3"))
-    # حدث معلّق لمحادثة **غير متابَعة** (عشان مسار الاسترجاع ياخده، مش مسار المتابعة النشط).
-    iid = db.add_inbox_event(
-        CID, SECRET_TITLE, INBOX_KIND_TERMINAL, SECRET_REPLY, outbox.now_iso(), chat_id=1
-    )
-    assert iid is not None, "الحدث ما اتسجّلش (لازم يتسجّل والشات حيّ)"
-    _seed_tombstone(db, "uncertain")
-    client = WatcherClient()
-    bot = WatcherBot()
-    asyncio.run(Watcher(client, db, bot, chat_id=1).tick())
-    assert bot.sent == []
-    assert client.conv_calls == [] and client.reply_calls == []
 
 
 # ===================================================== notifier recovery (NEW-1 من المراجعة)

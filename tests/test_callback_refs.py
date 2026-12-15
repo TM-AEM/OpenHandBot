@@ -341,11 +341,11 @@ def test_o4_helper_does_not_open_its_own_transaction(tmp_path):
     """S-6: الاستدعاء داخل معاملة مفتوحة لا يرمي `OperationalError` (لا BEGIN متداخل)."""
     db = _db(tmp_path)
     try:
-        token = db.issue_callback_ref(CID, 42, "watch", now=1000.0)
+        token = db.issue_callback_ref(CID, 42, "open", now=1000.0)
         db._conn.execute("BEGIN IMMEDIATE")
         try:
             row, status = db.consume_callback_ref_nocommit(
-                token, telegram_id=42, action_scope="watch", now=1001.0
+                token, telegram_id=42, action_scope="open", now=1001.0
             )
             assert status == callback_refs.OK and row is not None
         finally:

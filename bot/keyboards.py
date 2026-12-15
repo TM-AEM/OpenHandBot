@@ -7,7 +7,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from . import features
 from .callback_refs import CallbackRefCapacityExhausted
-from .messages import format_conversation_view, state_label
+from .messages import format_conversation_view
 
 CALLBACK_DATA_LIMIT = 64  # حد تيليجرام بالبايت
 
@@ -34,8 +34,6 @@ def preview_ref(_scope: str) -> str:
 _CONVERSATION_CALLBACK_SHAPES: tuple[str, ...] = (
     "open:{id}",
     "txt:{id}",
-    "watch:{id}",
-    "unwatch:{id}",
     "delete:{id}",
     "deleteok:{id}",
     "copy:{id}",
@@ -137,12 +135,9 @@ NO_REPO = "🚫 بدون مستودع"
 MY_CHATS = "شاتاتي"
 MORE = "المزيد"
 FILES = "الملفات"
-WATCHES = "متابعاتي"
 DELETE = "🗑 حذف الشات"
 DELETE_CONFIRM = "🗑 أكّد الحذف"
 DELETE_CANCEL = "إلغاء"
-WATCH = "تابع"
-UNWATCH = "إلغاء"
 COPY_REPLY = "📄 عرض للنسخ اليدوي"
 FULL_REPLY = "عرض كامل"
 # OHB2-BOT-REPLY-TXT-FILE-BUTTON: زر منفصل لتنزيل الرد الكامل كملف .txt (مش نسخ).
@@ -162,9 +157,6 @@ def main_menu() -> InlineKeyboardMarkup:
     )
     # NTF-04: نقطة دخول ضبط الإشعارات الاستباقية.
     rows.append([_btn(NOTIFICATIONS, callback_data=NOTIF_MENU)])
-    # القرار 4: زر «متابعاتي» (إدارة يدوية للمتابعات) مخفي مؤقتًا مع باقي الميزات المؤجّلة.
-    if not features.is_hidden("followups"):
-        rows.append([_btn(WATCHES, callback_data="watched:0")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -172,32 +164,6 @@ def notifications_menu(enabled: bool) -> InlineKeyboardMarkup:
     """أزرار ضبط الإشعارات: زر تبديل واضح + رجوع. النص بيعكس الحالة الحالية."""
     toggle = _btn(NOTIF_TURN_OFF if enabled else NOTIF_TURN_ON, callback_data=NOTIF_TOGGLE)
     return InlineKeyboardMarkup([[toggle], [_btn(BACK, callback_data="menu")]])
-
-
-def watches_menu(items: list, page: int, has_more: bool) -> InlineKeyboardMarkup:
-    # OHB2-F05: العناصر اللي معرّفها أطول من حد الـcallback بتتعلن في نص الرسالة
-    # (`skipped_long_id_items`) بدل ما تتخفي — مفيش اقتطاع ولا استبدال معرّف.
-    items = [w for w in items if conversation_callbacks_fit(w.conversation_id)]
-    rows: list[list[InlineKeyboardButton]] = []
-    for w in items:
-        title = (w.title or "بدون عنوان")[:32]
-        state = state_label(w.last_state)
-        label = f"{title} — {state}" if state else title
-        rows.append(
-            [
-                _btn(label, callback_data=f"open:{w.conversation_id}"),
-                _btn(UNWATCH, callback_data=f"unwatch:{w.conversation_id}"),
-            ]
-        )
-    nav: list[InlineKeyboardButton] = []
-    if page > 0:
-        nav.append(_btn("السابق", callback_data=f"watched:{page - 1}"))
-    if has_more:
-        nav.append(_btn(MORE, callback_data=f"watched:{page + 1}"))
-    if nav:
-        rows.append(nav)
-    rows.append([_btn(BACK, callback_data="menu")])
-    return InlineKeyboardMarkup(rows)
 
 
 def conversations_menu(items: list[dict], page: int, has_more: bool) -> InlineKeyboardMarkup:
@@ -228,16 +194,10 @@ def conversation_actions(
     refs: Callable[[str], str] | None = None,
 ) -> InlineKeyboardMarkup:
     # OHB2-F05: معرّف مش هيدخل في 64 بايت ⇒ لوحة بديلة بمعرّفات ثابتة، والنص البديل
+    del watched  # legacy compatibility: the watch toggle is removed
     # (`long_id_fallback_text`) بيتعرض من المستدعي. مفيش اقتطاع ولا زر بيضيع بصمت.
     if not conversation_callbacks_fit(conversation_id):
         return long_id_fallback_menu()
-    # الميزات المؤجّلة (القرار 4): الملفات مخفية، وزر المتابعة اليدوية
-    # (تابع/إلغاء المتابعة) مخفي مع «متابعاتي». زر الرجوع يفضل ظاهر.
-    toggle = (
-        _btn("إلغاء المتابعة", callback_data=f"unwatch:{conversation_id}")
-        if watched
-        else _btn(WATCH, callback_data=f"watch:{conversation_id}")
-    )
     rows: list[list[InlineKeyboardButton]] = []
     # TASK 55 (المرحلة B): صف النسخ فوق كل حاجة لو فيه رد. الافتراضي (has_reply=False)
     # بيسيب الشكل القديم بالظبط عشان الاستدعاءات والاختبارات القديمة ما تتكسرش.
@@ -284,8 +244,6 @@ def conversation_actions(
         extra.append(_btn(FILES, callback_data=files_cb or f"files:{conversation_id}:0"))
     if extra:
         rows.append(extra)
-    if not features.is_hidden("followups"):
-        rows.append([toggle])
     rows.append([_btn(BACK, callback_data="list:0")])
     # OHB2-C7: زر حذف الشات (محلي فقط) — منفصل في صف لوحده عشان مايتضغطش بالغلط،
     # والحذف الفعلي محتاج تأكيد صريح (`delete_confirm_menu`).

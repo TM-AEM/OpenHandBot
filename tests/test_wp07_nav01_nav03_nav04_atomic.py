@@ -3,7 +3,6 @@
 
 - NAV-01 `handlers.start`
 - NAV-03 `handlers.list_conversations`
-- NAV-04 `handlers.list_watches`
 
 العيب المشترك: `clear_awaiting` (commit مستقل في أول المعالج) ثم `mark_explicitly_ignored`
 (commit تانٍ في نهاية الفرع). عطل بينهم يسيب حالة ممسوحة **بلا** نتيجة دائمة. والأسوأ:
@@ -132,86 +131,6 @@ def test_start_unauthorized_clears_nothing(tmp_path):
 
     assert db.get_awaiting(999) == ("conv-x", "reply")
     assert db.update_outcome(7404) == uo.EXPLICITLY_IGNORED
-    db.close()
-
-
-# ============================================================================
-# NAV-04 — list_watches
-# ============================================================================
-def test_list_watches_empty_clears_and_records_atomically(tmp_path):
-    """فرع «مفيش متابعات» ⇒ مسح + `explicitly_ignored` معًا."""
-    ctx = make_context(OWNER_ID, tmp_path)
-    db = ctx.bot_data["db"]
-    db.set_awaiting(OWNER_ID, "conv-A", "route", title="t")
-
-    asyncio.run(h.list_watches(_cb("watched:0", 7501), ctx))
-
-    assert db.get_awaiting(OWNER_ID) == (None, None)
-    assert db.update_outcome(7501) == uo.EXPLICITLY_IGNORED
-    assert uo.is_ack_eligible(db.update_outcome(7501)) is True
-    db.close()
-
-
-def test_list_watches_items_clears_and_records_atomically(tmp_path):
-    """فرع عرض القايمة ⇒ مسح + `explicitly_ignored` معًا."""
-    ctx = make_context(OWNER_ID, tmp_path)
-    db = ctx.bot_data["db"]
-    db.set_awaiting(OWNER_ID, "conv-A", "route", title="t")
-    db.add_watched("c1", "شات 1", chat_id=1)
-
-    asyncio.run(h.list_watches(_cb("watched:0", 7502), ctx))
-
-    assert db.get_awaiting(OWNER_ID) == (None, None)
-    assert db.update_outcome(7502) == uo.EXPLICITLY_IGNORED
-    db.close()
-
-
-def test_list_watches_rollback_leaves_state_untouched(tmp_path, monkeypatch):
-    """فشل كتابة النتيجة ⇒ **مفيش** مسح للحالة."""
-    ctx = make_context(OWNER_ID, tmp_path)
-    db = ctx.bot_data["db"]
-    db.set_awaiting(OWNER_ID, "conv-A", "route", title="t")
-
-    def _boom(*_a, **_k):
-        raise RuntimeError("outcome write failed")
-
-    monkeypatch.setattr(db, "mark_update_outcome", _boom)
-    with pytest.raises(RuntimeError):
-        asyncio.run(h.list_watches(_cb("watched:0", 7503), ctx))
-
-    assert db.get_awaiting(OWNER_ID) == ("conv-A", "route"), "مسح حالة بلا نتيجة!"
-    assert db.update_outcome(7503) is None
-    db.close()
-
-
-def test_list_watches_db_read_failure_does_not_clear_state(tmp_path):
-    """فشل `list_watched()` ⇒ الحالة **مااتمسحتش** (المسح بقى بعد القراءة، مش قبلها)."""
-    ctx = make_context(OWNER_ID, tmp_path)
-    db = ctx.bot_data["db"]
-    db.set_awaiting(OWNER_ID, "conv-A", "route", title="t")
-
-    def _boom(*_a, **_k):
-        raise RuntimeError("db down")
-
-    db.list_watched = _boom
-    with pytest.raises(RuntimeError):
-        asyncio.run(h.list_watches(_cb("watched:0", 7504), ctx))
-
-    assert db.get_awaiting(OWNER_ID) == ("conv-A", "route"), "الحالة اتمسحت قبل فشل القراءة!"
-    assert db.update_outcome(7504) is None
-    db.close()
-
-
-def test_list_watches_update_id_none_clears_without_outcome(tmp_path):
-    """`update_id=None` ⇒ مسح بس."""
-    ctx = make_context(OWNER_ID, tmp_path)
-    db = ctx.bot_data["db"]
-    db.set_awaiting(OWNER_ID, "conv-A", "route", title="t")
-
-    asyncio.run(h.list_watches(_t55_cb_update(CQ("watched:0")), ctx))
-
-    assert db.get_awaiting(OWNER_ID) == (None, None)
-    assert db.count_processed_updates() == 0
     db.close()
 
 
@@ -366,7 +285,6 @@ def test_nav03_unauthorized_clears_nothing(tmp_path):
     [
         ("start", 7701),
         ("list_conversations", 7702),
-        ("list_watches", 7703),
     ],
 )
 def test_repeated_delivery_keeps_outcome_stable(tmp_path, runner, uid):
@@ -380,10 +298,8 @@ def test_repeated_delivery_keeps_outcome_stable(tmp_path, runner, uid):
             update = make_update(OWNER_ID, "/start")
             update.update_id = uid
             asyncio.run(h.start(update, ctx))
-        elif runner == "list_conversations":
-            asyncio.run(h.list_conversations(_cb("list:0", uid), ctx))
         else:
-            asyncio.run(h.list_watches(_cb("watched:0", uid), ctx))
+            asyncio.run(h.list_conversations(_cb("list:0", uid), ctx))
 
     call()
     call()

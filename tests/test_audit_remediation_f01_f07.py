@@ -99,7 +99,7 @@ def test_f02_outbox_success_registers_completion_and_completes(tmp_path):
     bot = _Bot()
     asyncio.run(deliver_outbox(Client(), db, bot, oid))
     assert db.get_outbox(oid).status == "sent"
-    assert db.is_watched("c1")
+    assert not db.is_watched("c1")
     assert db.count_completion_pending() == 0  # الإشعار نجح ⇒ اتشال
     assert any("اتبعت" in s for s in bot.sent)
 
@@ -120,7 +120,7 @@ def test_f02_outbox_notification_failure_keeps_completion_and_recovers(tmp_path)
     bot = _Bot(fail=True)
     asyncio.run(deliver_outbox(Client(), db, bot, oid))
     assert db.get_outbox(oid).status == "sent"
-    assert db.is_watched("c1")  # المتابعة اتسجّلت قبل الإشعار
+    assert not db.is_watched("c1")  # المتابعة اتسجّلت قبل الإشعار
     pending = db.get_completion_pending(COMPLETION_KIND_OUTBOX, oid)
     assert pending is not None  # لسه معلّق ⇒ هيتعافى
 
@@ -224,7 +224,7 @@ def test_f02_recovery_across_restart_completes(tmp_path):
     worker = CompletionWorker(None, db2, bot)
     asyncio.run(worker._tick())
     assert db2.count_completion_pending() == 0
-    assert db2.is_watched("c1")
+    assert not db2.is_watched("c1")
     assert any("اتبعت" in s for s in bot.sent)
 
 
@@ -366,7 +366,7 @@ def test_f06_workers_not_started_after_integrity_failure(tmp_path, monkeypatch):
     monkeypatch.setattr(db, "run_startup_maintenance", lambda: False)
     asyncio.run(app.post_init(app))
     assert app.bot_data.get("startup_failed") == "database_integrity"
-    for key in ("outbox_worker", "creation_worker", "completion_worker", "watcher", "notifier"):
+    for key in ("outbox_worker", "creation_worker", "completion_worker", "notifier"):
         assert app.bot_data.get(key) is None
 
 

@@ -436,7 +436,7 @@ def test_T11b_no_reservation_ledger_introduced():
 
 
 def test_T12_schema_table_count_unchanged():
-    """T-12: عدد الجداول 29 الحالي.
+    """T-12: عدد الجداول 28 الحالي.
 
     جدول جلسات الويب القديم لم يعد موجودًا في `_init_schema`؛ القاعدة الموجودة
     عند المشغّلين القدامى بتحتفظ به خاملًا (مفيش `DROP TABLE` ولا ترحيل هدّام).
@@ -447,8 +447,7 @@ def test_T12_schema_table_count_unchanged():
     import re
 
     tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS ([a-z_]+)", src))
-    assert len(tables) == 29, f"عدد الجداول اتغيّر: {sorted(tables)}"
-    assert "watch_lifecycles" in tables
+    assert len(tables) == 28, f"عدد الجداول اتغيّر: {sorted(tables)}"
     assert "callback_refs" in tables  # OHB2-DEF-010 / O-5
     assert {"auto_reviews", "auto_review_provider_snapshots", "auto_review_memberships", "auto_review_stages", "auto_review_leases"} <= tables
     assert "update_resolutions" in tables

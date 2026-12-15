@@ -67,7 +67,6 @@ def test_post_init_prunes_only_at_or_below_boundary(tmp_path, monkeypatch):
     """OHB2-PLAN-01-STAGE3: الـ post_init يقلّم الصفوف `<= الحدّ` بس، ويحترم الذيل غير المؤكَّد."""
     monkeypatch.setattr("bot.handlers.PROCESSED_UPDATES_KEEP", 1)  # سقف صغير لإظهار التقليم
     # المراقب مش موضوع الاختبار: منع مهمة خلفية حقيقية بيشيل سباق الإلغاء مع post_shutdown.
-    monkeypatch.setattr("bot.watcher.Watcher.start", lambda self: None)
     app = build_application(make_config(tmp_path))
     db = app.bot_data["db"]
     # 1..4 مُعالَجة ومؤهّلة، والحدّ الدائم عند 3 ⇒ 1..3 مؤهّلين للتقليم، و4 ذيل محفوظ.
@@ -100,7 +99,6 @@ def test_post_init_does_not_prune_without_boundary(tmp_path, monkeypatch):
     """مفيش حدّ ⇒ مفيش تقليم (كل الصفوف تفضل للديدَب) حتى مع سقف صغير."""
     monkeypatch.setattr("bot.handlers.PROCESSED_UPDATES_KEEP", 1)
     # المراقب مش موضوع الاختبار: منع مهمة خلفية حقيقية بيشيل سباق الإلغاء مع post_shutdown.
-    monkeypatch.setattr("bot.watcher.Watcher.start", lambda self: None)
     app = build_application(make_config(tmp_path))
     db = app.bot_data["db"]
     for i in range(1, 4):
@@ -115,37 +113,8 @@ def test_post_init_does_not_prune_without_boundary(tmp_path, monkeypatch):
     assert asyncio.run(lifecycle()) == 3
 
 
-def test_post_init_watcher_reaches_polling_sleep_and_stops_cleanly(tmp_path, monkeypatch):
-    """المراقب يصل لنقطة sleep بعد أول tick ويتوقف بلا تسريب مهمة معلّقة.
-
-    التزامن عبر Event مش تأخير زمني: الـ fake tick بيعلّم الحدث ويرجع فورًا، فالـ _run
-    بيكمّل لسطر `await asyncio.sleep(...)` قبل ما مهمة الاختبار تستيقظ.
-    """
-    reached = asyncio.Event()
-
-    async def fake_tick(self):
-        reached.set()
-
-    monkeypatch.setattr("bot.watcher.Watcher.tick", fake_tick)
-
-    async def lifecycle():
-        app = build_application(make_config(tmp_path))
-        await app.post_init(app)
-        watcher = app.bot_data["watcher"]
-        task = watcher._task
-        try:
-            await asyncio.wait_for(reached.wait(), timeout=1)
-            assert task is not None
-            assert not task.done(), "المراقب لازم يفضل نايم في حلقة الاستطلاع"
-        finally:
-            await app.post_shutdown(app)
-        assert task.done(), "مهمة المراقب لازم تخلص بعد الإيقاف"
-
-    asyncio.run(lifecycle())
-
-
 def test_post_init_single_worker_after_recovery_and_clean_shutdown(tmp_path, monkeypatch):
-    calls = {"worker_start": 0, "worker_stop": 0, "watcher_start": 0, "watcher_stop": 0}
+    calls = {"worker_start": 0, "worker_stop": 0}
     order = []
 
     real_recover = __import__("bot.handlers", fromlist=["outbox_recover"]).outbox_recover
@@ -161,17 +130,9 @@ def test_post_init_single_worker_after_recovery_and_clean_shutdown(tmp_path, mon
     async def fake_worker_stop(self):
         calls["worker_stop"] += 1
 
-    def fake_watcher_start(self):
-        calls["watcher_start"] += 1
-
-    async def fake_watcher_stop(self):
-        calls["watcher_stop"] += 1
-
     monkeypatch.setattr("bot.handlers.outbox_recover", recording_recover)
     monkeypatch.setattr("bot.outbox.OutboxWorker.start", fake_worker_start)
     monkeypatch.setattr("bot.outbox.OutboxWorker.stop", fake_worker_stop)
-    monkeypatch.setattr("bot.watcher.Watcher.start", fake_watcher_start)
-    monkeypatch.setattr("bot.watcher.Watcher.stop", fake_watcher_stop)
 
     app = build_application(make_config(tmp_path))
     db = app.bot_data["db"]
@@ -192,9 +153,7 @@ def test_post_init_single_worker_after_recovery_and_clean_shutdown(tmp_path, mon
     asyncio.run(lifecycle())
 
     assert calls["worker_start"] == 1  # worker واحد بالظبط
-    assert calls["watcher_start"] == 1
     assert calls["worker_stop"] == 1  # اتقفل بنظافة
-    assert calls["watcher_stop"] == 1
 
 
 def test_post_init_repeated_does_not_create_second_worker(tmp_path, monkeypatch):
@@ -208,7 +167,6 @@ def test_post_init_repeated_does_not_create_second_worker(tmp_path, monkeypatch)
 
     monkeypatch.setattr("bot.outbox.OutboxWorker.start", counting_start)
     monkeypatch.setattr("bot.outbox.CreationWorker.start", counting_start)
-    monkeypatch.setattr("bot.watcher.Watcher.start", lambda self: None)
 
     app = build_application(make_config(tmp_path))
 
@@ -247,8 +205,6 @@ def test_creation_worker_wired_and_recovered_before_start(tmp_path, monkeypatch)
     monkeypatch.setattr("bot.outbox.CreationWorker.start", fake_start)
     monkeypatch.setattr("bot.outbox.OutboxWorker.stop", fake_stop)
     monkeypatch.setattr("bot.outbox.CreationWorker.stop", fake_stop)
-    monkeypatch.setattr("bot.watcher.Watcher.start", lambda self: None)
-    monkeypatch.setattr("bot.watcher.Watcher.stop", fake_stop)
 
     app = build_application(make_config(tmp_path))
     creation = None
@@ -267,17 +223,9 @@ def test_creation_worker_wired_and_recovered_before_start(tmp_path, monkeypatch)
     assert creation is not None
 
 
-def test_post_init_registers_notifier_and_wires_owner_delivery(tmp_path, monkeypatch):
-    """NTF-25: التطبيق بيسجّل المُبلّغ في bot_data['notifier'] وبيربط المراقب بيه عبر
-    set_owner_delivery، وما بيعملش task مراقب/مُبلّغ تاني عند إعادة التهيئة."""
-    calls = {"watcher_start": 0, "watcher_stop": 0, "notifier_start": 0, "notifier_stop": 0}
-    seen = {}
-
-    def fake_watcher_start(self):
-        calls["watcher_start"] += 1
-
-    async def fake_watcher_stop(self):
-        calls["watcher_stop"] += 1
+def test_post_init_registers_notifier(tmp_path, monkeypatch):
+    """التطبيق بيسجّل المُبلّغ في bot_data['notifier'] وما بيعملش task تاني."""
+    calls = {"notifier_start": 0, "notifier_stop": 0}
 
     def fake_notifier_start(self):
         calls["notifier_start"] += 1
@@ -285,48 +233,24 @@ def test_post_init_registers_notifier_and_wires_owner_delivery(tmp_path, monkeyp
     async def fake_notifier_stop(self):
         calls["notifier_stop"] += 1
 
-    def fake_set_owner_delivery(self, callback):
-        seen["callback"] = callback
-
-    monkeypatch.setattr("bot.watcher.Watcher.start", fake_watcher_start)
-    monkeypatch.setattr("bot.watcher.Watcher.stop", fake_watcher_stop)
     monkeypatch.setattr("bot.notifier.Notifier.start", fake_notifier_start)
     monkeypatch.setattr("bot.notifier.Notifier.stop", fake_notifier_stop)
-    monkeypatch.setattr("bot.watcher.Watcher.set_owner_delivery", fake_set_owner_delivery)
 
     app = build_application(make_config(tmp_path))
 
     async def lifecycle():
         await app.post_init(app)
-        await app.post_init(app)  # إعادة تهيئة مكرّرة: مفيش task تاني
-        watcher = app.bot_data["watcher"]
+        await app.post_init(app)
         notifier = app.bot_data["notifier"]
-        # نقطة التنسيق مربوطة، والمُبلّغ بيوصّل التسجيل للقاعدة فعلاً (مش mock للمُبلّغ).
-        assert callable(seen["callback"])
-        db = app.bot_data["db"]
-        db.add_watched("c1", "عنوان")
-        row = db.get_watched("c1")
-        assert row is not None
-        seen["callback"](
-            "c1", "finished", "2026-01-01T00:00:00+00:00", row.watch_seq, row.generation
-        )
-        assert db.get_notification_state("c1").notified_status == "finished"
         await app.post_shutdown(app)
-        return watcher, notifier
+        return notifier
 
-    watcher, notifier = asyncio.run(lifecycle())
+    notifier = asyncio.run(lifecycle())
 
     from bot.notifier import Notifier as _Notifier
-    from bot.watcher import Watcher as _Watcher
-    assert isinstance(watcher, _Watcher)
     assert isinstance(notifier, _Notifier)
-    # task واحد لكل مكوّن عبر إعادات التهيئة.
-    assert calls["watcher_start"] == 1
     assert calls["notifier_start"] == 1
-    # إيقاف نظيف للاتنين.
-    assert calls["watcher_stop"] == 1
     assert calls["notifier_stop"] == 1
-
 
 
 # =====================================================================
@@ -393,7 +317,6 @@ def test_post_init_command_registration_failure_is_non_fatal(tmp_path, monkeypat
     monkeypatch.setattr("bot.app._register_commands", boom)
     monkeypatch.setattr("bot.outbox.OutboxWorker.start", lambda self: None)
     monkeypatch.setattr("bot.outbox.CreationWorker.start", lambda self: None)
-    monkeypatch.setattr("bot.watcher.Watcher.start", lambda self: None)
     monkeypatch.setattr("bot.notifier.Notifier.start", lambda self: None)
 
     app = build_application(make_config(tmp_path))
@@ -403,14 +326,13 @@ def test_post_init_command_registration_failure_is_non_fatal(tmp_path, monkeypat
         await app.post_shutdown(app)
 
     asyncio.run(lifecycle())  # مايرميش رغم فشل التسجيل
-    assert app.bot_data.get("watcher") is not None
+    assert app.bot_data.get("notifier") is not None
 
 
 def test_single_owner_construction_and_idempotent_post_init(tmp_path, monkeypatch):
-    """M-02: production builds one DB/Notifier/Watcher and sequential updates."""
+    """M-02: production builds one DB/Notifier and sequential updates."""
     monkeypatch.setattr("bot.outbox.OutboxWorker.start", lambda self: None)
     monkeypatch.setattr("bot.outbox.CreationWorker.start", lambda self: None)
-    monkeypatch.setattr("bot.watcher.Watcher.start", lambda self: None)
     monkeypatch.setattr("bot.notifier.Notifier.start", lambda self: None)
 
     app = build_application(make_config(tmp_path))
@@ -421,12 +343,9 @@ def test_single_owner_construction_and_idempotent_post_init(tmp_path, monkeypatc
     async def lifecycle():
         await app.post_init(app)
         notifier = app.bot_data["notifier"]
-        watcher = app.bot_data["watcher"]
         assert notifier._db is db
-        assert watcher._db is db
         await app.post_init(app)
         assert app.bot_data["notifier"] is notifier
-        assert app.bot_data["watcher"] is watcher
         await app.post_shutdown(app)
 
     asyncio.run(lifecycle())

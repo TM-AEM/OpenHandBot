@@ -257,20 +257,6 @@ def test_handler_is_deleted_wrapper_retries_extended_locked(async_sleep_recorder
     assert async_sleep_recorder == [0.25]
 
 
-def test_handler_remove_watched_wrapper_retries_extended_busy(async_sleep_recorder):
-    """`_remove_watched_with_retry` بتعيد المحاولة لـ BUSY_RECOVERY (261)."""
-    calls = {"n": 0}
-
-    def remover(_cid):
-        calls["n"] += 1
-        if calls["n"] == 1:
-            raise _exc(_BUSY_RECOVERY, "database is locked")
-
-    asyncio.run(h._remove_watched_with_retry(remover, "c1"))
-    assert calls["n"] == 2
-    assert async_sleep_recorder == [0.25]
-
-
 def test_handler_wrapper_extended_permanent_not_retried(async_sleep_recorder):
     """كود دائم ممتد عبر مُغلّف الـ handler ⇒ مفيش إعادة، الاستثناء يطلع."""
     calls = {"n": 0}

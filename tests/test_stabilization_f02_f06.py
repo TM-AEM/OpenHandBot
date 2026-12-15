@@ -144,7 +144,7 @@ def test_crash_after_commit_recovers_completion(tmp_path):
     worker = CompletionWorker(_ExplodeClient(), db2, bot)
     asyncio.run(worker._tick())
     assert db2.count_completion_pending() == 0
-    assert db2.is_watched("c1")
+    assert not db2.is_watched("c1")
     assert any("اتبعت" in s for s in bot.sent)
     assert db2.get_outbox(oid).status == "sent"  # مفيش POST مكرّر
 
@@ -247,7 +247,7 @@ def test_completion_recovery_does_not_repost_external(tmp_path):
     worker = CompletionWorker(_ExplodeClient(), db, _Bot())
     asyncio.run(worker._tick())
     assert db.count_completion_pending() == 0
-    assert db.is_watched("c1")
+    assert not db.is_watched("c1")
 
 
 # ============================================================== F02 FAIRNESS

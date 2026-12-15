@@ -45,7 +45,7 @@ Entry point: `main.py::main()` (run as `python main.py`).
 | 4 | **Config load + validation** (no secret values printed) | `bot.config.load_config()` | `ConfigError` → clear message, exit 1 |
 | 5 | **Runtime dir + DB path preparation** (idempotent) | `bot.bootstrap._check_db_path()` | `BootstrapError` → exit 1 |
 | 6 | **Application build** (one `Application`, DB open, workers wired) | `bot.app.build_application()` | `ConfigError` on invalid config; else fatal only on real programming errors |
-| 7 | **Worker lifecycle start** (outbox, creation, watcher, notifier) | `bot.app._post_init()` | isolated per-worker guards; failures logged |
+| 7 | **Worker lifecycle start** (outbox, creation, notifier) | `bot.app._post_init()` | isolated per-worker guards; failures logged |
 | 8 | **Telegram polling start** (single owner) | `main.main()` → `bot.polling.run_bot` (custom `getUpdates` loop; `updater(None)`; `deleteWebhook(drop_pending_updates=False)`) | platform-supervised |
 | 9 | **Graceful shutdown** | `bot.app._post_shutdown()` | closes workers, HTTP client, checkpoints + closes DB |
 
@@ -74,7 +74,7 @@ Derived from `bot/config.py::load_config`. "Required" = startup fails cleanly if
 | --- | --- | --- |
 | `OPENHANDS_BASE_URL` | `https://app.all-hands.dev` | Must be `https://` unless loopback (local dev). |
 | `LOG_LEVEL` | `INFO` | One of DEBUG/INFO/WARNING/ERROR/CRITICAL. |
-| `WATCHER_INTERVAL` | `25` | 5..3600 seconds. |
+| `NOTIFIER_INTERVAL` | `25` | 5..3600 seconds. |
 | `DB_PATH` | `bot_state.sqlite3` | **Set an absolute path in production** (see §4). |
 
 ### 2.3 Feature-specific (only validated when the feature is enabled)
@@ -115,7 +115,7 @@ Verified: `tests/test_zero_touch_lifecycle.py::test_database_new_init_and_restar
 
 ### 3.3 Single application process / single polling owner
 `main.py` builds exactly one `telegram.ext.Application` (`updater(None)`) and runs one custom `getUpdates` loop (`bot.polling.run_bot` → `TelegramPoller`) — **not** PTB's `run_polling`. All background
-workers (outbox, creation, watcher, notifier) are **in-process `asyncio` tasks** with `bot_data`
+workers (outbox, creation, notifier) are **in-process `asyncio` tasks** with `bot_data`
 "create-once" guards — no `subprocess`, `os.exec*`, `multiprocessing`, or thread spawning anywhere in
 `main.py`, `bot/` (verified by
 `tests/test_security_invariants.py::test_no_second_process_or_exec_in_startup_path`). Duplicate
@@ -134,8 +134,7 @@ never values. Verified: `tests/test_security_invariants.py::test_bootstrap_statu
 `tests/test_bootstrap_logging.py`.
 
 ### 3.6 No web server in-process
-`bot.app.build_application()` wires **only** Telegram polling plus the outbox/creation/watcher/
-notifier workers. There is no web-server task and nothing in the process opens a listening socket.
+`bot.app.build_application()` wires **only** Telegram polling plus the outbox/creation/notifier workers. There is no web-server task and nothing in the process opens a listening socket.
 Verified by source inspection and by `tests/test_zero_touch_contract.py` (single application, no
 second process).
 

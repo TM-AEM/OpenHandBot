@@ -80,7 +80,7 @@ _TARGET_UNCERTAIN_NOTICE = (
 )
 
 # OHB2-POST-PUB-01/F02: نصوص الإكمال المحلي (ثابتة ⇒ الإشعار القابل للتعافي يعيد نفس النص).
-_OUTBOX_SENT_NOTICE = "اتبعت ✅ الشات اتضاف للمتابعة."
+_OUTBOX_SENT_NOTICE = "اتبعت ✅"
 _CREATION_DONE_LINK_TEMPLATE = "بدأ الشات ✅\n{link}"
 
 # OHB2-TELEGRAM-MESSAGE-CLEANUP: مرحلتان متتاليتان بعد نجاح التسليم.
@@ -415,19 +415,17 @@ async def get_conversation(client, conversation_id: str) -> dict:
 
 # ------------------------------------------------------------- F02 completion
 async def _complete_outbox(db, bot, item, base_url: str = "", on_sent=None) -> None:
-    """إكمال الأثر المحلي للـ outbox (إشعار + تسجيل متابعة) — idempotent وقابل للتعافي.
+    """إكمال الأثر المحلي للـ outbox (إشعار) — idempotent وقابل للتعافي.
 
     بيفترض إن صف `completion_pending` (kind=outbox) مسجّل بالفعل. الترتيب:
-    1) نسجّل المتابعة/الحالة (idempotent)، 2) نبعت الإشعار عبر
-    `safe_send_checked_message`، 3) لو الإرسال نجح **بس** نشيل العمل المعلّق،
-    4) نجدول حذف رسائل المالك الأصلية ثم رسالة التأكيد بعد التأخيرين. لو الإرسال فشل
-    (TelegramError)، بنسيب العمل المعلّق ⇒ تعافٍ لاحق. فشل خطوة التسجيل (1) بيطلع
-    استثناء ويسيب العمل المعلّق كمان (يتعافى). الإكمال المحلي **ما بيعملش** أي POST
-    خارجي (at-most-once محفوظ).
+    1) نبعت الإشعار عبر `safe_send_checked_message`، 2) لو الإرسال نجح **بس**
+    نشيل العمل المعلّق، 3) نجدول حذف رسائل المالك الأصلية ثم رسالة التأكيد بعد
+    التأخيرين. لو الإرسال فشل (TelegramError)، بنسيب العمل المعلّق ⇒ تعافٍ لاحق.
+    الإكمال المحلي **ما بيعملش** أي POST خارجي (at-most-once محفوظ).
     """
     # OHB2-C7: حرس عدم الإحياء — لو الشات اتحذف محليًا (صف الإكمال اتشال في نفس معاملة
-    # الحذف)، ما نعيدش إنشاء المتابعة ولا نبعت إشعار لشات ملغي. الفحص + الكتابة في نفس
-    # البلوك المتزامن (مفيش await بينهم)، فالحذف ما يقدرش يتخلّل بينهم.
+    # الحذف)، ما نبعتش إشعار لشات ملغي. الفحص + الإرسال في نفس البلوك المتزامن قبل
+    # أول await، فالحذف ما يقدرش يتخلّل بينهم.
     # OHB2-C7 (RESURRECTION-FIX): لو `item is None` فده معناه إن intent الإكمال اتمنع لأن
     # الشات متشاهد حذف (POST نجح خارجيًا بس مفيش عمل محلي) ⇒ مفيش حاجة نعملها.
     if item is None or db.get_completion_pending(COMPLETION_KIND_OUTBOX, item.ref_id) is None:
@@ -442,17 +440,10 @@ async def _complete_outbox(db, bot, item, base_url: str = "", on_sent=None) -> N
                 "تعذّر جدولة تحديث العرض بعد تسليم %s (%s)",
                 item.ref_id, type(exc).__name__,
             )
-    db.add_watched(item.conversation_id, item.title or "", item.chat_id)
-    db.set_last_state(item.conversation_id, item.last_state or "")
-    db.mark_submitted(item.conversation_id, item.submitted_at or now_iso())
-    # لا نعلن «اتضاف للمتابعة» إلا بعد التحقق الفعلي من تسجيل المتابعة.
-    if not db.is_watched(item.conversation_id):
-        log.warning("إكمال %s: المتابعة لم تُسجَّل — لن نعلن النجاح", item.ref_id)
-        return
     notice = item.notice_text or _OUTBOX_SENT_NOTICE
     delivered, confirmation = await safe_send_checked_message(bot, item.chat_id, notice)
     if delivered:
-        # التنظيف يبدأ فقط الآن: بعد تأكيد POST + تسجيل المتابعة + إرسال التأكيد.
+        # التنظيف يبدأ فقط الآن: بعد تأكيد POST + إرسال التأكيد.
         try:
             outbox_item = db.get_outbox(item.ref_id)
             original_ids = (
@@ -494,21 +485,18 @@ async def _complete_outbox(db, bot, item, base_url: str = "", on_sent=None) -> N
 
 
 async def _complete_creation(db, bot, item, base_url: str = "") -> None:
-    """إكمال الأثر المحلي لطلب الشات الجديد (إشعار الرابط + تسجيل متابعة).
+    """إكمال الأثر المحلي لطلب الشات الجديد (إشعار الرابط).
 
     زي `_complete_outbox` بالظبط: idempotent، بيسيب العمل المعلّق لو الإشعار فشل،
     وما بيعملش أي POST خارجي (ما بيعيدش إنشاء الشات أبدًا — الرابط/المعرّف محفوظين).
     لو `notice_text` فاضي (صف مسترجع من تسوية قديمة) بنبني الرابط من معرّف المحادثة.
     """
-    # OHB2-C7: حرس عدم الإحياء (زي `_complete_outbox`) — شات اتحذف محليًا مايتعادش
-    # إنشاء متابعته ولا يتبعتله إشعار.
+    # OHB2-C7: حرس عدم الإحياء (زي `_complete_outbox`) — شات اتحذف محليًا مايتبعتله إشعار.
     # OHB2-C7 (RESURRECTION-FIX): `item is None` ⇒ intent الإكمال اتمنع لشات متشاهد ⇒ تخطّي.
     if item is None or db.get_completion_pending(COMPLETION_KIND_CREATION, item.ref_id) is None:
         return
     if db.is_deleted(item.conversation_id):
         return
-    db.add_watched(item.conversation_id, item.title or "", item.chat_id)
-    db.set_last_state(item.conversation_id, item.last_state or "running")
     notice = item.notice_text or _creation_done_notice(base_url, item.conversation_id)
     delivered = await safe_send_checked(bot, item.chat_id, notice)
     if delivered:
@@ -551,7 +539,7 @@ async def deliver_outbox(client, db, bot, outbox_id: int, *, on_sent=None) -> No
 def _tombstoned(db, conversation_id: str) -> bool:
     """هل الشات عليه شاهد حذف فعّال؟ **فشل مغلق**: أي خطأ قراءة ⇒ نعتبره متشاهد.
 
-    نفس سلوك حرّاس المراقب/المُبلّل: مسار إشعار المستخدم مايتكلّمش مع شات محذوف، وفشل
+    نفس سلوك حرّاس المُبلّل: مسار إشعار المستخدم مايتكلّمش مع شات محذوف، وفشل
     قراءة الشاهد أأمن نتيجته تخطّي الإرسال (مش إرسال محتمل لشات محذوف).
 
     **قصدًا** حرّاس **القرار** في `_post_claimed` (المدخل + حدّ CAS) بتستخدم `db.is_deleted`
@@ -1035,7 +1023,7 @@ async def _post_claimed(client, db, bot, item, *, review_owner_id=None, on_sent=
     # ننفّذ الإكمال المحلي (إشعار + متابعة) — idempotent وقابل للتعافي، وبدون أي POST
     # خارجي (at-most-once محفوظ). نبدأ المتابعة من الحالة الفعلية المرصودة للشات، مش
     # "running" مفترضة (السبب في تقرير TASK 04A-3): الـ API مابيرجّعش معرّف run يربط
-    # البرومت الجديد بالـ run بتاعه، فتسجيل "running" ممكن يدّي المراقب انتقال وهمي.
+    # البرومت الجديد بالـ run بتاعه، فتسجيل "running" ممكن يدّي المُبلّل انتقال وهمي.
     await _complete_outbox(
         db, bot, db.get_completion_pending(COMPLETION_KIND_OUTBOX, outbox_id),
         on_sent=on_sent,

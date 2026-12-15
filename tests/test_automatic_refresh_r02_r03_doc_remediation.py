@@ -152,10 +152,10 @@ def test_db_error_during_early_validation_releases_lease(tmp_path, monkeypatch):
 def test_db_error_during_post_fetch_validation_cleans_lease(tmp_path, monkeypatch):
     db, service, target = _target_for_refresh(tmp_path)
 
-    def fail_is_watched(_conversation_id):
+    def fail_is_current(**_kwargs):
         raise sqlite3.OperationalError("disk I/O error")
 
-    monkeypatch.setattr(db, "is_watched", fail_is_watched)
+    monkeypatch.setattr(db, "is_conversation_view_current", fail_is_current)
     asyncio.run(service.refresh(target))
 
     row = db.get_conversation_view_by_id(target.view_id)

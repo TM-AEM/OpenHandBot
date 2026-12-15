@@ -66,8 +66,6 @@ KNOWN_SCOPES = frozenset(
         "file",
         "delete",
         "deleteok",
-        "watch",
-        "unwatch",
         "reply",
         "open",
         "full",

@@ -102,23 +102,6 @@ def test_dedupe_missing_update_id_is_noop(tmp_path):
 # ============================================================================
 # 1) عمليات دائمة محلية ⇒ durable_completed
 # ============================================================================
-def test_watch_conversation_records_durable_completed(tmp_path):
-    ctx_client = DetailClient({"id": "c1", "title": "شات", "execution_status": "running"})
-    update, ctx = _cb(tmp_path, ctx_client, "watch:c1", 9201)
-    asyncio.run(h.watch_conversation(update, ctx))
-    assert ctx.bot_data["db"].is_watched("c1")
-    assert ctx.bot_data["db"].update_outcome(9201) == uo.DURABLE_COMPLETED
-    assert ctx.bot_data["db"].is_update_acknowledgment_eligible(9201) is True
-
-
-def test_unwatch_conversation_records_durable_completed(tmp_path):
-    update, ctx = _cb(tmp_path, DetailClient(None), "unwatch:c1", 9202)
-    ctx.bot_data["db"].add_watched("c1")
-    asyncio.run(h.unwatch_conversation(update, ctx))
-    assert not ctx.bot_data["db"].is_watched("c1")
-    assert ctx.bot_data["db"].update_outcome(9202) == uo.DURABLE_COMPLETED
-
-
 def test_pick_repo_records_durable_completed(tmp_path):
     update, ctx = _cb(tmp_path, DetailClient(None), "pickrepo:7:0", 9204)
     ctx.bot_data["repo_nav"] = {OWNER_ID: {"gen": 7, "names": ["owner/repo"], "query": ""}}
@@ -129,12 +112,6 @@ def test_pick_repo_records_durable_completed(tmp_path):
 # ============================================================================
 # 2) قراءة/رفض مقصود ⇒ explicitly_ignored
 # ============================================================================
-def test_list_watches_empty_records_ignored(tmp_path):
-    update, ctx = _cb(tmp_path, DetailClient(None), "watched:0", 9301)
-    asyncio.run(h.list_watches(update, ctx))
-    assert ctx.bot_data["db"].update_outcome(9301) == uo.EXPLICITLY_IGNORED
-
-
 def test_start_records_ignored(tmp_path):
     ctx = _ctx_with(tmp_path, DetailClient(None))
     update = make_update(OWNER_ID, "/start")

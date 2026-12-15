@@ -346,9 +346,9 @@ def test_start_stop_creates_and_cancels_the_task(tmp_path):
     asyncio.run(run())
 
 
-def test_repeated_post_init_starts_single_watcher_and_notifier(tmp_path, monkeypatch):
-    """إعادة تهيئة مكرّرة ما تعملش task مراقب/مُبلّغ تاني (NTF-07.4)."""
-    starts = {"watcher": 0, "notifier": 0}
+def test_repeated_post_init_starts_single_notifier(tmp_path, monkeypatch):
+    """إعادة تهيئة مكرّرة ما تعملش task مُبلّغ تاني (NTF-07.4)."""
+    starts = {"notifier": 0}
 
     # QW-P1: `_post_init` بيسجّل الأوامر على تيليجرام فعليًا. الاختبار ده مش بيختبر
     # التسجيل، و`Application.post_init` هنا بيتنادى مباشرة (بلا `Application.initialize`)،
@@ -359,17 +359,12 @@ def test_repeated_post_init_starts_single_watcher_and_notifier(tmp_path, monkeyp
 
     monkeypatch.setattr("bot.app._register_commands", _no_register)
 
-    def w_start(self):
-        starts["watcher"] += 1
-
     def n_start(self):
         starts["notifier"] += 1
 
     async def noop_stop(self):
         pass
 
-    monkeypatch.setattr("bot.watcher.Watcher.start", w_start)
-    monkeypatch.setattr("bot.watcher.Watcher.stop", noop_stop)
     monkeypatch.setattr("bot.notifier.Notifier.start", n_start)
     monkeypatch.setattr("bot.notifier.Notifier.stop", noop_stop)
     monkeypatch.setattr("bot.outbox.OutboxWorker.start", lambda self: None)
@@ -385,5 +380,4 @@ def test_repeated_post_init_starts_single_watcher_and_notifier(tmp_path, monkeyp
         await app.post_shutdown(app)
 
     asyncio.run(lifecycle())
-    assert starts["watcher"] == 1
     assert starts["notifier"] == 1

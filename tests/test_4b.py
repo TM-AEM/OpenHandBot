@@ -14,7 +14,6 @@ from bot.config import ConfigError, load_config
 from bot.db import AWAITING_TTL, Database
 from bot.errors import ApiError, RedactingFilter, clear_secrets, error_text, register_secrets
 from bot.openhands_client import OpenHandsClient
-from bot.watcher import Watcher
 
 from tests.test_handlers import make_context, make_update
 
@@ -51,10 +50,6 @@ def test_secrets_with_whitespace_and_quotes_are_normalized():
         {"OPENHANDS_API_KEY": "short"},
         {"ALLOWED_TELEGRAM_ID": "SECRETVALUE"},
         {"ALLOWED_TELEGRAM_ID": "-5"},
-        {"WATCHER_INTERVAL": "SECRETVALUE"},
-        {"WATCHER_INTERVAL": "0"},
-        {"WATCHER_INTERVAL": "2"},
-        {"WATCHER_INTERVAL": "999999"},
         {"OPENHANDS_BASE_URL": "ftp://SECRETVALUE"},
         {"LOG_LEVEL": "SECRETVALUE"},
     ],
@@ -69,13 +64,6 @@ def test_malformed_config_fails_clearly_without_echoing_value(over):
 def test_config_repr_hides_secrets():
     cfg = load_config(env())
     assert TOKEN not in repr(cfg) and KEY not in repr(cfg)
-
-
-def test_watcher_interval_validated_at_startup():
-    with pytest.raises(ValueError):
-        Watcher(None, None, None, chat_id=1, interval=0)
-    with pytest.raises(ValueError):
-        Watcher(None, None, None, chat_id=1, interval=-3)
 
 
 def _logged(*calls):
@@ -236,23 +224,6 @@ class Bot:
 
     async def send_message(self, chat_id=None, text=None, **kw):
         self.chat_ids.append(chat_id)
-
-
-def test_watcher_never_notifies_a_group_destination(tmp_path):
-    db = Database(str(tmp_path / "t.sqlite3"))
-    db.add_watched("c1", "t", chat_id=-100999)  # شات متابَع محفوظ له جروب
-    db.set_last_state("c1", "running")
-
-    class C:
-        async def get_conversations(self, ids):
-            return [{"id": "c1", "title": "t", "execution_status": "finished"}]
-
-        async def get_last_reply(self, cid):
-            return "تم"
-
-    bot = Bot()
-    asyncio.run(Watcher(C(), db, bot, chat_id=1, allowed_chats={1}).tick())
-    assert bot.chat_ids == [1]
 
 
 # --------------------------------------------------------- callback_data
@@ -774,17 +745,14 @@ def test_open_render_failure_leaves_no_route(tmp_path):
     assert ctx.bot_data["db"].get_awaiting(1) == (None, None)  # مفيش توجيه جديد
 
 
-# 8) الفشل ما بيلمسش watched/outbox/creation ---------------------------------
-def test_open_failure_preserves_watched_and_does_not_touch_jobs(tmp_path):
+# 8) الفشل ما بيلمسش outbox/creation ----------------------------------------
+def test_open_failure_preserves_outbox_and_creation(tmp_path):
     """OHB2-SW-07: فشل upstream 5xx ينتشر **مع** الحفاظ الكامل على الحالة الدائمة.
 
-    التوجيه/المتابعة/الصندوق/الإنشاء ما بيتغيّروش — الانتشار ما بيعملش أي أثر جانبي.
+    التوجيه/الصندوق/الإنشاء ما بيتغيّروش — الانتشار ما بيعملش أي أثر جانبي.
     """
     ctx = make_context(1, tmp_path, client=OpenFlowClient(CONV, open_error=ApiError("server", 500)))
     db = ctx.bot_data["db"]
-    db.add_watched("w1", "عنوان", chat_id=99)
-    db.set_last_state("w1", "running")
-    before = [(w.conversation_id, w.last_state, w.chat_id) for w in db.list_watched()]
     oid = db.add_outbox("c1", 99, "نص", "2026-01-01T00:00:00+00:00")
     job = db.add_creation_job(99, "o/r", "نص", "2026-01-01T00:00:00+00:00")
 
@@ -792,8 +760,6 @@ def test_open_failure_preserves_watched_and_does_not_touch_jobs(tmp_path):
     with pytest.raises(h.OperationalApiFailure):
         asyncio.run(h.open_conversation(cb_update(q), ctx))
 
-    after = [(w.conversation_id, w.last_state, w.chat_id) for w in db.list_watched()]
-    assert after == before                                   # المتابعة زي ما هي
     assert db.get_outbox(oid).status == "pending"            # مفيش تغيير
     assert db.get_creation_job(job).status == "pending"      # مفيش تغيير
     assert db.get_awaiting(1) == (None, None)
@@ -848,14 +814,11 @@ def test_open_api_error_not_modified_is_handled(tmp_path):
 
 
 def test_open_api_error_edit_failure_preserves_all_state(tmp_path):
-    """OHB2-SW-07: فشل تعديل على مسار خطأ الـ API: التوجيه + المتابعة + الصندوق + الإنشاء
+    """OHB2-SW-07: فشل تعديل على مسار خطأ الـ API: التوجيه + الصندوق + الإنشاء
     ما بيتغيّروش، والفشل التشغيلي ينتشر (مفيش أثر جانبي للانتشار)."""
     ctx = make_context(1, tmp_path, client=OpenFlowClient(CONV, open_error=ApiError("server", 500)))
     db = ctx.bot_data["db"]
     db.set_awaiting(1, "prev", "route", title="t")
-    db.add_watched("w1", "عنوان", chat_id=99)
-    db.set_last_state("w1", "running")
-    before = [(w.conversation_id, w.last_state, w.chat_id) for w in db.list_watched()]
     oid = db.add_outbox("c1", 99, "نص", "2026-01-01T00:00:00+00:00")
     job = db.add_creation_job(99, "o/r", "نص", "2026-01-01T00:00:00+00:00")
 
@@ -864,7 +827,6 @@ def test_open_api_error_edit_failure_preserves_all_state(tmp_path):
         asyncio.run(h.open_conversation(_open_update(q), ctx))
 
     assert db.get_awaiting(1) == ("prev", "route")
-    assert [(w.conversation_id, w.last_state, w.chat_id) for w in db.list_watched()] == before
     assert db.get_outbox(oid).status == "pending"
     assert db.get_creation_job(job).status == "pending"
 

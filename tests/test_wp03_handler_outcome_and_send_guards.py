@@ -146,11 +146,10 @@ def test_safe_send_html_propagates_cancelled_error():
 
 
 # ============================================================================
-# 2) مصفوفة 503 (تشغيلي) مقابل 404 (رفض نهائي) على مواقع التفويض الأربعة للعرض
+# 2) مصفوفة 503 (تشغيلي) مقابل 404 (رفض نهائي) على مواقع التفويض الثلاثة للعرض
 # ============================================================================
 # (اسم، الـ handler، بيانات الكولباك) — كلهم مسارات عرض (بتسجّل فشلًا ولا تنتشر).
 _DISPLAY_SITES = [
-    ("watch", h.watch_conversation, "watch:A"),
     ("delete_prompt", h.delete_conversation_prompt, "delete:A"),
     ("delete_confirm", h.delete_conversation_confirm, "deleteok:A"),
 ]

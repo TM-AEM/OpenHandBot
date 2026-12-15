@@ -1,4 +1,4 @@
-"""تجميع البوت: الربط، طابور الإرسال، والمراقب."""
+"""تجميع البوت: الربط، طابور الإرسال، والإشعارات."""
 from __future__ import annotations
 
 import logging
@@ -36,7 +36,6 @@ from .outbox import (
     completion_recover,
     resume_outbox_cleanup,
 )
-from .watcher import Watcher
 
 log = logging.getLogger(__name__)
 
@@ -192,13 +191,8 @@ def build_application(config: Config) -> Application:
     app.add_handler(CallbackQueryHandler(handlers.repos_page, pattern=r"^repos:"))
     app.add_handler(CallbackQueryHandler(handlers.repo_search_prompt, pattern=r"^reposearch$"))
     app.add_handler(CallbackQueryHandler(handlers.pick_repo, pattern=r"^pickrepo:"))
-    # القرار 4: الميزات المؤجّلة (الملفات/إدارة المتابعات) مش بتتسجّل،
-    # فحتى أي callback قديم مستني مش هيوصل لأي handler (نقاط الدخول مخفية). الكود والبيانات
-    # لسه موجودين (مش بنحذف حاجة) — بس مش معروضين للمستخدم.
-    if not features.is_hidden("followups"):
-        app.add_handler(CallbackQueryHandler(handlers.list_watches, pattern=r"^watched:"))
-        app.add_handler(CallbackQueryHandler(handlers.watch_conversation, pattern=r"^watch:"))
-        app.add_handler(CallbackQueryHandler(handlers.unwatch_conversation, pattern=r"^unwatch:"))
+    # الميزات المؤجّلة (الملفات) مش بتتسجّل، فحتى أي callback قديم مستني مش هيوصل
+    # لأي handler (نقاط الدخول مخفية). الكود والبيانات لسه موجودين — بس مش معروضين.
     if not features.is_hidden("files"):
         # OHB2-BOT-FILE-BROWSER: المسار الجديد (شجرة + ترقيم + رموز قصيرة). الـ handlers
         # القديمة (`files:`/`file:`) باقية للرسائل القديمة فقط.
@@ -235,7 +229,7 @@ def build_application(config: Config) -> Application:
     async def _post_init(application: Application) -> None:
         # 0) صيانة تشغيل آمنة: فحص سريع للتكامل + تحسين + checkpoint للـ WAL.
         #    OHB2-POST-PUB-01/F06: نتيجة الفحص **مرجعية**. لو القاعدة تالفة/غير مؤكدة،
-        #    **ما بنشغّلش** أي worker/مراقب/مُبلّغ وبنعلن الحالة الحقيقية. مفيش حذف/إعادة
+        #    **ما بنشغّلش** أي worker/مُبلّل وبنعلن الحالة الحقيقية. مفيش حذف/إعادة
         #    بناء تلقائية لقاعدة تالفة.
         #    لو `main()` عمل الفحص بالفعل (قبل polling) بنعيد استخدام نتيجته بدل تكراره.
         if application.bot_data.get("db_checked"):
@@ -305,15 +299,11 @@ def build_application(config: Config) -> Application:
         #      يُستدعى من hook الإقلاع **الموجود** (مفيش worker/مجدول/عملية/مالك قاعدة جديد).
         #      محلي فقط (بلا نداء بعيد)؛ idempotent (إعادة الكنس آمنة عند إعادة التشغيل)؛
         #      best-effort: ما يمنعش الإقلاع لو فشل.
-        #      OHB2-LIFE-01: نفس الـ reaper بيتلفّ في `OpportunisticSweeper` ويُمرَّر لـ tick
-        #      المراقب **الموجود** ⇒ كنس انتهاكي محدود/مخنوق بين الإقلاعات (مفيش عامل جديد).
-        opportunistic_sweeper = None
         try:
             from datetime import datetime as _datetime, timezone as _timezone
-            from .attachments import AttachmentReaper, OpportunisticSweeper
+            from .attachments import AttachmentReaper
             reaper = AttachmentReaper(db, config.db_path)
             await reaper.sweep_async(now=_datetime.now(_timezone.utc))
-            opportunistic_sweeper = OpportunisticSweeper(reaper)
         except Exception as exc:  # noqa: BLE001 — الكنس (A4) ما يمنعش الإقلاع
             log.warning("كنس الـ staging (A4) اتخطّى (%s)", type(exc).__name__)
         # 2) worker واحد مالك لكل جدول — يبدأوا بعد ما التعافي يخلص (عشان مايعالجوش
@@ -359,53 +349,19 @@ def build_application(config: Config) -> Application:
             )
             application.bot_data["completion_worker"] = completion_worker
             completion_worker.start()
-        # حرس زي باقي الـ workers: إعادة تهيئة مكرّرة ما تعملش task مراقب تاني.
-        if application.bot_data.get("watcher") is None:
-            watcher = Watcher(
-                client,
-                db,
-                application.bot,
-                chat_id=config.owner_id,
-                interval=config.watcher_interval,
-                allowed_chats=config.allowed_telegram_ids,  # الشات الخاص id = id المستخدم
-                opportunistic_sweeper=opportunistic_sweeper,  # OHB2-LIFE-01 (محدود/مخنوق)
-            )
-            application.bot_data["watcher"] = watcher
-            watcher.start()
-        # المُبلّغ العام (NTF-03): إشعارات كل المحادثات. بيشارك نفس المراقب ملكية
-        # الإشعارات المتابَعة (بيسجّل لقطتها بس بدون تسليم) عشان مفيش ازدواج.
+        # المُبلّغ العام (NTF-03): إشعارات كل المحادثات.
         if application.bot_data.get("notifier") is None:
             notifier = Notifier(
                 client,
                 db,
                 application.bot,
                 chat_id=config.owner_id,
-                interval=config.watcher_interval,
+                interval=config.notifier_interval,
                 base_url=config.openhands_base_url,
                 allowed_chats=config.allowed_telegram_ids,
             )
             application.bot_data["notifier"] = notifier
             notifier.start()
-        # نقطة التنسيق مع المُبلّغ: بعد ما تليجرام يأكّد إشعار مملوك للمراقب، بنسجّل الحالة
-        # المعيارية عبر المُبلّغ **قبل** ما المتابعة تتشال (فما يعيدش نفس الإشعار). بنضبطها
-        # هنا بعد إنشاء المُبلّغ (المراقب بيتعمل قبله). لو التسجيل فشل، المُبلّغ بيرميها
-        # للمراقب اللي بيمنع الإزالة ويعيد المحاولة في دورة جاية.
-        watcher = application.bot_data.get("watcher")
-        notifier = application.bot_data.get("notifier")
-        if watcher is not None and notifier is not None:
-            watcher.set_owner_delivery(
-                lambda conversation_id, status, now, expected_watch_seq,
-                expected_generation, expected_transition_seq=None: (
-                    notifier.record_notification_sent_if_current(
-                        conversation_id,
-                        status,
-                        now,
-                        expected_watch_seq,
-                        expected_generation,
-                        expected_transition_seq,
-                    )
-                )
-            )
 
     async def _post_shutdown(application: Application) -> None:
         outbox_worker: OutboxWorker | None = application.bot_data.get("outbox_worker")
@@ -425,9 +381,6 @@ def build_application(config: Config) -> Application:
         )
         if list_status_worker:
             await list_status_worker.stop()
-        watcher: Watcher | None = application.bot_data.get("watcher")
-        if watcher:
-            await watcher.stop()
         notifier: Notifier | None = application.bot_data.get("notifier")
         if notifier:
             await notifier.stop()

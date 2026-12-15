@@ -12,8 +12,8 @@ This module preserves that fetch/render path for a background worker:
 - scheduling is persisted in SQLite (`conversation_views`) so restart recovery does
   not depend on in-memory tasks.
 
-Polling is intentionally separate from `watched`: an opened conversation is not a
-follow-up, and automatic refresh must never alter `last_accessed` or the user's
+Polling is intentionally separate from notification state: an opened conversation is
+not a follow-up, and automatic refresh must never alter `last_accessed` or the user's
 default conversation. A single worker owns the refresh table and leases one row at a
 time, so the same view cannot be refreshed concurrently. Every worker write is a CAS
 against the exact view id, target token, generation, and lease token it claimed.
@@ -464,7 +464,6 @@ class ConversationRefreshService:
                 self._release(target)
                 return
 
-            watched = self.db.is_watched(target.conversation_id)
             # R-01: نفس باني النص المشترك اللي الفتح الصريح بيستخدمه — فالملاحظة
             # بتاعة المعرّف الطويل جزء من المحتوى في المسارين، وبصمة التحديث ما
             # تختلفش عن بصمة الفتح لمجرد اختلاف المسار.
@@ -484,7 +483,6 @@ class ConversationRefreshService:
             def render(refs):
                 return kb.conversation_actions(
                     target.conversation_id,
-                    watched,
                     has_reply=reply is not None,
                     reply_cut=reply_cut,
                     files_cb=files_cb,

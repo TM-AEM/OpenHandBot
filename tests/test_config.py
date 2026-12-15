@@ -56,11 +56,11 @@ def test_custom_interval_and_db_path():
             "TELEGRAM_BOT_TOKEN": TOKEN,
             "OPENHANDS_API_KEY": KEY,
             "ALLOWED_TELEGRAM_ID": "1",
-            "WATCHER_INTERVAL": "40",
+            "NOTIFIER_INTERVAL": "40",
             "DB_PATH": "/tmp/x.sqlite3",
         }
     )
-    assert cfg.watcher_interval == 40
+    assert cfg.notifier_interval == 40
     assert cfg.db_path == "/tmp/x.sqlite3"
 
 

@@ -15,7 +15,7 @@ class Config:
     owner_id: int = 0
     openhands_base_url: str = "https://app.all-hands.dev"
     log_level: str = "INFO"
-    watcher_interval: int = 25
+    notifier_interval: int = 25
     db_path: str = "bot_state.sqlite3"
     # OHB2-LIFE-03: مفتاح إيقاف **مستقلّ** لاستقبال المستندات المحلي (Document intake).
     # OHB2-WP01/OD-03: الافتراضي **False** (opt-in صريح). True عبر
@@ -50,7 +50,7 @@ class Config:
     def __repr__(self) -> str:  # ما نطبعش الأسرار لو الـ Config اتسجّل بالغلط
         return (
             f"Config(owner_id={self.owner_id}, base_url={self.openhands_base_url!r}, "
-            f"interval={self.watcher_interval}, db_path={self.db_path!r}, "
+            f"interval={self.notifier_interval}, db_path={self.db_path!r}, "
             f"review_enabled={self.review_enabled})"
         )
 
@@ -298,16 +298,16 @@ def load_config(env: dict | None = None) -> Config:
             "HTTP العادي مسموح بس للتطوير المحلي (localhost/127.0.0.1)"
         )
 
-    interval_raw = _clean(env, "WATCHER_INTERVAL", "25")
+    interval_raw = _clean(env, "NOTIFIER_INTERVAL", "25")
     try:
         interval = int(interval_raw)
     except ValueError as exc:
         raise ConfigError(
-            f"WATCHER_INTERVAL لازم يكون رقم صحيح بين {MIN_INTERVAL} و{MAX_INTERVAL} ثانية"
+            f"NOTIFIER_INTERVAL لازم يكون رقم صحيح بين {MIN_INTERVAL} و{MAX_INTERVAL} ثانية"
         ) from exc
     if not MIN_INTERVAL <= interval <= MAX_INTERVAL:
         raise ConfigError(
-            f"WATCHER_INTERVAL لازم يكون بين {MIN_INTERVAL} و{MAX_INTERVAL} ثانية"
+            f"NOTIFIER_INTERVAL لازم يكون بين {MIN_INTERVAL} و{MAX_INTERVAL} ثانية"
         )
 
     log_level = (_clean(env, "LOG_LEVEL", "INFO") or "INFO").upper()
@@ -368,7 +368,7 @@ def load_config(env: dict | None = None) -> Config:
         owner_id=allowed[0],
         openhands_base_url=base_url,
         log_level=log_level,
-        watcher_interval=interval,
+        notifier_interval=interval,
         db_path=db_path,
         attachment_document_intake_enabled=attachment_document_intake_enabled,
         review_enabled=review_enabled,

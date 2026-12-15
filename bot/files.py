@@ -211,10 +211,9 @@ async def authorize_conversation(
     ⇒ جلب الميتاداتا ⇒ جلب/مقارنة الهوية ⇒ قرار. أي فشل (معرّف غير صالح/شات متشاهد/ميتاداتا
     ناقصة/مالك None/غير مطابق/فشل upstream) ⇒ رفض مغلق.
 
-    `allow_deleted=True` استثناء مقصود لعمليتين صريحتين بس (مش قراءة): **إعادة التفاعل
-    الصريح (`watch`)** و**إعادة محاولة الحذف** — دول بيعتمدوا على طبقة القاعدة (reengage /
-    CAS الحذف) للتعامل مع الحالة المتشاهدة بأمان. كل مسارات القراءة/التفاعل
-    بتمرّ بالفحص (الافتراضي).
+    `allow_deleted=True` استثناء مقصود لعملية **إعادة محاولة الحذف** بس — بتعتمد على
+    CAS الحذف للتعامل مع الحالة المتشاهدة بأمان. كل مسارات القراءة/التفاعل بتمرّ
+    بالفحص (الافتراضي).
     """
     conv, status, _error, _exc = await authorize_conversation_detailed(
         client, identity, conversation_id, db, allow_deleted=allow_deleted
@@ -249,7 +248,7 @@ async def authorize_conversation_detailed(
     كده مفيش كشف لوجود شات محذوف ولا أي تفاصيل عنه. الفحص **فشل مغلق**: أي خطأ في قراءة
     القاعدة ⇒ نعتبره متشاهد (نخفي)، نفس سلوك `_without_deleted` وحماية القراءة القائمة.
     من غير `db` (سياقات مستقلة/اختبارات معزولة بلا قاعدة) أو مع `allow_deleted=True`
-    (watch/حذف) الفحص بيتخطّى.
+    (الحذف) الفحص بيتخطّى.
     """
     if not is_valid_conversation_id(conversation_id):
         return None, FileStatus.NOT_FOUND, None, None
@@ -347,7 +346,7 @@ class FileService:
 
         التفويض كله في الدالة المشتركة `authorize_conversation` (مفيش نسخة تانية)،
         بما فيه فرض شاهد الحذف (F-1) لما تكون القاعدة متاحة. `allow_deleted=True`
-        بيتخطّى الفحص لعمليتي watch/حذف بس (استثناء مقصود موثّق).
+        بيتخطّى الفحص لمسار الحذف بس (استثناء مقصود موثّق).
         """
         return await authorize_conversation(
             self._client, self._identity, conversation_id, self._db, allow_deleted=allow_deleted

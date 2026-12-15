@@ -262,7 +262,7 @@ def test_successful_cas_runs_post_cas_sequence(tmp_path):
     assert bot.sent == [outbox._OUTBOX_SENT_NOTICE]
     # intent الإكمال المحلي اتنفّذ واتشال بعد نجاح الإشعار
     assert db.get_completion_pending(outbox.COMPLETION_KIND_OUTBOX, item.id) is None
-    assert db.is_watched(CID)
+    assert not db.is_watched(CID)
 
 
 # ==================================== 8+9) post-CAS unexpected ⇒ unknown, no second POST

@@ -32,7 +32,7 @@ Katabump المجاني كفاية للبوت ده (308 MB رام، 716 MB تخ�
    ```
 3. اضبط متغيرات البيئة في لوحة السيرفر (Environment Variables):
    - `TELEGRAM_BOT_TOKEN`, `OPENHANDS_API_KEY`, `ALLOWED_TELEGRAM_ID`.
-   - اختياري: `OPENHANDS_BASE_URL`, `LOG_LEVEL`, `WATCHER_INTERVAL`, `DB_PATH`
+   - اختياري: `OPENHANDS_BASE_URL`, `LOG_LEVEL`, `NOTIFIER_INTERVAL`, `DB_PATH`
      (الافتراضي `bot_state.sqlite3`؛ **للإنتاج حطّه مسار مطلق** زي `/home/container/bot_state.sqlite3`).
 4. أمر التشغيل: **`sh start.sh`** (نقطة موحّدة) — أو `python main.py` مباشرةً (نفس النتيجة).
    - `start.sh` بيشتغل من مجلد السكربت، يفحص Python (>= 3.11)، ويتأكد إن حزم التشغيل متاحة
@@ -89,7 +89,7 @@ Katabump المجاني كفاية للبوت ده (308 MB رام، 716 MB تخ�
    (أو `python main.py` — نفس النتيجة من غير فحوص الـ wrapper).
 4. **متغيّرات البيئة المطلوبة:** `TELEGRAM_BOT_TOKEN`, `OPENHANDS_API_KEY`, `ALLOWED_TELEGRAM_ID`.
 5. **اختياري:** `DB_PATH` (**مسار مطلق** زي `/home/container/bot_state.sqlite3`),
-   `LOG_LEVEL`, `WATCHER_INTERVAL`, `OPENHANDS_BASE_URL`.
+   `LOG_LEVEL`, `NOTIFIER_INTERVAL`, `OPENHANDS_BASE_URL`.
 6. **تثبيت الحزم:** لو المنصة بتثبّت `requirements.txt` تلقائيًا ⇒ مفيش خطوة. لو لأ ⇒ أضف
    `OPENHANDBOT_AUTO_INSTALL=1` (محتاج `pip` + شبكة) أو ثبّت يدويًا مرة واحدة.
 7. **سياسة إعادة التشغيل:** لو اللوحة فيها خيار Auto-Restart/Always-On، فعّله (وإلا البوت يقف

@@ -27,7 +27,7 @@ from bot.outbox import (
 CID = "conv-cleanup"
 OWNER = 4242
 TEXT = "برومت مهم"
-EXACT = "اتبعت ✅ الشات اتضاف للمتابعة."
+EXACT = "اتبعت ✅"
 
 
 class FakeMessage:
@@ -156,7 +156,7 @@ def test_confirmation_immediately_after_success_and_exact_text(tmp_path, monkeyp
     asyncio.run(_complete_outbox(db, bot, pending))
 
     assert bot.sent == [(OWNER, EXACT)]
-    assert db.is_watched(CID) is True
+    assert db.is_watched(CID) is False
     assert db.get_completion_pending(COMPLETION_KIND_OUTBOX, oid) is None
     assert len(calls) == 1
     args, kwargs = calls[0]

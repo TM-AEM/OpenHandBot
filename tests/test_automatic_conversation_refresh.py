@@ -11,7 +11,7 @@ import bot.handlers as h
 from bot import callback_refs
 from bot import keyboards as kb
 from bot import outbox
-from bot.db import Database, Watched
+from bot.db import Database
 from bot.file_browser import BrowserCache
 from bot.errors import ApiError
 from bot.messages import format_conversation_view
@@ -137,13 +137,6 @@ def test_refresh_button_is_removed_from_conversation_keyboard():
     labels = [b.text for row in markup.inline_keyboard for b in row]
     assert f"open:{CID}" not in callbacks
     assert "تحديث" not in labels
-    # The shared open callback remains for lists and delete-cancel.
-    watches = kb.watches_menu(
-        [Watched(CID, "شات", "running")], 0, has_more=False
-    )
-    assert f"open:{CID}" in [
-        b.callback_data for row in watches.inline_keyboard for b in row if b.callback_data
-    ]
 
 
 def test_open_records_target_without_changing_last_accessed_contract(tmp_path):

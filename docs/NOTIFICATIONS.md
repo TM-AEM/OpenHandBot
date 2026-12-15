@@ -1,3 +1,7 @@
+> **تحديث 2026-12-11:** Watcher والمتابعة اليدوية اتشالوا من الكود. الأقسام اللي
+> بتوصف Watcher أو `WATCHER_INTERVAL` أو `watch_seq` تاريخية للسياق فقط؛ التشغيل الحالي
+> بيعتمد على `Notifier` و`notification_inbox` و`notifier_pending` بس.
+
 # Notification System (OHB2-08) — Architecture, Data, Reliability, API, Frontend, Ops
 
 Status: reference documentation for the notification subsystem as implemented through
@@ -49,7 +53,7 @@ delivery is tracked separately on the same row via `delivery_status`.
                          │ send_long                     │ send_long
         ┌────────────────┴───────────┐      ┌────────────┴─────────────────┐
         │ Watcher (bot/watcher.py)   │      │ Notifier (bot/notifier.py)   │
-        │ interval = WATCHER_INTERVAL│      │ interval = WATCHER_INTERVAL  │
+        │ interval = NOTIFIER_INTERVAL│      │ interval = NOTIFIER_INTERVAL  │
         │ kinds: terminal/timeout/   │      │ kinds: proactive/terminal    │
         │        missing/stale_report│      │ (recovery)                   │
         └───────┬──────────▲─────────┘      └───────────┬──────────▲───────┘

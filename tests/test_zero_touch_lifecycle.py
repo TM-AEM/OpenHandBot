@@ -28,7 +28,6 @@ def _no_network(monkeypatch):
     # نعترض بدء/إيقاف الـ workers التانية (بتعمل tasks) — النواة هي محور الاختبار.
     monkeypatch.setattr("bot.outbox.OutboxWorker.start", lambda self: None)
     monkeypatch.setattr("bot.outbox.CreationWorker.start", lambda self: None)
-    monkeypatch.setattr("bot.watcher.Watcher.start", lambda self: None)
     monkeypatch.setattr("bot.notifier.Notifier.start", lambda self: None)
 
     async def _stop(self):
@@ -36,7 +35,6 @@ def _no_network(monkeypatch):
 
     monkeypatch.setattr("bot.outbox.OutboxWorker.stop", _stop)
     monkeypatch.setattr("bot.outbox.CreationWorker.stop", _stop)
-    monkeypatch.setattr("bot.watcher.Watcher.stop", _stop)
     monkeypatch.setattr("bot.notifier.Notifier.stop", _stop)
 
 
@@ -64,7 +62,6 @@ def test_post_init_starts_core_workers_once(tmp_path):
         await app.post_init(app)
         await app.post_init(app)  # إعادة تهيئة ⇒ ما تعملش workers تانية
         assert app.bot_data.get("outbox_worker") is not None
-        assert app.bot_data.get("watcher") is not None
         assert app.bot_data.get("notifier") is not None
         assert "backup_lifecycle" not in app.bot_data
 

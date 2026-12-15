@@ -181,7 +181,6 @@ _CALLERS = [
     ("status", h.show_status, "status"),
     ("copy", h.copy_reply, "copy:A"),
     ("txt", h.send_reply_txt, "txt:A"),
-    ("watch", h.watch_conversation, "watch:A"),
     ("delete_prompt", h.delete_conversation_prompt, "delete:A"),
     ("delete_confirm", h.delete_conversation_confirm, "deleteok:A"),
 ]
@@ -206,14 +205,6 @@ def test_every_caller_identity_missing_still_denies(name, handler, data):
     ctx, q, _exc = _run(handler, data, IdentityMissingClient(CONV55))
     shown = q.edits[-1] if q.edits else (ctx.bot.messages[-1][0] if ctx.bot.messages else "")
     assert shown == UNAUTH_TEXT, f"{name}: {shown!r}"
-
-
-def test_identity_upstream_does_not_permit_watch(tmp_path):
-    """فشل upstream مايضيفش متابعة (مفيش عملية بتتنفّذ من غير تفويض)."""
-    ctx = make_context(1, tmp_path, client=IdentityUpstreamClient(CONV55))
-    ctx.bot = RecBot()
-    asyncio.run(h.watch_conversation(_t55_cb_update(CQ("watch:A")), ctx))
-    assert ctx.bot_data["db"].list_watched() == []
 
 
 def test_list_files_identity_upstream_not_shown_as_unauthorized(tmp_path):

@@ -57,8 +57,6 @@ def quiet_app(monkeypatch):
     for cls in ("OutboxWorker", "CreationWorker"):
         monkeypatch.setattr(f"bot.outbox.{cls}.start", lambda self: None)
         monkeypatch.setattr(f"bot.outbox.{cls}.stop", _noop)
-    monkeypatch.setattr("bot.watcher.Watcher.start", lambda self: None)
-    monkeypatch.setattr("bot.watcher.Watcher.stop", _noop)
     monkeypatch.setattr("bot.notifier.Notifier.start", lambda self: None)
     monkeypatch.setattr("bot.notifier.Notifier.stop", _noop)
     return monkeypatch
@@ -126,9 +124,9 @@ def test_repeated_post_init_does_not_duplicate_workers(tmp_path, quiet_app):
 
     async def run():
         await app.post_init(app)
-        first = {k: id(app.bot_data.get(k)) for k in ("outbox_worker", "watcher", "notifier")}
+        first = {k: id(app.bot_data.get(k)) for k in ("outbox_worker", "notifier")}
         await app.post_init(app)  # إعادة تهيئة مكرّرة
-        second = {k: id(app.bot_data.get(k)) for k in ("outbox_worker", "watcher", "notifier")}
+        second = {k: id(app.bot_data.get(k)) for k in ("outbox_worker", "notifier")}
         assert first == second  # نفس الـ worker (مفيش ازدواج)
         await app.post_shutdown(app)
 

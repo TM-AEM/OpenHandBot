@@ -10,7 +10,6 @@ import bot.handlers as h
 from bot.app import build_application
 from bot.config import Config
 from bot.db import Database
-from bot import outbox
 
 from tests.test_handlers import make_context, make_update
 from tests.test_stage2_custom_polling import _with_started_app
@@ -200,33 +199,3 @@ def test_queue_continues_after_handler_exception(tmp_path, monkeypatch):
         assert app.update_queue.qsize() == 0
 
     asyncio.run(_with_started_app(tmp_path, monkeypatch, run))
-
-
-def test_successful_send_records_submission_time_for_watcher(tmp_path):
-    from datetime import datetime, timezone
-
-    from tests.test_outbox import Bot, Client, add_pending, make_db
-
-    db = make_db(tmp_path)
-    oid = add_pending(db, conversation_id="c1", chat_id=99)
-    before = datetime.now(timezone.utc)
-
-    asyncio.run(outbox.deliver_outbox(Client(), db, Bot(), oid))
-
-    watched = db.list_watched()
-    assert len(watched) == 1 and watched[0].submitted_at
-    submitted = datetime.fromisoformat(watched[0].submitted_at)
-    assert before <= submitted <= datetime.now(timezone.utc)
-
-
-def test_failed_send_does_not_start_a_submitted_watch(tmp_path):
-    from bot.errors import ApiError
-    from tests.test_outbox import Bot, Client, add_pending, make_db
-
-    db = make_db(tmp_path)
-    oid = add_pending(db, conversation_id="c1", chat_id=99)
-    client = Client(send_error=ApiError("رفض", 422))
-
-    asyncio.run(outbox.deliver_outbox(client, db, Bot(), oid))
-
-    assert db.list_watched() == []

@@ -9,47 +9,6 @@ def test_main_menu_has_two_buttons():
     cbs = _callbacks(kb.main_menu())
     assert "list:0" in cbs
     assert "newchat" in cbs
-    # OHB2-09-06: «متابعاتي» اتسترجعت (ظاهرة افتراضيًا).
-    assert "watched:0" in cbs
-
-
-def test_main_menu_shows_followups_when_unhidden(monkeypatch):
-    monkeypatch.setattr(kb.features, "DEFERRED_FEATURES_HIDDEN", False)
-    assert "watched:0" in _callbacks(kb.main_menu())
-
-
-def test_main_menu_hides_followups_when_flag_on(monkeypatch):
-    monkeypatch.setattr(kb.features, "DEFERRED_FEATURES_HIDDEN", True)
-    assert "watched:0" not in _callbacks(kb.main_menu())
-
-
-def test_conversation_actions_shows_watch_toggle():
-    # OHB2-09-06: زر تابع/إلغاء المتابعة اليدوي اتسترجعت (ظاهر افتراضيًا).
-    assert "watch:c1" in _callbacks(kb.conversation_actions("c1", watched=False))
-    assert "unwatch:c1" in _callbacks(kb.conversation_actions("c1", watched=True))
-
-
-def test_conversation_actions_shows_watch_toggle_when_unhidden(monkeypatch):
-    monkeypatch.setattr(kb.features, "DEFERRED_FEATURES_HIDDEN", False)
-    assert "watch:c1" in _callbacks(kb.conversation_actions("c1", watched=False))
-    assert "unwatch:c1" in _callbacks(kb.conversation_actions("c1", watched=True))
-
-
-def test_watches_menu_lists_open_and_unwatch():
-    from bot.db import Watched
-
-    items = [Watched("c1", "شات", "running")]
-    cbs = _callbacks(kb.watches_menu(items, 0, has_more=False))
-    assert "open:c1" in cbs
-    assert "unwatch:c1" in cbs
-
-
-def test_watches_menu_pagination():
-    from bot.db import Watched
-
-    cbs = _callbacks(kb.watches_menu([Watched("c1", "شات", "running")], 2, has_more=True))
-    assert "watched:1" in cbs
-    assert "watched:3" in cbs
 
 
 def test_conversations_menu_uses_page_number_for_more():
@@ -98,8 +57,7 @@ def test_conversation_actions_has_new_buttons():
 def test_conversation_actions_shows_deferred_when_unhidden(monkeypatch):
     monkeypatch.setattr(kb.features, "DEFERRED_FEATURES_HIDDEN", False)
     cbs = _callbacks(kb.conversation_actions("c1"))
-    for expected in ("files:c1:0", "watch:c1"):
-        assert expected in cbs
+    assert "files:c1:0" in cbs
 
 
 # =====================================================================

@@ -3,7 +3,7 @@
 مرجع تشغيلي للمالك/المشغّل: إزاي تثبّت البوت وتشغّله، تفهم قاعدة البيانات وصندوق
 الصادر، تتعافى من الأعطال، وتتحقق من الصحة. كل أمر ومتغيّر هنا مستخرَج من المستودع
 نفسه (`bot/config.py`، `.env.example`، `bot/db.py`، `bot/app.py`، `bot/outbox.py`،
-`bot/watcher.py`، `docs/REGRESSION_GATE.md`، `.github/workflows/ci.yml`).
+`bot/notifier.py`، `docs/REGRESSION_GATE.md`، `.github/workflows/ci.yml`).
 
 > نطاق الدليل: التشغيل والصيانة والاسترجاع فقط. تفاصيل الـ API في `docs/API_NOTES.md`،
 > والخطة الأصلية في `docs/PLAN.md`، وحالة استضافة Enzonic وضوابط السلامة في `docs/DEPLOY_ENZONIC.md`
@@ -50,7 +50,7 @@ python -m pytest -q
 | `ALLOWED_TELEGRAM_ID` | نعم | — | رقم صحيح موجب **واحد بس** (أكتر من ID مختلف ⇒ رفض) |
 | `OPENHANDS_BASE_URL` | لا | `https://app.all-hands.dev` | لازم يبدأ بـ `http://` أو `https://` |
 | `LOG_LEVEL` | لا | `INFO` | واحد من `DEBUG, INFO, WARNING, ERROR, CRITICAL` |
-| `WATCHER_INTERVAL` | لا | `25` | رقم صحيح بين **5** و**3600** ثانية |
+| `NOTIFIER_INTERVAL` | لا | `25` | رقم صحيح بين **5** و**3600** ثانية |
 | `DB_PATH` | لا | `bot_state.sqlite3` | مسار ملف SQLite (انظر §4) |
 | `ATTACHMENT_DOCUMENT_INTAKE_ENABLED` | لا | `0` | `1`/`0` (مفتاح تخزين المستندات؛ `1` تفعيل صريح لمسار التخزين المحلي — راجع `OD-03`) |
 | `REVIEW_ENABLED` | لا | `0` | `1`/`0`. **`1` مرفوض حاليًا بـ`ConfigError`** (OHB2-F02/D1): تنفيذ المراجعة غير مدعوم لأن `ReviewWorker` غير موصول بدورة حياة التطبيق. الافتراضي `0` و`0` الصريح يعملان عادي بلا مفاتيح مراجعة |
@@ -69,7 +69,7 @@ python -m pytest -q
 - القيم بتتظبّط تلقائيًا: المسافات وعلامات التنصيص المحيطة بتتشال (`_clean`).
 - رسائل أخطاء الإعداد بتذكر **اسم** المتغيّر بس، مش قيمته (احتمال يكون سر).
 - `Config` عنده `__repr__` آمن: حتى لو اتسجّل بالغلط، ما بيطبعش التوكن/المفتاح.
-- `WATCHER_INTERVAL` يقل عن 5 أو يزيد عن 3600 ⇒ `ConfigError` والبوت ما يبدأش.
+- `NOTIFIER_INTERVAL` يقل عن 5 أو يزيد عن 3600 ⇒ `ConfigError` والبوت ما يبدأش.
 
 ## 4) قاعدة البيانات
 
@@ -81,8 +81,8 @@ python -m pytest -q
   - `PRAGMA journal_mode=WAL` — يسمح بالقراءة أثناء الكتابة (الـ handlers والمراقب
     بيكتبوا في وقت واحد).
   - `PRAGMA busy_timeout=5000` — بدل ما يرمي `database is locked`، بيستنى لحد 5 ثواني.
-  - `CREATE TABLE IF NOT EXISTS` للجداول (المصدر: `bot/db.py::_init_schema`؛ **29** جدول):
-    `watched`, `watch_lifecycles`, `user_state`, `conversation_views`, `outbox`, `creation_jobs`, `completion_pending`,
+  - `CREATE TABLE IF NOT EXISTS` للجداول (المصدر: `bot/db.py::_init_schema`؛ **28** جدول):
+    `watched`, `user_state`, `conversation_views`, `outbox`, `creation_jobs`, `completion_pending`,
     `settings`, `notification_state`, `notifier_pending`, `notifier_retry_not_before`,
     `notification_inbox`, `deleted_conversations`, `processed_updates`,
     `update_failures`, `update_resolutions`, `attachment_batches`, `attachment_items`,
@@ -212,7 +212,7 @@ python -m pytest -q
     جوه `_post_init` بعد الإقلاع، بيتسجّل `startup_failed` وبيتمنع التشغيل برضه.)
   - لو الصيانة نفسها فشلت (مش حرجة): بيسجّل `WARNING` ويكمل.
 - **الإغلاق النظيف (`app._post_shutdown`):** بالترتيب — يوقف `outbox_worker` و
-  `creation_worker` و`completion_worker` و`refresh_worker` و`watcher` و`notifier`،
+  `creation_worker` و`completion_worker` و`refresh_worker` و`notifier`،
   يلغي مهام التنظيف (`cancel_cleanup_tasks`)، يقفل عميل httpx (`client.aclose`)،
   يعمل `db.checkpoint()` (`wal_checkpoint(TRUNCATE)`) تاني، وبعدين `db.close()`.
   لو الـ checkpoint فشل، بيسجّل `WARNING` ويكمل الإغلاق.
@@ -257,7 +257,7 @@ python main.py
   أو exactly-once؛ الحكم على الإقرار **من البادئة المؤهّلة/النتيجة الدائمة** مش من الإعداد ده.
   **مفيش** `run_polling` بتاع PTB ومفيش poller تاني.
 - **الحالة المستقرة:** الـ workers بيعالجوا من الطوابير؛ المراقب بيسأل كل
-  `WATCHER_INTERVAL` ثانية في طلب واحد لكل الشاتات المتابَعة.
+  `NOTIFIER_INTERVAL` ثانية في دورة استطلاع واحدة لكل المحادثات.
 - **الإغلاق:** `Ctrl+C` (SIGINT) أو SIGTERM ⇒ `post_shutdown` بيوقف كل حاجة بأمان
   (أي إرسال كان شغّال بيتعلّم حالة آمنة — انظر §7).
 - **إعادة التشغيل:** آمنة. التعافي في `post_init` بيحوّل الحالات المتروكة لقيم آمنة
@@ -301,7 +301,7 @@ python -m pytest -q                                        # كل الاختبا
 python -m pytest -q tests/test_outbox.py tests/test_grouping.py   # الصندوق والتجميع
 python -m pytest -q tests/test_config.py                          # الإعدادات
 python -m pytest -q tests/test_db_maintenance.py                  # تكامل/صيانة القاعدة
-python -m pytest -q tests/test_watcher.py tests/test_u01_watcher.py
+python -m pytest -q tests/test_notifier.py
 ```
 
 - معايير القبول: فحص ثابت نضيف + كل الاختبارات خضراء + مفيش أسرار في الكود + أي تحديث
@@ -342,15 +342,16 @@ python -m pytest -q tests/test_watcher.py tests/test_u01_watcher.py
 | `failed` | رفض نهائي (4xx **باستثناء 429**) أو فشل مهمة | نهائي |
 | `discarded` | شال المالك السجل يدويًا | نهائي |
 
-### المراقب (`watcher`) وإشعارات الانتهاء
+### إشعارات المُبلّل
 
-- `MAX_WATCH_NOTIFY_RETRIES = 5` (`bot/watcher.py`): أقصى عدد محاولات فاشلة متتالية
-  لإشعار انتهاء **واحد**. العدّاد متخزّن في `watched.retry_count` (SQLite) فما يتصفّرش
-  بإعادة التشغيل، وبيرجع 0 لما تبدأ دورة إشعار جديدة (حالة غير منتهية جديدة / إضافة
-  متابعة). عند بلوغ الحد: البوت يستسلم ويشيل المتابعة (ما يحاولش كل دورة).
-- **مش exactly-once:** لو العملية اتقطعت بين ما تيليجرام يقبل الرسالة وما نسجّل النجاح
-  (شيل المتابعة)، ممكن الإشعار يتبعت تاني بعد إعادة التشغيل — مفيش آلية idempotency
-  مثبّتة بين تيليجرام والقاعدة. ده قيد معروف ومقصود، مش عطل.
+- Watcher والمتابعة اليدوية اتشالوا نهائيًا؛ مفيش polling منفصل للمتابعات ولا جدول
+  `watch_lifecycles`.
+- `Notifier` (`bot/notifier.py`) هو المسؤول الوحيد عن إشعارات تغيّر الحالة. الأحداث
+  المعلّقة بتتخزّن في `notification_inbox` وبتتعاد محاولتها بحد أقصى
+  `INBOX_DELIVERY_MAX_ATTEMPTS`، والعلامة الدائمة `notifier_pending` بتمنع إعادة إرسال
+  أعمى بعد إعادة التشغيل.
+- **مش exactly-once:** لو العملية اتقطعت بين ما تيليجرام يقبل الرسالة وما نسجّل النجاح،
+  ممكن الإشعار يتبعت تاني بعد إعادة التشغيل — قيد معروف ومقصود.
 
 ### حدود الاحتفاظ بحاجز تكرار التحديثات (`processed_updates`)
 
@@ -616,7 +617,7 @@ python -m pytest -q tests/test_watcher.py tests/test_u01_watcher.py
 | --- | --- | --- |
 | `ConfigError: متغيرات بيئة ناقصة: …` | متغيّر مطلوب مش متظبّط | ظبّط `TELEGRAM_BOT_TOKEN` / `OPENHANDS_API_KEY` / `ALLOWED_TELEGRAM_ID` |
 | `TELEGRAM_BOT_TOKEN شكله غلط` | التوكن مش بصيغة `\d+:[A-Za-z0-9_-]+` | انسخه تاني من @BotFather |
-| `WATCHER_INTERVAL لازم يكون بين 5 و3600` | قيمة برّا المدى | عدّلها لقيمة صحيحة |
+| `NOTIFIER_INTERVAL لازم يكون بين 5 و3600` | قيمة برّا المدى | عدّلها لقيمة صحيحة |
 | البوت مش بيرد على حد | `ALLOWED_TELEGRAM_ID` غلط | اتأكد إنه معرّفك الرقمي الصح |
 | «الـ sandbox مش قادر يشتغل» | sandbox الشات مش `RUNNING` | البوت بيحاول يوقّظه؛ لو فشل، افتح الشات من الموقع |
 | «تعذّر إرسال البرومت بعد عدة محاولات» | استُنفد `MAX_OUTBOX_ATTEMPTS=5` | راجع `/outbox`؛ ابعت من الموقع |
@@ -654,7 +655,7 @@ python -m pytest -q tests/test_watcher.py tests/test_u01_watcher.py
 - القاعدة والترحيلات/الصيانة: `bot/db.py`
 - تجميع التطبيق ودورة الحياة: `bot/app.py` · التشغيل: `main.py`
 - الصندوق وحدود المحاولات: `bot/outbox.py`
-- المراقب وإشعارات الانتهاء: `bot/watcher.py`
+- إشعارات الحالة: `bot/notifier.py`
 - أوامر التشغيل: `bot/handlers.py` (`/outbox*`)
 - بوابة الانحدار: `docs/REGRESSION_GATE.md` · CI: `.github/workflows/ci.yml`
 - الـ API: `docs/API_NOTES.md` · حالة الاستضافة (Enzonic): `docs/DEPLOY_ENZONIC.md` *(تاريخيًا: `docs/DEPLOY_KATABUMP.md`)*
