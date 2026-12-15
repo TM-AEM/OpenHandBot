@@ -53,6 +53,20 @@ def test_add_watched_keeps_existing_chat_id_when_none(tmp_path):
     assert db.list_watched()[0].chat_id == 555
 
 
+def test_review_retirement_preserves_watched_and_tombstone(tmp_path):
+    path = str(tmp_path / "t.sqlite3")
+    db = Database(path)
+    db.add_watched("c1", "عنوان", chat_id=555)
+    db._tombstone_nocommit("c2", "2026-01-01T00:00:00+00:00")
+    db._conn.commit()
+    db.close()
+
+    reopened = Database(path)
+    assert reopened.list_watched()[0].chat_id == 555
+    assert reopened.is_deleted("c2")
+    reopened.close()
+
+
 def test_migrates_old_schema_without_chat_id(tmp_path):
     import sqlite3
 

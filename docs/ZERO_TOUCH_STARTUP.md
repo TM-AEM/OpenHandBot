@@ -82,8 +82,6 @@ Derived from `bot/config.py::load_config`. "Required" = startup fails cleanly if
 | Variable | Default | Notes |
 | --- | --- | --- |
 | `ATTACHMENT_DOCUMENT_INTAKE_ENABLED` | `0` | `1`/`0`. `1` explicitly enables Telegram document intake and local staging for the supported `MT-2` path; `0` disables it: no `get_file`, download, staging row, or OpenHands call. Text/buttons and unsupported-media rejection remain unchanged. |
-| `REVIEW_ENABLED` | `0` | `1`/`0`. `1` is currently rejected with `ConfigError` (OHB2-F02/D1): the review worker is not wired into the application lifecycle. |
-| `REVIEW_REPOS`, `REVIEWER_*`, `REVIEW_GITHUB_TOKEN`, `REVIEW_MAX_INPUT_CHARS`, `REVIEW_CI_TIMEOUT_MIN`, `REVIEW_AUTOFIX_ROUNDS` | — | Required/validated only when `REVIEW_ENABLED=1`; see `docs/OPERATIONS_RUNBOOK.md` §3. |
 
 ### 2.4 No backup configuration
 

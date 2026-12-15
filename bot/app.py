@@ -27,7 +27,6 @@ from .refresh import (
     ConversationRefreshService,
     ConversationRefreshWorker,
 )
-from .review.report import ReviewReportService
 from .outbox import (
     CompletionWorker,
     CreationWorker,
@@ -114,7 +113,6 @@ def build_application(config: Config) -> Application:
     # OHB2-F01-L2/D6: تحذير تشغيلي بعد ما الحدّ المحفوظ بقى متاح — عدد الصفوف القديمة
     # بلا نتيجة اللي لسه محتاجة قرار مشغّل. رقم بس: مفيش محتوى رسائل ولا معرّفات مستخدمين.
     db.log_legacy_null_summary()
-    report_service = ReviewReportService(db, owner_id=config.owner_id)
     identity = IdentityCache(client)
     browser_cache = BrowserCache()
     exchange_cache: dict = {}
@@ -139,7 +137,6 @@ def build_application(config: Config) -> Application:
     app.bot_data["config"] = config
     app.bot_data["client"] = client
     app.bot_data["db"] = db
-    app.bot_data["review_report_service"] = report_service
     app.bot_data["identity_cache"] = (client, identity)
     app.bot_data["file_browser_cache"] = browser_cache
     app.bot_data["exchange_cache"] = exchange_cache
@@ -178,8 +175,6 @@ def build_application(config: Config) -> Application:
     app.add_handler(CallbackQueryHandler(handlers.open_conversation, pattern=r"^open:"))
     app.add_handler(CallbackQueryHandler(handlers.copy_reply, pattern=r"^copy:"))
     app.add_handler(CallbackQueryHandler(handlers.full_reply, pattern=r"^full:"))
-    # OHB2-AUTO-REVIEW-R6: owner-only Details/Accept/Reject for completed reviews.
-    app.add_handler(CallbackQueryHandler(handlers.review_action, pattern=r"^review:"))
     # OHB2-BOT-REPLY-TXT-FILE-BUTTON: تنزيل الرد الكامل كملف .txt (إجراء منفصل عن copy/full).
     app.add_handler(CallbackQueryHandler(handlers.send_reply_txt, pattern=r"^txt:"))
     app.add_handler(CallbackQueryHandler(handlers.show_status, pattern=r"^status:"))
@@ -326,7 +321,7 @@ def build_application(config: Config) -> Application:
             list_status_worker.start()
         if application.bot_data.get("outbox_worker") is None:
             outbox_worker = OutboxWorker(
-                client, db, application.bot, review_owner_id=config.owner_id,
+                client, db, application.bot,
                 on_sent=on_prompt_sent,
             )
             application.bot_data["outbox_worker"] = outbox_worker

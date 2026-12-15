@@ -46,6 +46,18 @@ def test_build_application_wires_lifecycle_and_state(tmp_path):
     assert "outbox_worker" not in app.bot_data  # مايتعملش غير بعد post_init
 
 
+def test_review_callback_is_not_registered(tmp_path):
+    app = build_application(make_config(tmp_path))
+    patterns = [
+        h.pattern.pattern
+        for group in app.handlers.values()
+        for h in group
+        if isinstance(h, CallbackQueryHandler) and h.pattern
+    ]
+    assert "^review:" not in patterns
+    assert not hasattr(__import__("bot.handlers", fromlist=["review_action"]), "review_action")
+
+
 def test_copy_and_full_patterns_registered_without_clash(tmp_path):
     # TASK 55 (المرحلة B): نمطا copy:/full: متسجّلين، وما بيتعارضوش مع files:.
     app = build_application(make_config(tmp_path))

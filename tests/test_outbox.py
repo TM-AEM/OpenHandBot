@@ -6,7 +6,7 @@ import pytest
 
 from bot.db import Database
 from bot.errors import ApiError
-from bot.outbox import OutboxWorker, outbox_recover
+from bot.outbox import OutboxWorker, _post_claimed, outbox_recover
 
 
 class Client:
@@ -52,6 +52,20 @@ def add_pending(db, conversation_id="c1", chat_id=99, text="برومت"):
 
 def make_worker(db, client=None, bot=None, **kw):
     return OutboxWorker(client or Client(), db, bot or Bot(), **kw)
+
+
+def test_legacy_review_outbox_row_fails_closed_without_sending(tmp_path):
+    db = make_db(tmp_path)
+    outbox_id = add_pending(db)
+    db._conn.execute("UPDATE outbox SET review_id=1 WHERE id=?", (outbox_id,))
+    db._conn.commit()
+    item = db.claim_outbox("t1")
+    bot = Bot()
+
+    asyncio.run(_post_claimed(None, db, bot, item))
+
+    assert db.get_outbox(outbox_id).status == "failed"
+    assert bot.sent == []
 
 
 # ------------------------------------------------------------ atomic claiming

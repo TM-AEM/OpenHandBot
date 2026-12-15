@@ -1,6 +1,5 @@
-"""OHB2-F02/F03/F05/F06 — اختبارات مركزة للعلاج الموحّد.
+"""OHB2-F03/F05/F06 — اختبارات مركزة للعلاج الموحّد.
 
-- F-02: `REVIEW_ENABLED=1` مرفوض (fail-closed) لأن `ReviewWorker` غير موصول.
 - F-03: قراءة شواهد الحذف **مرة واحدة** لكل طلب (ميزانية إعادة واحدة) بدل فحص كل شات.
 - F-05: تجاوز حد `callback_data` (64 بايت) ⇒ لوحة بديلة + نص مرئي، بلا اقتطاع معرّف.
 - F-06: الدوال المتوافقة/الاختبارية لسه موجودة (توسيم فقط، بلا حذف).
@@ -16,62 +15,9 @@ from bot import db as db_module
 from bot import keyboards as kb
 from bot import outbox
 from bot import handlers as h
-from bot.config import ConfigError, load_config
 
 TOKEN = "123456:ABCdef-ghiJKL_mnoPQR"
 KEY = "sk-oh-test-key-123456"
-
-
-def _env(**over):
-    base = {
-        "TELEGRAM_BOT_TOKEN": TOKEN,
-        "OPENHANDS_API_KEY": KEY,
-        "ALLOWED_TELEGRAM_ID": "1",
-    }
-    base.update(over)
-    return base
-
-
-# --------------------------------------------------------------------------- F-02
-
-
-def test_f02_default_disabled():
-    cfg = load_config(_env())
-    assert cfg.review_enabled is False
-
-
-def test_f02_explicit_zero_disabled_without_review_credentials():
-    cfg = load_config(_env(REVIEW_ENABLED="0"))
-    assert cfg.review_enabled is False
-    assert cfg.secrets == (TOKEN, KEY)
-
-
-@pytest.mark.parametrize("value", ["1", "true", "yes", "on"])
-def test_f02_enabled_rejected_with_clear_message(value):
-    with pytest.raises(ConfigError) as info:
-        load_config(_env(REVIEW_ENABLED=value))
-    message = str(info.value)
-    assert "REVIEW_ENABLED=1" in message
-    assert "ReviewWorker" in message
-    assert "غير موصول" in message
-
-
-def test_f02_rejection_does_not_depend_on_credentials():
-    """الرفض مش بسبب نقص إعداد: رسالة واحدة سواء المفاتيح موجودة أو لأ."""
-    full = _env(
-        REVIEW_ENABLED="1",
-        REVIEW_REPOS="Owner/Repo",
-        REVIEWER_PROVIDER="testprovider",
-        REVIEWER_API_BASE="https://reviewer.invalid/v1",
-        REVIEWER_API_KEY="sk-reviewer-123456",
-        REVIEWER_MODEL="reviewer-model-v1",
-        REVIEW_GITHUB_TOKEN="ghp_review_123456",
-    )
-    with pytest.raises(ConfigError) as a:
-        load_config(full)
-    with pytest.raises(ConfigError) as b:
-        load_config(_env(REVIEW_ENABLED="1"))
-    assert str(a.value) == str(b.value)
 
 
 # --------------------------------------------------------------------------- F-03
@@ -278,64 +224,6 @@ def test_f03_single_read_for_many_items():
     kept = [c["id"] for c in h._without_deleted(_DB(), items)]
     assert kept == ["c0", "c1", "c3", "c4", "c5", "c6", "c8", "c9"]
     assert calls["n"] == 1
-
-
-def _auth_fixture():
-    from types import SimpleNamespace
-
-    from bot import db as dbmod
-
-    watched = SimpleNamespace(chat_id=7)
-    cycle = SimpleNamespace(
-        status=dbmod.AUTO_REVIEW_STATUS_RESERVED,
-        lifecycle_state=dbmod.AUTO_REVIEW_LIFECYCLE_DELIVERY_PENDING,
-        stage=dbmod.AUTO_REVIEW_STAGE_DELIVERY,
-        chat_id=7,
-        conversation_id="c1",
-    )
-    return cycle, watched
-
-
-def test_f03_review_authorization_uses_non_blocking_read():
-    """مسار تسليم المراجعة على الحلقة ممنوع يستخدم القراءة اللي بتنوم."""
-    from bot.review import authorization as auth
-
-    cycle, watched = _auth_fixture()
-
-    class _DB:
-        def is_deleted(self, cid):
-            assert cid == "c1"
-            return False
-
-        def is_deleted_with_retry(self, cid):  # pragma: no cover - must not be used
-            raise AssertionError("retry-sleep path must not run on the event loop")
-
-        def get_watched(self, cid):
-            return watched
-
-    auth.revalidate_review_authorization(
-        _DB(), owner_id=7, cycle=cycle, target_chat_id=7, phase="delivery"
-    )
-
-
-def test_f03_review_authorization_transient_read_is_retryable():
-    from bot.review import authorization as auth
-
-    cycle, watched = _auth_fixture()
-
-    class _DB:
-        def is_deleted(self, cid):
-            raise sqlite3.OperationalError("database is locked")
-
-        def get_watched(self, cid):
-            return watched
-
-    with pytest.raises(auth.ReviewAuthorizationError) as info:
-        auth.revalidate_review_authorization(
-            _DB(), owner_id=7, cycle=cycle, target_chat_id=7, phase="delivery"
-        )
-    assert info.value.code == auth.AUTHORIZATION_DATABASE_UNAVAILABLE
-    assert info.value.retryable is True
 
 
 # ------------------------------------- F-05: fallback works with الواجهة السابقة disabled
