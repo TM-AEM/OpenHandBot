@@ -983,13 +983,18 @@ def test_open_long_reply_offers_full_button(tmp_path):
 
 
 
-def test_open_short_reply_has_no_full_button(tmp_path):
+def test_open_short_reply_has_full_button(tmp_path):
     ctx = make_context(1, tmp_path, client=ExchangeClient(CONV55, "ب", "رد قصير"))
     ctx.bot = RecBot()
     q = CQ("open:A")
     asyncio.run(h.open_conversation(_t55_cb_update(q), ctx))
     cbs = _markup_callbacks(q.markups[-1])
-    assert not any(cb.startswith(("full:", "txt:", "copy:")) for cb in cbs)
+    full_cb = next(cb for cb in cbs if cb.startswith("full:"))
+    row = ctx.bot_data["db"].lookup_callback_ref(full_cb.split(":", 1)[1])
+    assert row["telegram_id"] == 1
+    assert row["conversation_id"] == "A"
+    assert row["action_scope"] == "full"
+    assert not any(cb.startswith(("txt:", "copy:")) for cb in cbs)
 
 
 

@@ -85,11 +85,11 @@ def test_manual_copy_and_txt_buttons_and_callbacks_are_absent():
     )
 
 
-def test_conversation_actions_has_reply_without_cut_adds_no_reply_buttons():
+def test_conversation_actions_has_reply_without_cut_adds_full_reply_only():
     markup = kb.conversation_actions("c1", has_reply=True)
     cbs = _callbacks(markup)
     assert "copy:c1" not in cbs
-    assert "full:c1" not in cbs  # الرد مش مقصوص ⇒ مفيش "عرض كامل"
+    assert "full:c1" in cbs  # زر «عرض كامل» متاح مع أي رد
     assert "txt:c1" not in cbs
 
 
@@ -155,8 +155,9 @@ def test_conversation_actions_never_issues_copy_or_txt_ref():
         return f"{scope}ref12345"
 
     cbs = _callbacks(kb.conversation_actions("c1", has_reply=True, refs=refs))
+    assert "full:fullref12345" in cbs
     assert not any(cb.startswith(("copy:", "txt:")) for cb in cbs)
-    assert issued == []
+    assert issued == ["full"]
     assert not hasattr(kb, "COPY_REPLY")
     assert not hasattr(kb, "TXT_REPLY")
 

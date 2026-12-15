@@ -766,7 +766,7 @@ def test_changed_refresh_at_capacity_omits_refs_and_edits(tmp_path, monkeypatch)
 def test_preview_fingerprint_matches_real_refs_for_all_families():
     cases = (
         ({"has_reply": False}, set()),
-        ({"has_reply": True}, set()),
+        ({"has_reply": True}, {"full"}),
         ({"has_reply": True, "reply_cut": True}, {"full"}),
     )
     for kwargs, expected in cases:

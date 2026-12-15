@@ -192,23 +192,19 @@ def conversation_actions(
     if not conversation_callbacks_fit(conversation_id):
         return long_id_fallback_menu()
     rows: list[list[InlineKeyboardButton]] = []
-    # TASK 55 (المرحلة B): أزرار عرض الرد تظهر فقط لما يكون فيه رد. الافتراضي
-    # (has_reply=False) بيسيب الشكل القديم بالظبط عشان الاستدعاءات والاختبارات القديمة ما تتكسرش.
+    # TASK 55 (المرحلة B): زر «عرض كامل» يظهر مع أي رد، حتى لو المعاينة لم تُقص.
+    # `reply_cut` باقٍ في التوقيع للتوافق مع المستدعين القدامى، ولم يعد شرطًا للظهور.
     if has_reply:
-        reply_row: list[InlineKeyboardButton] = []
-        if reply_cut:
-            full_cb: str | None
-            if refs is None:
-                full_cb = f"full:{conversation_id}"
-            else:
-                try:
-                    full_cb = f"full:{refs('full')}"
-                except CallbackRefCapacityExhausted:
-                    full_cb = None
-            if full_cb is not None:
-                reply_row.append(_btn(FULL_REPLY, callback_data=full_cb))
-        if reply_row:
-            rows.append(reply_row)
+        full_cb: str | None
+        if refs is None:
+            full_cb = f"full:{conversation_id}"
+        else:
+            try:
+                full_cb = f"full:{refs('full')}"
+            except CallbackRefCapacityExhausted:
+                full_cb = None
+        if full_cb is not None:
+            rows.append([_btn(FULL_REPLY, callback_data=full_cb)])
     # The files entry point is retired on main; `files_cb` stays accepted for
     # legacy callers and old file-browser messages.
     del files_cb
