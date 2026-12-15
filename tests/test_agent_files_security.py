@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import threading
 from datetime import datetime, timezone
 
 import httpx
 import pytest
 
-from bot import agent_files
-from bot.attachments import StagingError, StagingStore
+from bot import agent_files, attachments
+from bot.attachments import StageStatus, StagingError, StagingStore
 from bot.config import ConfigError, load_config
 from bot.db import Database
 from bot.errors import ApiError
@@ -675,3 +676,233 @@ def test_upload_rejects_unexpected_success_shapes(response) -> None:
 
     with pytest.raises(agent_files.AgentUploadError):
         asyncio.run(run())
+
+
+# ------------------------------------------------------- remediation regressions
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "64:ff9b::7f00:1",       # NAT64 -> 127.0.0.1
+        "64:ff9b::a00:1",        # NAT64 -> 10.0.0.1
+        "64:ff9b:1::7f00:1",     # local-use NAT64 -> loopback
+        "64:ff9b:1::5db8:d822",  # local-use NAT64 -> public IPv4
+        "224.0.0.1",             # IPv4 multicast
+        "239.255.255.250",       # IPv4 multicast
+        "ff02::1",               # IPv6 link-local multicast
+        "ff05::1",               # IPv6 site-local multicast
+        "::ffff:224.0.0.1",      # IPv4-mapped multicast
+        "64:ff9b::e000:1",       # well-known NAT64 -> multicast 224.0.0.1
+        "5f00::1",               # reserved IPv6
+        "2001:db8::1",           # documentation
+        "::1",
+        "fc00::1",
+        "fe80::1",
+        "::ffff:127.0.0.1",
+        "::ffff:10.0.0.1",
+        "192.0.2.1",
+        "198.51.100.1",
+        "203.0.113.1",
+        "240.0.0.1",
+        "255.255.255.255",
+        "100.64.0.1",
+        "169.254.169.254",
+    ],
+)
+def test_nat64_reserved_and_internal_answers_are_rejected(answer: str) -> None:
+    with pytest.raises(agent_files.AgentAccessError):
+        agent_files.resolve_public_addresses(
+            "agent.example.com", lambda _host: (answer,)
+        )
+    with pytest.raises(agent_files.AgentAccessError):
+        agent_files.validate_agent_base_url(
+            "https://agent.example.com", resolved_addresses=(answer,)
+        )
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "93.184.216.34",
+        "2001:4860:4860::8888",
+        "64:ff9b::5db8:d822",    # well-known NAT64 -> public 93.184.216.34
+    ],
+)
+def test_public_ipv4_ipv6_and_public_nat64_are_accepted(answer: str) -> None:
+    assert agent_files.resolve_public_addresses(
+        "agent.example.com", lambda _host: (answer,)
+    ) == (answer,)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "https://127.1",
+        "https://0177.0.0.1",
+        "https://0x7f000001",
+        "https://0x7f.0.0.1",
+        "https://1.2.3.4.5",
+        "https://foo.123",
+    ],
+)
+def test_numeric_host_forms_are_rejected_directly(raw: str) -> None:
+    with pytest.raises(agent_files.AgentAccessError):
+        agent_files.validate_agent_base_url(raw)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["https://224.0.0.1", "https://239.255.255.250"],
+)
+def test_multicast_ip_literal_rejected_by_url_validation(raw: str) -> None:
+    with pytest.raises(agent_files.AgentAccessError):
+        agent_files.validate_agent_base_url(raw)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    ["127.1", "0177.0.0.1", "0x7f000001", "1.2.3.4.5", "foo.123"],
+)
+def test_parse_allowlist_rejects_ambiguous_numeric_entries(entry: str) -> None:
+    with pytest.raises(agent_files.AgentAccessError):
+        agent_files.parse_host_allowlist(entry)
+
+
+def test_public_suffix_allowlist_entries_are_rejected() -> None:
+    with pytest.raises(agent_files.AgentAccessError):
+        agent_files.parse_host_allowlist(".co.uk")
+    with pytest.raises(agent_files.AgentAccessError):
+        agent_files.parse_host_allowlist("co.uk")
+    with pytest.raises(agent_files.AgentAccessError):
+        agent_files.parse_host_allowlist(".github.io")
+    assert agent_files.parse_host_allowlist(".example.co.uk") == (".example.co.uk",)
+    assert agent_files.parse_host_allowlist("example.co.uk") == ("example.co.uk",)
+    assert agent_files.parse_host_allowlist(".example.com") == (".example.com",)
+
+
+def test_ipv6_literal_policy_is_consistent() -> None:
+    with pytest.raises(agent_files.AgentAccessError):
+        agent_files.validate_agent_base_url("https://[2001:4860:4860::8888]")
+    with pytest.raises(agent_files.AgentAccessError):
+        agent_files.parse_host_allowlist("[2001:4860:4860::8888]")
+    # IPv6 DNS answers remain supported; only IPv6 literals are rejected.
+    assert agent_files.resolve_public_addresses(
+        "agent.example.com", lambda _host: ("2001:4860:4860::8888",)
+    ) == ("2001:4860:4860::8888",)
+
+
+def test_agent_access_repr_hides_session_key() -> None:
+    rendered = repr(_access())
+    assert "k" * 32 not in rendered
+    assert "session_api_key" not in rendered
+
+
+def test_upload_client_uses_verified_tls_and_ignores_proxy_environment(
+    monkeypatch,
+) -> None:
+    seen: list[dict] = []
+
+    class _FakeClient:
+        def __init__(self, **kwargs):
+            seen.append(kwargs)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def post(self, *_args, **_kwargs):
+            return httpx.Response(200, json={"file_size": 3})
+
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setattr(agent_files.httpx, "AsyncClient", _FakeClient)
+
+    async def run() -> None:
+        await agent_files.upload_file(
+            _access(),
+            "/workspace/uploads/c/b/01-a.txt",
+            b"abc",
+            resolver=_resolve,
+        )
+
+    asyncio.run(run())
+    assert seen
+    assert seen[-1]["verify"] is True
+    assert seen[-1]["trust_env"] is False
+    assert seen[-1]["follow_redirects"] is False
+
+
+def test_upload_rechecks_dns_off_event_loop_thread() -> None:
+    loop_threads: list[int] = []
+    resolver_threads: list[int] = []
+
+    def resolver(_host: str) -> tuple[str, ...]:
+        resolver_threads.append(threading.get_ident())
+        return PUBLIC
+
+    async def run() -> None:
+        loop_threads.append(threading.get_ident())
+        await agent_files.upload_file(
+            _access(),
+            "/workspace/uploads/c/b/01-a.txt",
+            b"abc",
+            transport=httpx.MockTransport(
+                lambda _request: httpx.Response(200, json={"file_size": 3})
+            ),
+            resolver=resolver,
+        )
+
+    asyncio.run(run())
+    assert loop_threads and resolver_threads
+    assert resolver_threads[0] != loop_threads[0]
+
+
+def test_write_to_path_hashes_from_the_same_write(tmp_path) -> None:
+    db = Database(str(tmp_path / "state.sqlite3"))
+    store = StagingStore(db, str(tmp_path / "state.sqlite3"))
+    store.root.mkdir(parents=True)
+    path = store.root / "token"
+    written = store._write_to_path(path, [b"ab", b"c"], 10)
+    assert int(written) == 3
+    assert written.head == b"abc"
+    assert written.digest == hashlib.sha256(b"abc").hexdigest()
+    assert path.read_bytes() == b"abc"
+
+
+def test_store_does_not_reopen_path_for_hash(tmp_path, monkeypatch) -> None:
+    db = Database(str(tmp_path / "state.sqlite3"))
+    store = StagingStore(db, str(tmp_path / "state.sqlite3"))
+    store.root.mkdir(parents=True)
+    db.create_attachment_batch("b1", OWNER, CID, NOW_ISO, now=NOW_ISO)
+
+    def boom(_path):
+        raise AssertionError("path-based hash must not be used in production")
+
+    monkeypatch.setattr(attachments, "_sha256_path", boom)
+    result = store.store(
+        telegram_id=OWNER,
+        batch_id="b1",
+        item_id="i1",
+        display_name="a.txt",
+        chunks=[b"abc"],
+    )
+    assert result.status is StageStatus.STORED
+    item = db.get_attachment_item("i1")
+    assert item is not None
+    assert item.content_sha256 == hashlib.sha256(b"abc").hexdigest()
+
+
+def test_staging_helpers_do_not_follow_symlinks(tmp_path) -> None:
+    db = Database(str(tmp_path / "state.sqlite3"))
+    store = StagingStore(db, str(tmp_path / "state.sqlite3"))
+    store.root.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"secret")
+    link = store.root / "link"
+    link.symlink_to(outside)
+
+    with pytest.raises(OSError):
+        attachments._read_head(link)
+    with pytest.raises(OSError):
+        attachments._sha256_path(link)

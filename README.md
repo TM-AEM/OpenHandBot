@@ -84,6 +84,11 @@ python main.py
 | `ATTACHMENT_REMOTE_DELIVERY_ENABLED` | اختياري، `0` (افتراضي) لإيقاف رفع المرفقات إلى Agent Server؛ `1` يفعّل الرفع البعيد بعد قبول المالك للمخاطرة الموثّقة في `openhandbot-file-sending-spec.md` |
 | `AGENT_SERVER_HOST_ALLOWLIST` | **مطلوب عند تفعيل الرفع البعيد**: قائمة مضيفين مفصولة بفواصل. عنصر عادي = مطابقة تامة، وعنصر يبدأ بنقطة = لاحقة للمضيفات الفرعية فقط (`.example.com` يطابق `a.example.com` ولا يطابق `example.com` أو `evil-example.com`). اتركه فارغًا مع الرفع البعيد معطّلًا |
 
+> **سياسة المضيف:** IPv6 literals مرفوضة؛ استخدم DNS hostname (إجابات DNS IPv6 العامة مدعومة).
+> اللواحق العامة المعروفة مثل `.co.uk` مرفوضة كمدخلات allowlist. عناوين multicast
+> والمحجوزة وNAT64 local-use مرفوضة، وبادئة NAT64 well-known تُقبل فقط إذا كان IPv4
+> المضمّن عامًّا.
+
 ## الاختبار
 
 ```bash

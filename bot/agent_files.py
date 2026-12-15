@@ -6,13 +6,14 @@ and is sent only in ``X-Session-API-Key`` to the discovered endpoint.
 """
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import posixpath
 import re
 import socket
 import unicodedata
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -28,6 +29,8 @@ _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._~-]+$")
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _NUMERIC_HOST_RE = re.compile(r"^[0-9.]+$")
+_NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL_USE = ipaddress.ip_network("64:ff9b:1::/48")
 _RESERVED_HOST_SUFFIXES = frozenset(
     {
         "localhost",
@@ -43,6 +46,29 @@ _RESERVED_HOST_SUFFIXES = frozenset(
         "example",
         "invalid",
         "onion",
+    }
+)
+# Curated public suffixes that must never be used as a dot-suffix allowlist entry.
+# Exact hosts are preferred; this list is intentionally conservative, not a full PSL.
+_PUBLIC_SUFFIXES = frozenset(
+    {
+        "co.uk", "org.uk", "ac.uk", "gov.uk",
+        "com.au", "net.au", "org.au", "edu.au", "gov.au",
+        "co.nz", "net.nz", "org.nz",
+        "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
+        "co.in", "net.in", "org.in",
+        "co.za", "org.za", "net.za",
+        "com.br", "net.br", "org.br",
+        "com.cn", "net.cn", "org.cn",
+        "com.hk", "com.sg", "com.tw", "com.my", "com.ph", "com.pk",
+        "com.ng", "com.eg", "com.sa", "com.qa", "com.kw", "com.om",
+        "com.bh", "com.jo", "com.lb", "co.il", "co.kr", "co.id", "co.th",
+        "co.ke", "co.ug", "co.ve", "com.ua", "com.vn", "com.bd", "com.np",
+        "com.lk", "com.cy", "com.mt", "com.gr", "com.mx", "com.ar",
+        "com.co", "com.pe", "com.tr",
+        "github.io", "pages.dev", "workers.dev", "vercel.app",
+        "netlify.app", "herokuapp.com", "cloudfront.net",
+        "azurewebsites.net", "appspot.com", "blogspot.com", "wordpress.com",
     }
 )
 
@@ -67,7 +93,7 @@ class AgentUploadError(RuntimeError):
 @dataclass(frozen=True)
 class AgentAccess:
     base_url: str
-    session_api_key: str
+    session_api_key: str = field(repr=False)
     sandbox_id: str
     allowed_hosts: tuple[str, ...] = ()
     resolved_addresses: tuple[str, ...] = ()
@@ -92,10 +118,54 @@ def _normalise_host(raw: str) -> str:
         or host.endswith(".")
         or ".." in host
         or not host.isascii()
+        or "%" in host
         or any(ch.isspace() or ord(ch) < 0x21 or ord(ch) == 0x7F for ch in host)
     ):
         _fail("Agent Server host is invalid")
     return host
+
+
+def _embedded_ipv4(
+    address: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> ipaddress.IPv4Address | None:
+    """Return the IPv4 address carried by an IPv4-mapped or NAT64 IPv6 address."""
+    if not isinstance(address, ipaddress.IPv6Address):
+        return None
+    if address.ipv4_mapped is not None:
+        return address.ipv4_mapped
+    if address in _NAT64_WELL_KNOWN or address in _NAT64_LOCAL_USE:
+        return ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
+    return None
+
+
+def _is_public_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Public-unicast address policy shared by URL hosts and DNS answers.
+
+    Multicast and reserved ranges are rejected. The well-known NAT64 prefix is
+    accepted only when its embedded IPv4 address is public; the local-use NAT64
+    prefix is always rejected because it is not globally scoped.
+    """
+    if address.is_multicast:
+        return False
+    embedded = _embedded_ipv4(address)
+    if embedded is not None:
+        if not _is_public_address(embedded):
+            return False
+        if isinstance(address, ipaddress.IPv6Address):
+            if address in _NAT64_LOCAL_USE:
+                return False
+            if address in _NAT64_WELL_KNOWN:
+                return True
+    if address.is_reserved:
+        return False
+    return address.is_global
+
+
+def _is_ipv6_literal(host: str) -> bool:
+    try:
+        return isinstance(ipaddress.ip_address(host), ipaddress.IPv6Address)
+    except ValueError:
+        return False
 
 
 def _validate_host(host: str) -> str:
@@ -125,7 +195,7 @@ def _validate_host(host: str) -> str:
         return host
 
     # The owner accepted hostname-origin risk, not a local-network SSRF path.
-    if not address.is_global:
+    if not _is_public_address(address):
         _fail("Agent Server host is not a public address")
     return str(address)
 
@@ -134,7 +204,8 @@ def parse_host_allowlist(raw: object) -> tuple[str, ...]:
     """Parse exact hosts and ``.suffix`` entries; fail closed on unsafe syntax.
 
     ``.example.com`` matches subdomains only (``a.example.com``), never the apex
-    ``example.com`` and never a lookalike such as ``evil-example.com``.
+    ``example.com`` and never a lookalike such as ``evil-example.com``. Known
+    public suffixes such as ``.co.uk`` are rejected; exact hosts are preferred.
     """
     if raw is None:
         return ()
@@ -165,9 +236,14 @@ def parse_host_allowlist(raw: object) -> tuple[str, ...]:
             else:
                 _fail("Agent Server host allowlist suffix must be a hostname")
             host = _validate_host(base)
+            if host in _PUBLIC_SUFFIXES:
+                _fail("Agent Server host allowlist suffix is a public suffix")
             normalized.add("." + host)
         else:
-            normalized.add(_validate_host(entry))
+            host = _validate_host(entry)
+            if host in _PUBLIC_SUFFIXES:
+                _fail("Agent Server host allowlist entry is a public suffix")
+            normalized.add(host)
     return tuple(sorted(normalized))
 
 
@@ -191,8 +267,10 @@ def resolve_host_addresses(host: str) -> tuple[str, ...]:
 def resolve_public_addresses(
     host: str, resolver: Callable[[str], Sequence[str]]
 ) -> tuple[str, ...]:
-    """Resolve a host and require every answer to be a global address."""
+    """Resolve a DNS hostname and require every answer to pass the IP policy."""
     host = _validate_host(host)
+    if _is_ipv6_literal(host):
+        _fail("Agent Server host must be a DNS name, not an IPv6 literal")
     try:
         raw_addresses = resolver(host)
     except Exception as exc:  # noqa: BLE001 — resolution failure is fail-closed
@@ -207,7 +285,7 @@ def resolve_public_addresses(
             address = ipaddress.ip_address(raw)
         except ValueError as exc:
             raise AgentAccessError("Agent Server host resolution returned an invalid address") from exc
-        if not address.is_global:
+        if not _is_public_address(address):
             _fail("Agent Server host resolves to a non-public address")
         addresses.append(str(address))
     if not addresses:
@@ -253,6 +331,8 @@ def validate_agent_base_url(
     if not host:
         _fail("Agent Server URL has no host")
     host = _validate_host(host)
+    if _is_ipv6_literal(host):
+        _fail("Agent Server URL must use a DNS hostname, not an IPv6 literal")
 
     if allowed_hosts is not None:
         policy = parse_host_allowlist(allowed_hosts)
@@ -269,7 +349,7 @@ def validate_agent_base_url(
                 address = ipaddress.ip_address(raw_address)
             except ValueError as exc:
                 raise AgentAccessError("Agent Server resolved addresses are invalid") from exc
-            if not address.is_global:
+            if not _is_public_address(address):
                 _fail("Agent Server host resolves to a non-public address")
             checked.append(str(address))
         if not checked:
@@ -459,7 +539,7 @@ async def upload_file(
         )
         if resolver is not None:
             host = urlsplit(base_url).hostname
-            fresh = resolve_public_addresses(host, resolver)
+            fresh = await asyncio.to_thread(resolve_public_addresses, host, resolver)
             if set(fresh) != set(access.resolved_addresses):
                 raise AgentAccessError("Agent Server DNS answer changed")
     except AgentAccessError as exc:
@@ -472,6 +552,7 @@ async def upload_file(
             timeout=UPLOAD_TIMEOUT_SECONDS,
             follow_redirects=False,
             trust_env=False,
+            verify=True,
             transport=transport,
         ) as client:
             response = await client.post(

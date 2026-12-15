@@ -369,20 +369,48 @@ def _is_denied_magic(head: bytes) -> bool:
     return any(head.startswith(sig) for sig in _DENIED_MAGIC)
 
 
+def _open_regular_nofollow(path: Path) -> int:
+    fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        if not _stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("staging path is not a regular file")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _read_head(path: Path) -> bytes:
-    with open(str(path), "rb") as handle:
-        return handle.read(_HEAD_BYTES)
+    fd = _open_regular_nofollow(path)
+    try:
+        return os.read(fd, _HEAD_BYTES)
+    finally:
+        os.close(fd)
 
 
 def _sha256_path(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(str(path), "rb") as handle:
+    """Legacy fallback for injected test doubles; production hashes the write fd."""
+    fd = _open_regular_nofollow(path)
+    try:
+        digest = hashlib.sha256()
         while True:
-            chunk = handle.read(65536)
+            chunk = os.read(fd, 65536)
             if not chunk:
                 break
             digest.update(chunk)
-    return digest.hexdigest()
+        return digest.hexdigest()
+    finally:
+        os.close(fd)
+
+
+class _WrittenFile(int):
+    """Written byte count with the head/digest observed while writing that same fd."""
+
+    def __new__(cls, value: int, *, head: bytes, digest: str):
+        obj = int.__new__(cls, value)
+        obj.head = head
+        obj.digest = digest
+        return obj
 
 
 def precheck_rejection(
@@ -748,7 +776,7 @@ class StagingStore:
         return min(caps)
 
     # -- كتابة مقيّدة تحت اسم مُعتِم، محصورة في الجذر، بلا استبدال وبلا تتبّع symlink --
-    def _write_to_path(self, path: Path, chunks, cap: int) -> int:
+    def _write_to_path(self, path: Path, chunks, cap: int) -> _WrittenFile:
         try:
             fd = os.open(
                 str(path),
@@ -758,6 +786,8 @@ class StagingStore:
         except FileExistsError as exc:  # ملف قائم ⇒ ممنوع الاستبدال
             raise _CollisionError() from exc
         written = 0
+        head = bytearray()
+        digest = hashlib.sha256()
         try:
             try:
                 handle = os.fdopen(fd, "wb")
@@ -775,12 +805,15 @@ class StagingStore:
                         raise _TooLargeError()
                     handle.write(chunk)
                     written += len(chunk)
+                    digest.update(chunk)
+                    if len(head) < _HEAD_BYTES:
+                        head.extend(chunk[: _HEAD_BYTES - len(head)])
                 handle.flush()
                 os.fsync(handle.fileno())
         except BaseException:
             _safe_unlink(path)  # مفيش ملف جزئي يفضل باسم العنصر
             raise
-        return written
+        return _WrittenFile(written, head=bytes(head), digest=digest.hexdigest())
 
     def _store_prepare(
         self,
@@ -971,7 +1004,11 @@ class StagingStore:
             return written, b"", hashlib.sha256(b"").hexdigest()
         try:
             head = _read_head(path)
-            digest = _sha256_path(path)
+            # Production hashes the same fd it wrote. Plain ints come only from
+            # injected test doubles; keep the safe fallback for those.
+            digest = getattr(written, "digest", None)
+            if not isinstance(digest, str):
+                digest = _sha256_path(path)
         except OSError as exc:
             _safe_unlink(path)
             return StageResult(
