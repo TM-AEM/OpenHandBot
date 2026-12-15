@@ -882,6 +882,7 @@ class OutboxItem:
     review_kind: str | None = None
     review_version: int | None = None
     review_report_id: int | None = None
+    attachment_batch_id: str | None = None
 
 
 @dataclass
@@ -1329,7 +1330,8 @@ class Database:
                 review_delivery_key TEXT,
                 review_kind TEXT,
                 review_version INTEGER,
-                review_report_id INTEGER
+                review_report_id INTEGER,
+                attachment_batch_id TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox(status);
             CREATE TABLE IF NOT EXISTS creation_jobs (
@@ -1945,6 +1947,10 @@ class Database:
             )
         if outbox_cols and "cleanup_last_error" not in outbox_cols:
             self._conn.execute("ALTER TABLE outbox ADD COLUMN cleanup_last_error TEXT")
+        # OHB2-FILE-SENDING: one outbox row may own one local attachment batch.
+        # Nullable for every legacy/text row; no existing row is reinterpreted.
+        if outbox_cols and "attachment_batch_id" not in outbox_cols:
+            self._conn.execute("ALTER TABLE outbox ADD COLUMN attachment_batch_id TEXT")
         creation_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(creation_jobs)")}
         if creation_cols and "client_ref" not in creation_cols:
             self._conn.execute("ALTER TABLE creation_jobs ADD COLUMN client_ref TEXT")
@@ -2206,6 +2212,10 @@ class Database:
                 "CREATE UNIQUE INDEX IF NOT EXISTS ux_outbox_review_delivery_key "
                 "ON outbox(review_delivery_key) WHERE review_delivery_key IS NOT NULL"
             )
+            self._conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ux_outbox_attachment_batch "
+                "ON outbox(attachment_batch_id) WHERE attachment_batch_id IS NOT NULL"
+            )
 
         # Membership/evidence snapshots are immutable once written. The cycle
         # snapshot must not be silently rewritten after execution starts.
@@ -2314,6 +2324,27 @@ class Database:
                            ELSE terminal_reason END,
                        updated_at = NEW.updated_at
                  WHERE id = NEW.review_id;
+            END;
+            """
+        )
+        # Outbox remains the single delivery mechanism. This trigger mirrors its
+        # authoritative status into the attachment batch; it never sends anything.
+        self._conn.executescript(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_outbox_attachment_update
+            AFTER UPDATE OF status ON outbox
+            WHEN NEW.attachment_batch_id IS NOT NULL
+            BEGIN
+                UPDATE attachment_batches
+                   SET status = CASE NEW.status
+                           WHEN 'sent' THEN 'delivered'
+                           WHEN 'unknown' THEN 'uncertain'
+                           WHEN 'failed' THEN 'failed'
+                           WHEN 'discarded' THEN 'failed'
+                           ELSE 'dispatching' END,
+                       updated_at = NEW.updated_at
+                 WHERE batch_id = NEW.attachment_batch_id
+                   AND status IN ('dispatching','uncertain');
             END;
             """
         )
@@ -5383,6 +5414,7 @@ class Database:
         expected_routing: tuple[int, str] | None = None,
         consume_expired: bool = False,
         block_on_attachment_state: int | None = None,
+        attachment_batch_id: str | None = None,
     ) -> int:
         """تجميع (NEW-04): سجل 'pending' واحد يمثّل دفعة البرومت المعلّقة.
 
@@ -5457,12 +5489,97 @@ class Database:
                     message_id=telegram_message_id,
                     target_conversation_ids={conversation_id},
                 )
+                own_batch = (
+                    attachment_batch_id is not None
+                    and routing.state is AttachmentRoutingState.LIVE
+                    and len(routing.live_batches) == 1
+                    and routing.live_batches[0].batch_id == attachment_batch_id
+                ) or (
+                    attachment_batch_id is not None
+                    and routing.state is AttachmentRoutingState.UNRESOLVED
+                    and any(
+                        batch.batch_id == attachment_batch_id
+                        for batch in routing.unresolved_batches
+                    )
+                )
                 if routing.state not in (
                     AttachmentRoutingState.NONE,
                     AttachmentRoutingState.CANCELLED,
-                ):
+                ) and not own_batch:
                     conn.rollback()
                     raise AttachmentStateChangedAtAcceptance(routing.state)
+            if attachment_batch_id is not None:
+                # One outbox row owns one batch. Validate ownership, exact
+                # conversation, a live pending batch, and fully stored items before
+                # moving the batch to `dispatching` in this same transaction.
+                if (
+                    block_on_attachment_state is None
+                    or not isinstance(attachment_batch_id, str)
+                    or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", attachment_batch_id)
+                ):
+                    conn.rollback()
+                    return 0
+                batch_row = conn.execute(
+                    "SELECT * FROM attachment_batches WHERE batch_id=?",
+                    (attachment_batch_id,),
+                ).fetchone()
+                if batch_row is None:
+                    conn.rollback()
+                    return 0
+                batch = self._row_to_attachment_batch(batch_row)
+                now_dt = _parse_iso(now)
+                deadline = _attachment_batch_deadline(batch.t0)
+                if (
+                    batch.telegram_id != int(block_on_attachment_state)
+                    or batch.conversation_id != conversation_id
+                    or batch.status
+                    not in (ATTACHMENT_BATCH_PENDING, ATTACHMENT_BATCH_INTENT_RECORDED)
+                    or now_dt is None
+                    or deadline is None
+                    or now_dt >= deadline
+                ):
+                    conn.rollback()
+                    return 0
+                existing = conn.execute(
+                    "SELECT id FROM outbox WHERE attachment_batch_id=?",
+                    (attachment_batch_id,),
+                ).fetchone()
+                if existing is not None:
+                    conn.rollback()
+                    return 0
+                items = conn.execute(
+                    "SELECT status, size_bytes, staging_token FROM attachment_items "
+                    "WHERE batch_id=?",
+                    (attachment_batch_id,),
+                ).fetchall()
+                if not items or any(
+                    item["status"] != ATTACHMENT_ITEM_STORED
+                    or isinstance(item["size_bytes"], bool)
+                    or not isinstance(item["size_bytes"], int)
+                    or item["size_bytes"] <= 0
+                    or not isinstance(item["staging_token"], str)
+                    or not item["staging_token"]
+                    for item in items
+                ):
+                    conn.rollback()
+                    return 0
+                cur = conn.execute(
+                    "UPDATE attachment_batches SET status=?, updated_at=? "
+                    "WHERE batch_id=? AND telegram_id=? AND conversation_id=? "
+                    "AND status IN (?,?)",
+                    (
+                        ATTACHMENT_BATCH_DISPATCHING,
+                        now,
+                        attachment_batch_id,
+                        int(block_on_attachment_state),
+                        conversation_id,
+                        ATTACHMENT_BATCH_PENDING,
+                        ATTACHMENT_BATCH_INTENT_RECORDED,
+                    ),
+                )
+                if cur.rowcount != 1:
+                    conn.rollback()
+                    return 0
             if consume_awaiting is not None:
                 # P1: استهلاك حالة الانتظار (لمرة واحدة) ذرّيًا مع كتابة السجل الدائم.
                 tg_id, expected_kind = consume_awaiting
@@ -5536,7 +5653,8 @@ class Database:
             pending_rows = conn.execute(
                 "SELECT id, text, updated_at, client_ref, telegram_message_ids, "
                 "telegram_message_parts FROM outbox "
-                "WHERE conversation_id=? AND chat_id=? AND status=? ORDER BY id DESC",
+                "WHERE conversation_id=? AND chat_id=? AND status=? "
+                "AND attachment_batch_id IS NULL ORDER BY id DESC",
                 (conversation_id, chat_id, OUTBOX_PENDING),
             ).fetchall()
             row = None
@@ -5566,7 +5684,7 @@ class Database:
                         elapsed = now_dt - row_dt
                         if timedelta(0) <= elapsed <= effective_window:
                             row = latest
-            mergeable = row is not None
+            mergeable = row is not None and attachment_batch_id is None
             if mergeable:
                 # نطبع معرّف العملية على الصف لو كان فاضي، عشان إعادة إرسال نفس
                 # العملية تلاقيه وما تكرّرش.
@@ -5639,12 +5757,13 @@ class Database:
                 cur = conn.execute(
                     "INSERT INTO outbox"
                     "(conversation_id, chat_id, text, status, created_at, updated_at, client_ref,"
-                    " telegram_message_ids, telegram_message_parts) "
-                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    " telegram_message_ids, telegram_message_parts, attachment_batch_id) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         conversation_id, chat_id, text, OUTBOX_PENDING, now, now, client_ref,
                         _encode_telegram_message_ids(message_ids),
                         _encode_telegram_message_parts(parts),
+                        attachment_batch_id,
                     ),
                 )
                 out_id = int(cur.lastrowid)
@@ -6129,6 +6248,12 @@ class Database:
             review_report_id=(
                 int(row["review_report_id"])
                 if "review_report_id" in row.keys() and row["review_report_id"] is not None
+                else None
+            ),
+            attachment_batch_id=(
+                row["attachment_batch_id"]
+                if "attachment_batch_id" in row.keys()
+                and row["attachment_batch_id"] is not None
                 else None
             ),
         )

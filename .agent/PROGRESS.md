@@ -1,3 +1,121 @@
+# PROGRESS — OHB2-FILE-SENDING-RISK-ACCEPTED-IMPLEMENTATION (2026-12-11)
+
+## Stage 1 — Task intake and requirements contract
+| Field | Value |
+|---|---|
+| Task ID | `OHB2-FILE-SENDING-RISK-ACCEPTED-IMPLEMENTATION` |
+| Type | feature + integration (attachments → outbox → Agent Server) |
+| Requested by | owner (risk-accepted continuation) |
+| Objective | Deliver the accepted remote attachment path: safe local read, Agent Server discovery/upload, outbox ownership/trigger, caption and following-text dispatch, opt-in flag, and verified tests. |
+| In scope | `bot/agent_files.py`, `StagingStore.read`, `outbox.attachment_batch_id`, DB migration/trigger, handler caption/text path, config flag, docs, tests. |
+| Out of scope | PR/merge/push, production calls, dependency changes, host-suffix policy not requested in this task, owner acceptance, live E2E. |
+
+### Owner authorization
+| Action | Authorized? | Reference |
+|---|---|---|
+| Local edits | yes | current task |
+| Git commit / push | no | not requested |
+| PR / merge | no | not requested |
+| Remote CI | no | not requested |
+| Dependency install | no | not needed |
+| Publication / deploy | no | not requested |
+
+### Baseline Git state (captured before final verification)
+- Repo: `/workspace/project/OpenHandBot`; branch: `main`; HEAD: `38123d44d45558d34496a673f40acb98f9f01b1c`.
+- Tree: `92626d43b6bf3d9b127e0a2ae02edc92eb75b93d`; `HEAD@{0}`: `38123d44d45558d34496a673f40acb98f9f01b1c`.
+- Working tree: 10 modified + 2 untracked; `git diff --shortstat` = 10 files changed, 401 insertions(+), 23 deletions(-).
+- No pre-existing user changes were reverted or staged.
+
+### Acceptance criteria
+| # | Criterion | Evidence class |
+|---|---|---|
+| 1 | Agent Server URL is discovered only from the target conversation metadata, HTTPS/public-FQDN validated; no Cloud `Authorization` header is sent; exact bytes and `file_size` are checked; redirects fail closed. | E3 |
+| 2 | Staging bytes are read only by opaque token, regular file, no symlink, exact size, under the 3 MiB bound. | E3 |
+| 3 | One outbox row owns one batch atomically; duplicate ownership is rejected; a DB trigger mirrors sent/unknown/failed to delivered/uncertain/failed. | E3 + E4 |
+| 4 | A stored caption or following text creates one outbox row whose persisted prompt contains the remote paths; the caption's already-processed update id is not reused. | E3 |
+| 5 | Disabled remote delivery fails closed with no upload and a user-visible failure. | E3 |
+| 6 | Full test suite, pyflakes, compile, bandit, pip-audit and `check_quality_gates.py` pass. | E1 + E3 + E4 |
+
+## Stage 2 — Design and impact map
+- Chosen approach: reuse the existing outbox as the only delivery mechanism. The batch CAS (`pending`/`intent_recorded` → `dispatching`) happens in the same `BEGIN IMMEDIATE` transaction that inserts the outbox row; the trigger is the only status mirror.
+- Rejected alternatives: separate sender process (violates one-owner architecture), direct Telegram→Agent Server send outside outbox (loses retry/idempotency), trusting Telegram-supplied URL (SSRF/origin risk).
+- Impact: `bot/db.py` (schema, migration, CAS, trigger, parsing), `bot/outbox.py` (pre-POST upload), `bot/handlers.py` (caption/text and path prompt), `bot/agent_files.py` (new isolated client), `bot/attachments.py` (bounded read), `bot/app.py`/`bot/config.py` (wiring/flag), docs/tests.
+- Risk tier: High for schema/outbox; Medium for handlers/config; Low for docs.
+
+## Stage 3 — Test-first implementation
+Added `tests/test_agent_files.py` covering discovery, URL validation, path sanitization, exact multipart upload, redirect/response rejection, timeout classification, staging read/symlink, atomic outbox ownership, trigger mirroring, owner mismatch, duplicate rejection, caption dedupe, following text, disabled flag, and permanent upload failure.
+
+## Stage 4 — Verification evidence
+| # | Criterion | Class | What ran | Result | Command/artefact |
+|---|---|---|---|---|---|
+| 1 | Agent discovery/upload | E3 | `python -m pytest -q tests/test_agent_files.py` | PASS | 45 passed |
+| 2 | Staging read | E3 | same focused file | PASS | `test_staging_store_read_checks_size_and_rejects_symlink` |
+| 3 | Outbox ownership/trigger | E3+E4 | focused + full suite | PASS | `test_outbox_owns_attachment_batch_and_trigger_mirrors_delivery`; full suite |
+| 4 | Caption/text paths | E3 | focused | PASS | `test_caption_dispatch_ignores_already_processed_attachment_update`, `test_send_prompt_appends_remote_paths_to_persisted_text`, `test_accompanying_text_dispatches_batch_when_remote_delivery_enabled` |
+| 5 | Disabled flag | E3 | focused | PASS | `test_post_claimed_fails_closed_when_remote_delivery_is_disabled` |
+| 6 | Static/full/gates | E1+E3+E4 | pyflakes, compileall, bandit, pip-audit, pytest, gates | PASS | see commands below |
+
+```text
+$ python -m pytest -q
+3218 passed, 60 subtests passed in 315.47s
+
+$ python -m pyflakes bot/ automation/ tools/ main.py tests/
+PYFLAKES_EXIT:0
+
+$ python -m compileall -q bot automation tools main.py
+COMPILE:0
+
+$ python -m bandit -q -r bot/agent_files.py bot/outbox.py bot/handlers.py bot/db.py bot/attachments.py bot/app.py bot/config.py -lll -s B613
+BANDIT_EXIT:0
+
+$ python -m pip_audit -r requirements-dev.txt
+No known vulnerabilities found
+
+$ python3 tools/check_quality_gates.py
+quality gates: OK
+GATES_EXIT:0
+
+$ git diff --check
+DIFFCHECK:0
+```
+
+## Stage 5 — Code quality / self-review
+- Removed no working checks; no dependency changes; no debug output; no secrets.
+- One pre-existing brittle test was corrected: `tests/test_callback_refs.py` now checks the log **message** for user id `42`, not `caplog.text` (which includes the line number `8342`).
+- No independent review was performed. Self-review is E0/E1 quality control only.
+
+## Stage 6 — Delivery gate
+- Status: **DONE (implementation)** at the declared E3/E4 classes.
+- `E5` CI: `UNVERIFIED` (not run; not authorized).
+- `E6` independent review: `INDEPENDENT_REVIEW_BLOCKED` (no separate reviewer identity).
+- `E7` owner acceptance: `UNVERIFIED` (not granted in this task).
+- `E8` publication/live Agent Server E2E: `UNVERIFIED` (no production call authorized).
+- Residual risk: the Agent Server session key is full-privilege and lives in memory; origin is accepted API metadata, not a configured host-suffix allowlist (B2 not implemented in this task). No live upload was attempted.
+
+## Changed-file manifest
+| Path | Change |
+|---|---|
+| `bot/agent_files.py` | New isolated Agent Server discovery/validation/upload client. |
+| `tests/test_agent_files.py` | New focused tests. |
+| `bot/attachments.py` | `StagingStore.read` bounded, no-symlink reader. |
+| `bot/db.py` | `outbox.attachment_batch_id`, migration/index/trigger, atomic batch CAS, routing exception. |
+| `bot/outbox.py` | Batch upload before send; worker/store/flag wiring. |
+| `bot/handlers.py` | Caption dispatch, following-text dispatch, path prompt, update-id dedupe fix, bool returns. |
+| `bot/app.py` | Shared `StagingStore` and worker wiring. |
+| `bot/config.py` | `attachment_remote_delivery_enabled` opt-in flag. |
+| `.env.example` | `ATTACHMENT_REMOTE_DELIVERY_ENABLED=0`. |
+| `README.md`, `docs/OPERATIONS_RUNBOOK.md` | Config/status documentation. |
+| `tests/test_callback_refs.py` | Log-message assertion fix (line-number collision). |
+
+## Final Git state
+- Branch `main`; HEAD `38123d44d45558d34496a673f40acb98f9f01b1c`; working tree contains the task-owned diff only.
+- No commit, push, PR, merge, release or deploy.
+
+## Next step
+- Owner review/acceptance, then run one authorized live Termux/Agent Server upload and CI on an `agent/*` branch.
+
+---
+
 # PROGRESS — OHB2-FILE-SENDING-P0 (2026-12-13)
 
 ## Status

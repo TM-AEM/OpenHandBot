@@ -28,6 +28,7 @@ from telegram.error import (
 )
 from telegram.ext import ApplicationHandlerStop, ContextTypes
 
+from . import agent_files
 from . import callback_refs
 from . import keyboards as kb
 from . import outbox
@@ -2446,6 +2447,11 @@ def _attachment_file_id(message) -> str | None:
     return None
 
 
+def _attachment_remote_delivery_enabled(context: ContextTypes.DEFAULT_TYPE) -> bool:
+    cfg = context.bot_data.get("config")
+    return bool(getattr(cfg, "attachment_remote_delivery_enabled", False))
+
+
 def _attachment_service(context: ContextTypes.DEFAULT_TYPE):
     from .attachments import (
         MAX_ITEMS_PER_BATCH,
@@ -2775,6 +2781,28 @@ async def handle_attachment(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         record_update_failure(update, context, exc)
         raise
 
+    # A caption on a single stored document can be dispatched immediately. Albums
+    # deliberately wait for the following text so all items share one batch.
+    caption = getattr(message, "caption", None)
+    if (
+        result.outcome is AcceptOutcome.STORED
+        and result.batch_id
+        and isinstance(caption, str)
+        and caption.strip()
+        and not getattr(message, "media_group_id", None)
+        and _attachment_remote_delivery_enabled(context)
+    ):
+        caption_validation = validate_accompanying_text(caption)
+        if caption_validation.eligible:
+            if await _send_prompt(
+                update,
+                context,
+                conversation_id,
+                caption_validation.normalized,
+                attachment_batch_id=result.batch_id,
+            ):
+                return
+
     # اختيار الرسالة حسب النتيجة. الرد **بعد** النية الدائمة (row-first).
     stage_value = result.stage.value if result.stage is not None else None
     if result.outcome is AcceptOutcome.STORED:
@@ -3038,6 +3066,21 @@ async def _handle_accompanying_text(
         await _reject_accompanying_text(
             update, context, ATTACHMENT_TEXT_AMBIGUOUS_TEXT,
             reason=f"text_{validation.eligibility.value}",
+        )
+        return True
+
+    if _attachment_remote_delivery_enabled(context):
+        consume = None
+        pending_cid, pending_kind = db.get_awaiting(telegram_id)
+        if pending_cid == batch.conversation_id and pending_kind in ("reply", "route"):
+            consume = (telegram_id, pending_kind)
+        await _send_prompt(
+            update,
+            context,
+            batch.conversation_id,
+            validation.normalized,
+            consume_awaiting=consume,
+            attachment_batch_id=batch.batch_id,
         )
         return True
 
@@ -3349,7 +3392,8 @@ async def _send_prompt(
     *,
     routing_target_required: bool = False,
     consume_expired: bool = False,
-) -> None:
+    attachment_batch_id: str | None = None,
+) -> bool:
     """يسجّل البرومت في الصندوق (بثبات) قبل أي إرسال.
 
     F-02: the immediate reply is an acceptance/queue acknowledgement, not a delivery
@@ -3358,18 +3402,19 @@ async def _send_prompt(
     if not text.strip():
         # نص فاضي/مسافات ⇒ مفيش نية دائمة ⇒ تجاهل صريح (مفيش إعادة معالجة لاحقة).
         mark_explicitly_ignored(update, context)
-        return
+        return False
     db = context.bot_data["db"]
     chat_id = update.effective_chat.id
     # OHB2-DEF001: فحص **عند الإرسال** على المحادثة الفعلية المستلمة للنصّ (مش المجموعة
     # الأوسع اللي استخدمها التصنيف المبكّر) ⇒ نيّة غير محسومة لنفس المحادثة ما تتجاوزش
     # لو الهدف اتغيّر بين التصنيف والإرسال. أي عطل قاعدة ⇒ فشل مسجَّل غير مؤهّل (fail-closed).
     try:
-        target_blocked = bool(
-            db.blocking_unresolved_attachment_batches(
-                update.effective_user.id, {conversation_id}
-            )
+        blocked = db.blocking_unresolved_attachment_batches(
+            update.effective_user.id, {conversation_id}
         )
+        if attachment_batch_id is not None:
+            blocked = [batch for batch in blocked if batch.batch_id != attachment_batch_id]
+        target_blocked = bool(blocked)
     except Exception as exc:  # noqa: BLE001 — تعذّر الفحص ⇒ لا إرسال، فشل مسجَّل
         record_update_failure(update, context, exc)
         raise
@@ -3378,7 +3423,7 @@ async def _send_prompt(
             update, context, ATTACHMENT_TEXT_UNRESOLVED_TEXT,
             reason="unresolved_batch_target",
         )
-        return
+        return False
     # F-1: الشات المتشاهد ممنوع من أي تفاعل — نرفض **قبل** تسجيل أي برومت. مسار البوت
     # ده بينادي `reengage=True` (من غير client_ref)، واللي طبقة القاعدة بتعتبره إعادة
     # تفاعل صريح (بيشيل الشاهد). فلو الشات اتحذف محليًا بعد ما التوجيه اتفتح (سباق)،
@@ -3401,7 +3446,30 @@ async def _send_prompt(
             "الشات ده اتحذف — مش ممكن نبعت له رسايل. افتح شات تاني."
         )
         mark_explicitly_ignored(update, context)
-        return
+        return False
+    if attachment_batch_id is not None:
+        try:
+            attachments = db.list_attachment_items(attachment_batch_id)
+            if not attachments:
+                raise ValueError("empty attachment batch")
+            lines = [text.rstrip(), "", "Attached files (uploaded to the sandbox):"]
+            for index, attachment in enumerate(attachments, 1):
+                lines.append(
+                    "- "
+                    + agent_files.build_remote_path(
+                        conversation_id,
+                        attachment_batch_id,
+                        index,
+                        attachment.display_name,
+                    )
+                )
+            text = "\n".join(lines)
+        except Exception as exc:  # noqa: BLE001 — local metadata/path failure is fail-closed
+            record_update_failure(update, context, exc)
+            await update.message.reply_text(
+                "تعذّر تجهيز المرفقات للإرسال. جرّب تاني أو ألغِ الدفعة."
+            )
+            return False
     # نسجّل 'pending' قبل ما نبدأ أي إرسال، عشان البرومت مايضيعش لو العملية اتقطعت.
     # NEW-04: الرسائل المتتالية داخل نافذة 3 ثوانٍ تتجمّع في نفس سجل الصندوق؛
     # الردّ الصريح يظل دليلًا أقوى ويعمل حتى خارج النافذة.
@@ -3416,15 +3484,26 @@ async def _send_prompt(
     )
     message = getattr(update, "message", None)
     reply_to = getattr(message, "reply_to_message", None)
+    caption = getattr(message, "caption", None)
+    # The attachment update itself is already marked processed by the group=-1
+    # dedupe gate. Passing its update_id here would make acceptance a no-op.
+    outbox_update_id = (
+        None
+        if attachment_batch_id is not None
+        and isinstance(caption, str)
+        and caption.strip()
+        else _update_id(update)
+    )
     try:
         out_id = db.add_or_group_outbox(
             conversation_id, chat_id, text, outbox.now_iso(), reengage=True,
-            update_id=_update_id(update), consume_awaiting=consume_awaiting,
+            update_id=outbox_update_id, consume_awaiting=consume_awaiting,
             telegram_message_id=getattr(message, "message_id", None),
             reply_to_message_id=getattr(reply_to, "message_id", None),
             expected_routing=expected_routing,
             consume_expired=consume_expired,
             block_on_attachment_state=update.effective_user.id,
+            attachment_batch_id=attachment_batch_id,
         )
     except AttachmentStateChangedAtAcceptance:
         # OHB2-DEF001-POST-AUDIT (F-5): an attachment batch became blocking in the target
@@ -3434,7 +3513,7 @@ async def _send_prompt(
             update, context, ATTACHMENT_TEXT_UNRESOLVED_TEXT,
             reason="attachment_state_changed_at_acceptance",
         )
-        return
+        return False
     if out_id == 0:
         # OHB2-WP-03 (DEF-003): `out_id == 0` may mean a duplicate update, an expired/
         # consumed one-shot state, a deleted target, or (F-07) a routing target that
@@ -3462,7 +3541,11 @@ async def _send_prompt(
             await update.message.reply_text(
                 "تغيّر الشات المختار قبل حفظ رسالتك. ابعتها تاني للشات الجديد."
             )
-        return
+        elif attachment_batch_id is not None and not already_recorded:
+            await update.message.reply_text(
+                "تعذّر تجهيز المرفقات للإرسال. جرّب تاني أو ألغِ الدفعة."
+            )
+        return False
     # TASK 55 (C): ترتيب القايمة بيتغيّر بعد البرومت ⇒ نبطّل كاش القايمة.
     context.bot_data.pop("list_cache", None)
     # F-02: this says "saved/queued", not "delivered". The later `اتبعت ✅` notice is
@@ -3483,6 +3566,7 @@ async def _send_prompt(
     if worker is not None:
         # worker واحد مالك؛ بنوقّظه بدل ما نعمل task جديد لكل برومت.
         worker.wake()
+    return True
 
 
 # OHB2-F06/D4 — DEPRECATED / TEST-ONLY: مش نقطة دخول وقت تشغيل.

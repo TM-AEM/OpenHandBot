@@ -53,6 +53,7 @@ python -m pytest -q
 | `NOTIFIER_INTERVAL` | لا | `25` | رقم صحيح بين **5** و**3600** ثانية |
 | `DB_PATH` | لا | `bot_state.sqlite3` | مسار ملف SQLite (انظر §4) |
 | `ATTACHMENT_DOCUMENT_INTAKE_ENABLED` | لا | `0` | `1`/`0` (مفتاح تخزين المستندات؛ `1` تفعيل صريح لمسار التخزين المحلي — راجع `OD-03`) |
+| `ATTACHMENT_REMOTE_DELIVERY_ENABLED` | لا | `0` | `1`/`0` (مفتاح رفع المرفقات إلى Agent Server؛ `1` تفعيل صريح بعد قبول المالك للمخاطرة — راجع `openhandbot-file-sending-spec.md`) |
 
 ملاحظات:
 

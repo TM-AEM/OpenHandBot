@@ -577,6 +577,54 @@ class StagingStore:
     def max_bytes(self) -> int:
         return self._max_bytes
 
+    def read(self, token: str, expected_size: int) -> bytes:
+        """Read one stored attachment by opaque token, with strict bounds.
+
+        The token is a single safe path component, the file is opened with
+        ``O_NOFOLLOW``, must be a regular file inside the staging root, and its
+        exact size must match the DB row. Any mismatch fails closed.
+        """
+        if (
+            not isinstance(token, str)
+            or "/" in token
+            or not files.is_safe_workspace_path(token)
+        ):
+            raise StagingError("مرجع ملف المرفق غير آمن")
+        if (
+            isinstance(expected_size, bool)
+            or not isinstance(expected_size, int)
+            or expected_size <= 0
+            or expected_size > self._max_bytes
+        ):
+            raise StagingError("حجم ملف المرفق غير صالح")
+        path = self._root / token
+        if not _is_within(self._root, path):
+            raise StagingError("مسار ملف المرفق خارج الـ staging")
+
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(str(path), flags)
+        except OSError as exc:
+            raise StagingError("تعذّر فتح ملف المرفق") from exc
+        try:
+            st = os.fstat(fd)
+            if not _stat.S_ISREG(st.st_mode) or st.st_size != expected_size:
+                raise StagingError("ملف المرفق غير مطابق للحجم المسجّل")
+            chunks: list[bytes] = []
+            remaining = expected_size
+            while remaining:
+                chunk = os.read(fd, min(65536, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            data = b"".join(chunks)
+            if len(data) != expected_size:
+                raise StagingError("قراءة ملف المرفق غير مكتملة")
+            return data
+        finally:
+            os.close(fd)
+
     @property
     def max_items_per_batch(self) -> int | None:
         return self._max_items_per_batch

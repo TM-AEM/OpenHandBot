@@ -81,6 +81,7 @@ python main.py
 | `LOG_LEVEL` | اختياري، واحد من `DEBUG`/`INFO`/`WARNING`/`ERROR`/`CRITICAL`، الافتراضي `INFO` |
 | `DB_PATH` | اختياري، مسار قاعدة SQLite، الافتراضي `bot_state.sqlite3` |
 | `ATTACHMENT_DOCUMENT_INTAKE_ENABLED` | اختياري، `0` (افتراضي) لإيقاف تخزين مستندات تيليجرام؛ `1` للتفعيل الصريح لمسار التخزين المحلي (`MT-2`) بعد مراجعة `docs/OPERATIONS_RUNBOOK.md` §3 و`OD-03` |
+| `ATTACHMENT_REMOTE_DELIVERY_ENABLED` | اختياري، `0` (افتراضي) لإيقاف رفع المرفقات إلى Agent Server؛ `1` يفعّل الرفع البعيد بعد قبول المالك للمخاطرة الموثّقة في `openhandbot-file-sending-spec.md` |
 
 ## الاختبار
 
@@ -169,10 +170,10 @@ TELEGRAM-PROMPT-DISPATCH): كل `update_id` بيعدّي حاجز الإدخال
 
 ## حالة P0 (رفع/تسليم المرفقات البعيد)
 
-> **تحديث 2026-12-13 — `OHB2-FILE-SENDING-P0`:** الحالة الحالية **`PHASE_0_PENDING`**. المالك
-> أصرّح بتنفيذ **B1–B3** لهذه الخطة فقط على فرع `agent/send-files`، مع بقاء المجموعة C والإصدار
-> غير مُصرَّح بهما. **الرفع البعيد لم يُنفَّذ بعد**، و`ATTACHMENT_REMOTE_DELIVERY_ENABLED=0`.
-> المرحلة 0 (تجربة Termux حقيقية واحدة) مطلوبة قبل أي كود. السجلات أدناه محفوظة تاريخيًّا.
+> **تحديث 2026-12-15 — `OHB2-FILE-SENDING-RISK-ACCEPTED`:** الرفع البعيد **منفَّذ خلف
+> `ATTACHMENT_REMOTE_DELIVERY_ENABLED=1`** بعد قبول المالك للمخاطرة الموثّقة (المفتاح كامل
+> الصلاحية داخل ذاكرة البوت، والوجهة من بيانات الـ sandbox الرسمية أو `conversation_url` فقط). القيمة الافتراضية `0`
+> تعني رفضًا مغلقًا بلا رفع. السجلات أدناه محفوظة تاريخيًّا.
 > تعليمات التنفيذ: [docs/spikes/TERMUX-FILE-UPLOAD-SPIKE.md](docs/spikes/TERMUX-FILE-UPLOAD-SPIKE.md).
 
 **الوضع التاريخي قبل 2026-12-13 (محفوظ):**

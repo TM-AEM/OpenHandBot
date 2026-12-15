@@ -23,6 +23,9 @@ class Config:
     # مفيش get_file/تنزيل/صف/ملف/نداء OpenHands/سجل outbox، مع رسالة صادقة. ما بيعطّلش
     # النصوص/الأزرار ولا مسار رفض الوسائط غير المدعومة (اللي يفضل شغّالًا).
     attachment_document_intake_enabled: bool = False
+    # Owner-authorized remote upload. Off by default; requires the explicit
+    # environment switch and the existing local document intake.
+    attachment_remote_delivery_enabled: bool = False
 
     @property
     def secrets(self) -> tuple[str, ...]:
@@ -190,6 +193,9 @@ def load_config(env: dict | None = None) -> Config:
     attachment_document_intake_enabled = _parse_bool(
         env, "ATTACHMENT_DOCUMENT_INTAKE_ENABLED", False
     )
+    attachment_remote_delivery_enabled = _parse_bool(
+        env, "ATTACHMENT_REMOTE_DELIVERY_ENABLED", False
+    )
 
     return Config(
         telegram_bot_token=token,
@@ -201,4 +207,5 @@ def load_config(env: dict | None = None) -> Config:
         notifier_interval=interval,
         db_path=db_path,
         attachment_document_intake_enabled=attachment_document_intake_enabled,
+        attachment_remote_delivery_enabled=attachment_remote_delivery_enabled,
     )

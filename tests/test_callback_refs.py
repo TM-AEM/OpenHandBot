@@ -266,7 +266,8 @@ def test_capacity_warning_contract_is_bounded_and_sanitised(tmp_path, monkeypatc
         assert "live=1" in text and "max=1" in text and "scope=status" in text
         assert token not in text
         assert CID not in text
-        assert str(42) not in text
+        messages = "\n".join(r.getMessage() for r in capacity_logs)
+        assert str(42) not in messages
     finally:
         db.close()
 

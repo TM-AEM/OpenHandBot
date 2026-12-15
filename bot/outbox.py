@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 
 from telegram.error import TelegramError
 
+from . import agent_files
 from . import db as db_module
 from .db import (
     CREATION_CLAIMED,
@@ -655,7 +656,52 @@ async def _retry_pre_cas(db, bot, item, reason: str, notice: str | None) -> None
         await safe_send(bot, item.chat_id, notice)
 
 
-async def _post_claimed(client, db, bot, item, *, on_sent=None) -> None:
+async def _upload_attachment_batch(db, store, item, conv: dict) -> None:
+    """Upload every stored file of one dispatching batch, in stable order."""
+    batch = db.get_attachment_batch(item.attachment_batch_id, telegram_id=item.chat_id)
+    if batch is None or batch.conversation_id != item.conversation_id:
+        raise agent_files.AgentUploadError("دفعة المرفقات غير مرتبطة بالمحادثة.", transient=False)
+    if batch.status != db_module.ATTACHMENT_BATCH_DISPATCHING:
+        raise agent_files.AgentUploadError("دفعة المرفقات ليست جاهزة للإرسال.", transient=False)
+    items = db.list_attachment_items(batch.batch_id)
+    if not items:
+        raise agent_files.AgentUploadError("دفعة المرفقات لا تحتوي ملفات.", transient=False)
+
+    access = agent_files.discover_agent_access(conv, item.conversation_id)
+    for index, attachment in enumerate(items, 1):
+        if (
+            attachment.status != db_module.ATTACHMENT_ITEM_STORED
+            or not isinstance(attachment.staging_token, str)
+            or not attachment.staging_token
+            or isinstance(attachment.size_bytes, bool)
+            or not isinstance(attachment.size_bytes, int)
+            or attachment.size_bytes <= 0
+            or attachment.size_bytes > agent_files.MAX_REMOTE_FILE_BYTES
+        ):
+            raise agent_files.AgentUploadError("ملف مرفق غير مكتمل أو غير صالح.", transient=False)
+        try:
+            data = store.read(attachment.staging_token, attachment.size_bytes)
+        except Exception as exc:  # noqa: BLE001 — staging failure is a safe local rejection
+            raise agent_files.AgentUploadError("تعذّر قراءة ملف المرفق.", transient=False) from exc
+        remote_path = agent_files.build_remote_path(
+            item.conversation_id,
+            batch.batch_id,
+            index,
+            attachment.display_name,
+        )
+        await agent_files.upload_file(access, remote_path, data)
+
+
+async def _post_claimed(
+    client,
+    db,
+    bot,
+    item,
+    *,
+    on_sent=None,
+    attachment_store=None,
+    remote_delivery_enabled: bool = False,
+) -> None:
     """يحاول الـ POST لعنصر محجوز (claimed) ولسه الإرسال مابدأش.
 
     at-most-once: بنسجّل 'sending' بـ **CAS ذرّي** (`claimed`⇒`sending`) فوراً قبل الـ POST
@@ -758,6 +804,49 @@ async def _post_claimed(client, db, bot, item, *, on_sent=None) -> None:
         if status != "RUNNING":
             await _retry_pre_cas(db, bot, item, "sandbox غير جاهز", _SANDBOX_NOT_READY_NOTICE)
             return
+
+        if item.attachment_batch_id:
+            if not remote_delivery_enabled or attachment_store is None:
+                db.set_outbox_status_if_in(
+                    outbox_id, OUTBOX_FAILED, now_iso(), {OUTBOX_CLAIMED},
+                    "attachment_remote_delivery_disabled",
+                )
+                if not _tombstoned(db, conversation_id):
+                    await safe_send(
+                        bot, chat_id, "تعذّر إرسال المرفقات: الإرسال البعيد غير مفعّل."
+                    )
+                return
+            try:
+                # Re-read after resume so the sandbox's current exposed URLs are used.
+                conv = await get_conversation(client, conversation_id)
+                if not conv:
+                    raise agent_files.AgentAccessError("Sandbox metadata is missing")
+                await _upload_attachment_batch(db, attachment_store, item, conv)
+            except agent_files.AgentUploadError as exc:
+                if exc.transient:
+                    await _retry_pre_cas(
+                        db, bot, item, "فشل رفع المرفقات مؤقتًا",
+                        "تعذّر رفع المرفقات مؤقتًا؛ هيتعاد المحاولة.",
+                    )
+                else:
+                    db.set_outbox_status_if_in(
+                        outbox_id, OUTBOX_FAILED, now_iso(), {OUTBOX_CLAIMED},
+                        "attachment_upload_failed",
+                    )
+                    if not _tombstoned(db, conversation_id):
+                        await safe_send(bot, chat_id, f"تعذّر إرسال المرفقات: {exc}")
+                return
+            except agent_files.AgentAccessError:
+                db.set_outbox_status_if_in(
+                    outbox_id, OUTBOX_FAILED, now_iso(), {OUTBOX_CLAIMED},
+                    "attachment_endpoint_invalid",
+                )
+                if not _tombstoned(db, conversation_id):
+                    await safe_send(
+                        bot, chat_id,
+                        "تعذّر إرسال المرفقات: بيانات Agent Server غير صالحة.",
+                    )
+                return
 
         # الإرسال هيبدأ حالاً: CAS 'claimed'⇒'sending' بثبات قبل الـ POST مباشرة (الـ commit
         # جوّه set_outbox_status_if_in). ده آخر حد آمن: بعده النتيجة غامضة. لو الـ CAS
@@ -1044,9 +1133,15 @@ class OutboxWorker(_BaseWorker):
         max_idle: float = 30.0,
         *,
         on_sent=None,
+        attachment_store=None,
+        attachment_remote_delivery_enabled: bool = False,
     ) -> None:
         super().__init__(client, db, bot, poll_interval=poll_interval, max_idle=max_idle)
         self._on_sent = on_sent
+        self._attachment_store = attachment_store
+        self._attachment_remote_delivery_enabled = bool(
+            attachment_remote_delivery_enabled
+        )
 
     def _claim(self):
         # قراءة ساعة واحدة: نفس اللحظة بتحدّد حدّ النضج ووقت الحجز، فمفيش عدم اتّساق
@@ -1061,6 +1156,8 @@ class OutboxWorker(_BaseWorker):
             self._bot,
             item,
             on_sent=self._on_sent,
+            attachment_store=self._attachment_store,
+            remote_delivery_enabled=self._attachment_remote_delivery_enabled,
         )
 
     def _is_retry_pending(self, item) -> bool:

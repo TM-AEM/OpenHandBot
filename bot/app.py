@@ -14,6 +14,7 @@ from telegram.ext import (
 )
 
 from . import features, handlers
+from .attachments import MAX_ITEMS_PER_BATCH, MAX_STAGING_TOTAL_BYTES, StagingStore
 from .config import Config
 from .db import Database
 from . import deletion
@@ -110,6 +111,13 @@ def build_application(config: Config) -> Application:
     )
     client = OpenHandsClient(config.openhands_base_url, config.openhands_api_key)
     db = Database(config.db_path)
+    # One store owns the staging files; the handlers and outbox worker share it.
+    attachment_store = StagingStore(
+        db,
+        config.db_path,
+        max_items_per_batch=MAX_ITEMS_PER_BATCH,
+        max_total_bytes=MAX_STAGING_TOTAL_BYTES,
+    )
     # OHB2-F01-L2/D6: تحذير تشغيلي بعد ما الحدّ المحفوظ بقى متاح — عدد الصفوف القديمة
     # بلا نتيجة اللي لسه محتاجة قرار مشغّل. رقم بس: مفيش محتوى رسائل ولا معرّفات مستخدمين.
     db.log_legacy_null_summary()
@@ -137,6 +145,7 @@ def build_application(config: Config) -> Application:
     app.bot_data["config"] = config
     app.bot_data["client"] = client
     app.bot_data["db"] = db
+    app.bot_data["attachment_store"] = attachment_store
     app.bot_data["identity_cache"] = (client, identity)
     app.bot_data["file_browser_cache"] = browser_cache
     app.bot_data["exchange_cache"] = exchange_cache
@@ -320,6 +329,10 @@ def build_application(config: Config) -> Application:
             outbox_worker = OutboxWorker(
                 client, db, application.bot,
                 on_sent=on_prompt_sent,
+                attachment_store=attachment_store,
+                attachment_remote_delivery_enabled=(
+                    config.attachment_remote_delivery_enabled
+                ),
             )
             application.bot_data["outbox_worker"] = outbox_worker
             outbox_worker.start()
