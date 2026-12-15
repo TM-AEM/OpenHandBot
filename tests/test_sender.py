@@ -72,9 +72,13 @@ def test_send_long_uses_html_parse_mode():
     assert all(mode == ParseMode.HTML for _, mode in bot.messages)
 
 
-# TASK: the manual-copy sender is retired with its button.
-def test_send_copyable_removed():
+# TASK: the manual-copy and txt-file senders are retired with their buttons.
+def test_removed_senders_and_constants_are_absent():
     import bot.sender
 
     assert not hasattr(bot.sender, "send_copyable")
     assert not hasattr(bot.sender, "COPY_PART_LIMIT")
+    assert not hasattr(bot.sender, "send_text_document")
+    assert not hasattr(bot.sender, "TXT_FILENAME")
+    assert not hasattr(bot.sender, "TELEGRAM_DOCUMENT_MAX_BYTES")
+    assert not hasattr(bot.sender, "TextDocumentTooLargeError")

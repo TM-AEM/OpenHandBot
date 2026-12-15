@@ -58,7 +58,7 @@ def test_review_callback_is_not_registered(tmp_path):
     assert not hasattr(__import__("bot.handlers", fromlist=["review_action"]), "review_action")
 
 
-def test_copy_callback_is_not_registered_and_full_still_is(tmp_path):
+def test_removed_callbacks_are_not_registered_and_full_still_is(tmp_path):
     app = build_application(make_config(tmp_path))
     patterns = [
         h.pattern.pattern
@@ -67,12 +67,15 @@ def test_copy_callback_is_not_registered_and_full_still_is(tmp_path):
         if isinstance(h, CallbackQueryHandler) and h.pattern
     ]
     assert "^copy:" not in patterns
+    assert "^txt:" not in patterns
     assert "^full:" in patterns
-    assert not hasattr(__import__("bot.handlers", fromlist=["copy_reply"]), "copy_reply")
+    handlers_module = __import__("bot.handlers", fromlist=["copy_reply"])
+    assert not hasattr(handlers_module, "copy_reply")
+    assert not hasattr(handlers_module, "send_reply_txt")
     full = [p for p in patterns if p == "^full:"]
     for data in ("full:abc",):
         assert any(re.match(p, data) for p in full)
-    for other in ("copy:abc", "files:abc:0", "file:abc:0:0", "open:abc"):
+    for other in ("copy:abc", "txt:abc", "files:abc:0", "file:abc:0:0", "open:abc"):
         assert not any(re.match(p, other) for p in full)
 
 

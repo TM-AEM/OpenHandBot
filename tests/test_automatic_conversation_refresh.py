@@ -511,7 +511,7 @@ def test_view_fingerprint_ignores_rotating_callback_refs():
     assert view_fingerprint("نفس النص", first) == view_fingerprint("نفس النص", second)
 
 
-def test_view_fingerprint_ignores_rotating_full_and_txt_refs():
+def test_view_fingerprint_ignores_rotating_full_refs():
     first = kb.conversation_actions(
         CID, has_reply=True, reply_cut=True, refs=lambda scope: "refaaaaaaaaa"
     )
@@ -522,7 +522,7 @@ def test_view_fingerprint_ignores_rotating_full_and_txt_refs():
 
 
 def test_refresh_issues_refs_for_rendered_keyboard(tmp_path):
-    client = FakeClient(exchange=("برومت", "رد"))
+    client = FakeClient(exchange=("برومت", "رد" * 900))
     bot = FakeBot()
     db, service = make_service(tmp_path, client=client, bot=bot)
     target = record(service)
@@ -532,7 +532,7 @@ def test_refresh_issues_refs_for_rendered_keyboard(tmp_path):
     assert db.count_callback_refs() == 1
     markup = bot.edits[-1]["reply_markup"]
     callbacks = [b.callback_data for row in markup.inline_keyboard for b in row]
-    for family in ("txt",):
+    for family in ("full",):
         cb = next(c for c in callbacks if c.startswith(f"{family}:"))
         assert cb != f"{family}:{CID}"
         assert len(cb.encode()) <= 64
@@ -547,17 +547,17 @@ def test_refresh_issues_full_ref_for_cut_reply(tmp_path):
 
     asyncio.run(service.refresh(target))
 
-    assert db.count_callback_refs() == 2
+    assert db.count_callback_refs() == 1
     markup = bot.edits[-1]["reply_markup"]
     callbacks = [b.callback_data for row in markup.inline_keyboard for b in row]
-    for family in ("full", "txt"):
+    for family in ("full",):
         cb = next(c for c in callbacks if c.startswith(f"{family}:"))
         assert cb != f"{family}:{CID}"
         assert len(cb.encode()) <= 64
         assert db.lookup_callback_ref(cb.split(":", 1)[1]) is not None
 
 
-REF_FAMILIES = ("full", "txt")
+REF_FAMILIES = ("full",)
 
 
 def _all_callback_prefixes(markup):
@@ -629,7 +629,7 @@ def _ref_families(markup):
 
 
 def test_unchanged_refresh_issues_no_new_refs(tmp_path):
-    client = FakeClient(exchange=("برومت", "رد"))
+    client = FakeClient(exchange=("برومت", "رد" * 900))
     bot = FakeBot()
     db, service = make_service(tmp_path, client=client, bot=bot)
     target = record(service)
@@ -656,14 +656,14 @@ def test_unchanged_cut_reply_refresh_keeps_full_and_ref_count(tmp_path):
 
     asyncio.run(service.refresh(target))
     first = _ref_callbacks(bot.edits[0]["reply_markup"])
-    assert len(first) == 2
+    assert len(first) == 1
     assert "full" in _ref_families(bot.edits[0]["reply_markup"])
 
     for _ in range(2):
         current = db.get_conversation_view(OWNER_ID, CID)
         asyncio.run(service.refresh(current))
 
-    assert db.count_callback_refs() == 2
+    assert db.count_callback_refs() == 1
     assert len(bot.edits) == 1
     assert _ref_callbacks(bot.edits[0]["reply_markup"]) == first
     assert "full" in _ref_families(bot.edits[0]["reply_markup"])
@@ -690,7 +690,7 @@ def test_unchanged_no_reply_refresh_keeps_no_status_refs(tmp_path):
 
 
 def test_changed_refresh_issues_and_delivers_fresh_refs(tmp_path):
-    client = FakeClient(exchange=("برومت", "رد"))
+    client = FakeClient(exchange=("برومت", "رد" * 900))
     bot = FakeBot()
     db, service = make_service(tmp_path, client=client, bot=bot)
     target = record(service)
@@ -699,7 +699,7 @@ def test_changed_refresh_issues_and_delivers_fresh_refs(tmp_path):
     first = set(_ref_callbacks(bot.edits[0]["reply_markup"]))
     assert len(first) == 1
 
-    client.exchange = ("برومت", "رد جديد")
+    client.exchange = ("برومت", "رد جديد" * 900)
     current = db.get_conversation_view(OWNER_ID, CID)
     asyncio.run(service.refresh(current))
 
@@ -717,7 +717,7 @@ def test_changed_refresh_issues_and_delivers_fresh_refs(tmp_path):
 
 
 def test_noop_refresh_at_capacity_preserves_existing_keyboard(tmp_path, monkeypatch):
-    client = FakeClient(exchange=("برومت", "رد"))
+    client = FakeClient(exchange=("برومت", "رد" * 900))
     bot = FakeBot()
     db, service = make_service(tmp_path, client=client, bot=bot)
     target = record(service)
@@ -741,7 +741,7 @@ def test_noop_refresh_at_capacity_preserves_existing_keyboard(tmp_path, monkeypa
 
 
 def test_changed_refresh_at_capacity_omits_refs_and_edits(tmp_path, monkeypatch):
-    client = FakeClient(exchange=("برومت", "رد"))
+    client = FakeClient(exchange=("برومت", "رد" * 900))
     bot = FakeBot()
     db, service = make_service(tmp_path, client=client, bot=bot)
     target = record(service)
@@ -754,7 +754,7 @@ def test_changed_refresh_at_capacity_omits_refs_and_edits(tmp_path, monkeypatch)
         db.issue_callback_ref(CID, OWNER_ID, "status")
     assert db.count_callback_refs() == 8
 
-    client.exchange = ("برومت", "رد جديد")
+    client.exchange = ("برومت", "رد جديد" * 900)
     current = db.get_conversation_view(OWNER_ID, CID)
     asyncio.run(service.refresh(current))
 
@@ -766,8 +766,8 @@ def test_changed_refresh_at_capacity_omits_refs_and_edits(tmp_path, monkeypatch)
 def test_preview_fingerprint_matches_real_refs_for_all_families():
     cases = (
         ({"has_reply": False}, set()),
-        ({"has_reply": True}, {"txt"}),
-        ({"has_reply": True, "reply_cut": True}, {"full", "txt"}),
+        ({"has_reply": True}, set()),
+        ({"has_reply": True, "reply_cut": True}, {"full"}),
     )
     for kwargs, expected in cases:
         preview = kb.conversation_actions(CID, refs=kb.preview_ref, **kwargs)
@@ -821,6 +821,7 @@ def test_non_refresh_keyboard_helper_still_issues_refs(tmp_path):
         files_cb="fbo:test",
         telegram_id=OWNER_ID,
         has_reply=True,
+        reply_cut=True,
     )
 
     callbacks = _ref_callbacks(markup)
@@ -854,7 +855,7 @@ def _refresh(db, service):
 
 def test_noop_at_full_capacity_issues_nothing_and_keeps_keyboard(tmp_path, monkeypatch):
     monkeypatch.setattr(callback_refs, "MAX_ROWS", 20)
-    client = FakeClient(exchange=("برومت", "رد"))
+    client = FakeClient(exchange=("برومت", "رد" * 900))
     bot = FakeBot()
     db, service = make_service(tmp_path, client=client, bot=bot)
 
@@ -873,16 +874,16 @@ def test_noop_at_full_capacity_issues_nothing_and_keeps_keyboard(tmp_path, monke
 def test_noop_after_partial_capacity_render_keeps_delivered_keyboard(tmp_path, monkeypatch):
     """M-01: a partial render must not turn the next no-op into an edit."""
     monkeypatch.setattr(callback_refs, "MAX_ROWS", 8)
-    client = FakeClient(exchange=("برومت", "رد"))
+    client = FakeClient(exchange=("برومت", "رد" * 900))
     bot = FakeBot()
     db, service = make_service(tmp_path, client=client, bot=bot)
 
     asyncio.run(service.refresh(record(service)))
     _fill_refs(db, 7)
 
-    client.exchange = ("برومت", "رد جديد")
+    client.exchange = ("برومت", "رد جديد" * 900)
     _refresh(db, service)
-    assert _ref_families(bot.edits[-1]["reply_markup"]) == ["txt"]
+    assert _ref_families(bot.edits[-1]["reply_markup"]) == ["full"]
     delivered = _ref_callbacks(bot.edits[-1]["reply_markup"])
     assert db.count_callback_refs() == 8
     assert len(bot.edits) == 2
@@ -920,18 +921,18 @@ def test_noop_after_zero_capacity_render_keeps_keyboard(tmp_path, monkeypatch):
 
 def test_change_at_partial_capacity_delivers_only_issuable_families(tmp_path, monkeypatch):
     monkeypatch.setattr(callback_refs, "MAX_ROWS", 8)
-    client = FakeClient(exchange=("برومت", "رد"))
+    client = FakeClient(exchange=("برومت", "رد" * 900))
     bot = FakeBot()
     db, service = make_service(tmp_path, client=client, bot=bot)
 
     asyncio.run(service.refresh(record(service)))
     _fill_refs(db, 7)
 
-    client.exchange = ("برومت", "رد جديد")
+    client.exchange = ("برومت", "رد جديد" * 900)
     _refresh(db, service)
 
     delivered = _ref_callbacks(bot.edits[-1]["reply_markup"])
-    assert _ref_families(bot.edits[-1]["reply_markup"]) == ["txt"]
+    assert _ref_families(bot.edits[-1]["reply_markup"]) == ["full"]
     assert len(delivered) == 1
     assert db.count_callback_refs() == 8
     for callback in delivered:
@@ -943,14 +944,14 @@ def test_change_at_partial_capacity_delivers_only_issuable_families(tmp_path, mo
 
 def test_change_at_full_capacity_stays_fail_closed(tmp_path, monkeypatch):
     monkeypatch.setattr(callback_refs, "MAX_ROWS", 8)
-    client = FakeClient(exchange=("برومت", "رد"))
+    client = FakeClient(exchange=("برومت", "رد" * 900))
     bot = FakeBot()
     db, service = make_service(tmp_path, client=client, bot=bot)
 
     asyncio.run(service.refresh(record(service)))
     _fill_refs(db, 8)
 
-    client.exchange = ("برومت", "رد جديد")
+    client.exchange = ("برومت", "رد جديد" * 900)
     _refresh(db, service)
 
     assert _ref_families(bot.edits[-1]["reply_markup"]) == []
@@ -962,8 +963,7 @@ def test_partial_capacity_variants_keep_fail_closed_shape(tmp_path, monkeypatch)
     monkeypatch.setattr(callback_refs, "MAX_ROWS", 8)
     cases = (
         # name, initial exchange, changed exchange, refs after first refresh, expected
-        ("reply", ("برومت", "رد"), ("برومت", "رد جديد"), 1, ["txt"]),
-        ("cut", ("برومت", "رد" * 900), ("برومت جديد", "رد" * 900), 2, ["full", "txt"]),
+        ("cut", ("برومت", "رد" * 900), ("برومت جديد", "رد" * 900), 1, []),
         ("no_reply", (None, None), ("برومت جديد", None), 0, []),
     )
     for name, exchange, changed, initial_refs, expected in cases:
@@ -976,7 +976,7 @@ def test_partial_capacity_variants_keep_fail_closed_shape(tmp_path, monkeypatch)
         asyncio.run(service.refresh(record(service)))
         assert db.count_callback_refs() == initial_refs
 
-        _fill_refs(db, 8 - len(expected))
+        _fill_refs(db, 8)
         client.exchange = changed
         _refresh(db, service)
 
@@ -1046,7 +1046,7 @@ def test_open_at_partial_capacity_is_not_rewritten_by_first_refresh(tmp_path, mo
         ),
     )
 
-    _fill_refs(db, 7)
+    _fill_refs(db, 8)
     partial = kb.conversation_actions(
         CID,
         False,
@@ -1054,7 +1054,7 @@ def test_open_at_partial_capacity_is_not_rewritten_by_first_refresh(tmp_path, mo
         reply_cut=reply_cut,
         refs=lambda scope: db.issue_callback_ref(CID, OWNER_ID, scope),
     )
-    assert _ref_families(partial) == ["txt"]
+    assert _ref_families(partial) == []
     delivered = _ref_callbacks(partial)
 
     service.record_view(
@@ -1084,7 +1084,7 @@ def test_open_without_canonical_fingerprint_would_rewrite(tmp_path, monkeypatch)
     db, service = make_service(tmp_path, client=client, bot=bot)
 
     text, reply_cut = format_conversation_view(client.conv, "برومت", "رد")
-    _fill_refs(db, 7)
+    _fill_refs(db, 8)
     partial = kb.conversation_actions(
         CID,
         False,
@@ -1124,7 +1124,7 @@ def test_ref_family_definition_is_single_source_of_truth():
     import bot.refresh as refresh_module
 
     # (a) one authoritative production definition, no private duplicate.
-    assert kb.REF_FAMILIES == ("full", "txt")
+    assert kb.REF_FAMILIES == ("full",)
     assert not hasattr(refresh_module, "_REF_FAMILIES")
 
     # (b) independent observation of what a full-capacity render actually issues.
@@ -1182,28 +1182,11 @@ def test_ref_family_invariant_detects_missing_and_new_families():
         # Direction 1 — the authoritative definition is missing a family it should
         # declare. Observation still sees both, so the equality must fail.
         for truncated in (
-            ("full",),                         # drop txt
-            ("full", "txt", "export"),          # spurious extra
+            ("full", "export"),                 # spurious extra
             (),                                  # empty
         ):
             kb.REF_FAMILIES = truncated
             assert _observed_ref_families() != set(kb.REF_FAMILIES), truncated
-
-        # Sanity: the old, self-referential assertion really is blind to this. It
-        # read the module-level copy above, which is itself a duplicated literal,
-        # so truncating that copy provably cannot fail the round-trip.
-        import sys
-
-        this_module = sys.modules[__name__]
-        this_module.REF_FAMILIES = ("full",)
-        legacy_markup = kb.conversation_actions(
-            CID, False, has_reply=True, reply_cut=True, refs=lambda scope: "r" * 12
-        )
-        # Same shape as the old assertion: passes even though ``txt`` was dropped.
-        assert set(_ref_families(legacy_markup)) == set(this_module.REF_FAMILIES)
-        this_module.REF_FAMILIES = original
-        # ...while the independent observation still sees both.
-        assert _referenced_families(legacy_markup) == set(original)
 
         # Direction 2 — the builder emits a family the constant does not know. The
         # observation is independent of the constant, so the new family is seen.
@@ -1227,86 +1210,6 @@ def test_ref_family_invariant_detects_missing_and_new_families():
     assert _observed_ref_families() == set(original)
 
 
-def test_open_at_partial_capacity_stores_capacity_independent_fingerprint(tmp_path, monkeypatch):
-    """M-01 at the explicit-open boundary: the recorded digest must not depend on
-    which families could obtain a reference while the screen was delivered."""
-    monkeypatch.setattr(callback_refs, "MAX_ROWS", 8)
-    client = FakeClient(exchange=("برومت", "رد" * 900))
-    bot = FakeBot()
-    db = Database(str(tmp_path / "open.sqlite3"))
-    bot_data = {"config": FakeConfig(), "db": db, "client": client}
-    ctx = SimpleNamespace(bot=bot, bot_data=bot_data)
-    service = ConversationRefreshService(
-        client,
-        db,
-        bot,
-        clock=Clock(),
-        files_cb_factory=lambda cid: h._files_open_cb(ctx, cid),
-    )
-    bot_data["refresh_service"] = service
-    _fill_refs(db, 7)
-
-    q = SimpleNamespace(
-        data=f"open:{CID}",
-        message=SimpleNamespace(chat_id=OWNER_ID, message_id=100),
-        edits=[],
-        async_answer=None,
-    )
-
-    async def answer():
-        return None
-
-    async def edit_message_text(text, **kwargs):
-        q.edits.append((text, kwargs))
-
-    q.answer = answer
-    q.edit_message_text = edit_message_text
-    update = SimpleNamespace(
-        update_id=1,
-        effective_user=SimpleNamespace(id=OWNER_ID),
-        effective_chat=SimpleNamespace(id=OWNER_ID, type="private"),
-        message=SimpleNamespace(reply_text=None),
-        callback_query=q,
-    )
-    asyncio.run(h.open_conversation(update, ctx))
-
-    delivered_text, delivered_kwargs = q.edits[0]
-    delivered_markup = delivered_kwargs["reply_markup"]
-    assert _ref_families(delivered_markup) == ["full"]
-
-    target = db.get_conversation_view(OWNER_ID, CID)
-    assert target is not None
-    assert target.last_fingerprint != view_fingerprint(delivered_text, delivered_markup)
-
-    refs_before = db.count_callback_refs()
-    asyncio.run(service.refresh(target))
-
-    assert db.count_callback_refs() == refs_before
-    assert bot.edits == []
-
-
-# ---------------------------------------------------------------------------
-# N-05 — refs must not stay usable when delivery is provably impossible
-# ---------------------------------------------------------------------------
-#
-# The sequence under test (bot/refresh.py, inside the edit lock):
-#   ownership check -> fresh row read -> render(issuer) -> await _edit(...)
-#
-# Three distinguishable outcomes:
-#
-#   PROVEN NON-DELIVERY  — failure happens before the Telegram request is awaited
-#                          (render raises). Refs this operation created are
-#                          retracted; they were never observable by the user.
-#   DELIVERED            — edit returns ok / "not modified". Refs stay usable.
-#   AMBIGUOUS            — the Telegram request was awaited and then failed or was
-#                          cancelled. Telegram may already have applied the edit,
-#                          so refs are deliberately *left alone*. A zero-row
-#                          result is NOT forced here: doing so could invalidate
-#                          buttons the user is currently holding.
-#
-# Every assertion below reads persistent DB state and the actual delivered
-# keyboard, not log text.
-
 
 def _seed_changed(service, *, text="قديم"):
     """Record a view whose content differs from what the client will return."""
@@ -1320,7 +1223,7 @@ def _issued_tokens(db):
 
 def test_n05_render_failure_before_issuance_leaves_no_refs(tmp_path):
     """A render that fails before any ref is issued must leave zero rows."""
-    client = FakeClient(exchange=("برومت", "رد"))
+    client = FakeClient(exchange=("برومت", "رد" * 900))
     bot = FakeBot()
     db, service = make_service(tmp_path, client=client, bot=bot)
     target = _seed_changed(service)
@@ -1344,11 +1247,11 @@ def test_n05_render_failure_before_issuance_leaves_no_refs(tmp_path):
 
 
 def test_n05_partial_issuance_then_value_error_retracts_created_refs(tmp_path):
-    """The exact reproduction from the review: 2 refs issued, 0 edits.
+    """The exact reproduction from the review: 1 ref issued, 0 edits.
 
-    Render issues two refs, then raises ``ValueError``. Because the failure happens
+    Render issues one ref, then raises ``ValueError``. Because the failure happens
     before the Telegram call is awaited, delivery is provably impossible, so the
-    two refs must be retracted rather than left live until TTL.
+    ref must be retracted rather than left live until TTL.
     """
     client = FakeClient(exchange=("برومت", "رد" * 900))
     bot = FakeBot()
@@ -1358,21 +1261,15 @@ def test_n05_partial_issuance_then_value_error_retracts_created_refs(tmp_path):
 
     created = []
 
-    def partial(scope):
-        if len(created) < 1:
-            token = db.issue_callback_ref(CID, OWNER_ID, scope)
-            created.append(token)
-            return token
-        raise ValueError("unknown callback action scope: %r" % scope)
-
     # Drive the real code path: the production issuer wrapper records what it
     # created, and the retraction uses exactly that list.
     def wrapped(target_view, issued=None):
         def issue(scope):
-            token = partial(scope)
+            token = db.issue_callback_ref(CID, OWNER_ID, scope)
+            created.append(token)
             if issued is not None:
                 issued.append((scope, token))
-            return token
+            raise ValueError("unknown callback action scope: %r" % scope)
 
         return issue
 
@@ -1431,7 +1328,7 @@ def test_n05_telegram_edit_failure_keeps_refs_ambiguous(tmp_path):
     cannot be revoked without risking invalidation of delivered buttons. They are
     left to expire by TTL — the documented fail-closed direction.
     """
-    client = FakeClient(exchange=("برومت", "رد"))
+    client = FakeClient(exchange=("برومت", "رد" * 900))
     bot = FakeBot()
     bot.edit_error = TelegramError("network died mid-request")
     db, service = make_service(tmp_path, client=client, bot=bot)
@@ -1460,13 +1357,11 @@ def test_n05_cancellation_before_telegram_request_retracts(tmp_path):
 
     def wrapped(target_view, issued=None):
         def issue(scope):
-            if len(created) >= 1:
-                raise asyncio.CancelledError()
             token = db.issue_callback_ref(CID, OWNER_ID, scope)
             created.append(token)
             if issued is not None:
                 issued.append((scope, token))
-            return token
+            raise asyncio.CancelledError()
 
         return issue
 
@@ -1485,7 +1380,7 @@ def test_n05_cancellation_before_telegram_request_retracts(tmp_path):
 
 def test_n05_cancellation_while_awaiting_telegram_is_ambiguous(tmp_path):
     """Cancellation during the awaited edit may still have delivered: keep refs."""
-    client = FakeClient(exchange=("برومت", "رد"))
+    client = FakeClient(exchange=("برومت", "رد" * 900))
 
     class CancelDuringEdit(FakeBot):
         async def edit_message_text(self, **kwargs):
@@ -1563,13 +1458,11 @@ def test_n05_retraction_never_touches_refs_from_another_operation(tmp_path):
 
     def wrapped(target_view, issued=None):
         def issue(scope):
-            if len(created) >= 1:
-                raise ValueError("boom")
             token = db.issue_callback_ref(CID, OWNER_ID, scope)
             created.append(token)
             if issued is not None:
                 issued.append((scope, token))
-            return token
+            raise ValueError("boom")
 
         return issue
 
@@ -1867,16 +1760,16 @@ def test_r05_capacity_return_alone_does_not_restore_buttons(tmp_path, monkeypatc
     db, service = make_service(tmp_path, client=client, bot=bot)
 
     asyncio.run(service.refresh(record(service)))
-    # اللوحة الكاملة المرجعية لهذا الشات (رد مقطوع ⇒ full + txt).
+    # اللوحة الكاملة المرجعية لهذا الشات (رد مقطوع ⇒ full).
     full_set = set(_ref_families(bot.edits[0]["reply_markup"]))
-    assert {"full", "txt"} <= full_set and "copy" not in full_set
+    assert {"full"} <= full_set and "copy" not in full_set
 
-    # 1) حالة ناقصة السعة: 7 صفوف مشغولة، فالتغيير التالي يسلّم عائلة واحدة بس.
-    _fill_refs(db, 7)
+    # 1) صفر سعة متبقية: التغيير التالي يسلّم اللوحة بلا زر الرد.
+    _fill_refs(db, 8)
     client.exchange = ("برومت", "رد جديد" * 900)
     _refresh(db, service)
     degraded = _ref_families(bot.edits[-1]["reply_markup"])
-    assert degraded == ["full"], degraded
+    assert degraded == [], degraded
     edits_after_degraded = len(bot.edits)
     assert db.count_callback_refs() == 8
 
@@ -1935,7 +1828,7 @@ def test_r07_definite_rejection_retracts_undelivered_refs(tmp_path, error, outco
 
 def test_r07_transient_failure_keeps_refs_ambiguous(tmp_path):
     """Timeout/connection failure ⇒ ambiguous ⇒ refs retained (unchanged policy)."""
-    client = FakeClient(exchange=("برومت", "رد"))
+    client = FakeClient(exchange=("برومت", "رد" * 900))
     bot = FakeBot()
     bot.edit_error = TelegramError("connection reset")
     db, service = make_service(tmp_path, client=client, bot=bot)
@@ -1998,7 +1891,7 @@ def test_n04_retry_429_retracts_only_rejected_attempt_refs(tmp_path):
 
     # أثر غير متعلّق بالمحاولة: مرجع محادثة تانية + مرجع مستهلك للمحادثة دي.
     foreign = db.issue_callback_ref("b" * 32, OWNER_ID, "status")
-    consumed = db.issue_callback_ref(CID, OWNER_ID, "txt")
+    consumed = db.issue_callback_ref(CID, OWNER_ID, "full")
     _consume(db, consumed)
 
     target = _seed_changed(service)
@@ -2023,7 +1916,7 @@ def test_n04_retry_429_retracts_only_rejected_attempt_refs(tmp_path):
 
 def test_n04_retry_429_next_attempt_issues_fresh_valid_refs(tmp_path):
     """بعد 429، المحاولة التالية بتصدر مراجع **جديدة** صالحة، بلا بقايا."""
-    client = FakeClient(exchange=("برومت", "رد"))
+    client = FakeClient(exchange=("برومت", "رد" * 900))
     bot = FakeBot()
     bot.edit_error = RetryAfter(3)
     db, service = make_service(tmp_path, client=client, bot=bot)
@@ -2070,7 +1963,7 @@ def test_n04_repeated_retry_429_does_not_leak_refs(tmp_path):
 
 def test_n04_transient_failure_still_retains_refs(tmp_path):
     """الغامض (مهلة/انقطاع) لسه بيحتفظ بالمراجع — N-04 مالمستش السلوك ده."""
-    client = FakeClient(exchange=("برومت", "رد"))
+    client = FakeClient(exchange=("برومت", "رد" * 900))
     bot = FakeBot()
     bot.edit_error = TelegramError("connection reset")
     db, service = make_service(tmp_path, client=client, bot=bot)
@@ -2092,7 +1985,7 @@ def test_n04_retry_429_preserves_earlier_delivery_refs_same_conversation(tmp_pat
     تانية بيفضلوا. اللي بيفرّق «مرجع المحاولة دي» عن «مرجع تسليم سابق» هو قائمة
     `issued` نفسها (مفيش عمود في المخطط)، فالاختبار ده هو الحارس على الشرط ده.
     """
-    client = FakeClient(exchange=("برومت", "رد"))
+    client = FakeClient(exchange=("برومت", "رد" * 900))
     bot = FakeBot()
     db, service = make_service(tmp_path, client=client, bot=bot)
 
@@ -2103,7 +1996,7 @@ def test_n04_retry_429_preserves_earlier_delivery_refs_same_conversation(tmp_pat
     assert len(earlier) == 1, earlier
 
     # (ب) مرجع مستهلك (نفس المحادثة) + مرجع محادثة تانية.
-    consumed = db.issue_callback_ref(CID, OWNER_ID, "txt")
+    consumed = db.issue_callback_ref(CID, OWNER_ID, "full")
     _consume(db, consumed)
     foreign = db.issue_callback_ref("b" * 32, OWNER_ID, "status")
 
@@ -2112,7 +2005,7 @@ def test_n04_retry_429_preserves_earlier_delivery_refs_same_conversation(tmp_pat
 
     # (ج) المحاولة الجاية بتترفض بـ429.
     bot.edit_error = RetryAfter(3)
-    client.exchange = ("برومت", "رد جديد")
+    client.exchange = ("برومت", "رد جديد" * 900)
     _refresh(db, service)
     assert len(bot.edits) == 1, "the rejected attempt must not deliver"
 
@@ -2171,14 +2064,14 @@ def test_r05_explicit_reopen_restores_full_button_set(tmp_path, monkeypatch):
     # 1) تسليم كامل في البداية.
     asyncio.run(service.refresh(record(service)))
     full_set = set(_ref_families(edit_bot.edits[0]["reply_markup"]))
-    assert {"full", "txt"} <= full_set and "copy" not in full_set
+    assert {"full"} <= full_set and "copy" not in full_set
 
-    # 2) سعة ضيقة ⇒ تسليم ناقص فعلي (عائلة واحدة بس).
-    _fill_refs(db, 7)
+    # 2) صفر سعة متبقية ⇒ تسليم ناقص فعلي (بلا زر الرد).
+    _fill_refs(db, 8)
     client.exchange = ("برومت", "رد جديد" * 900)
     _refresh(db, service)
     degraded = _ref_families(edit_bot.edits[-1]["reply_markup"])
-    assert degraded == ["full"], degraded
+    assert degraded == [], degraded
     assert set(degraded) < full_set
 
     # 3) السعة ترجع، والفتح الصريح بيرجّع المجموعة الكاملة.

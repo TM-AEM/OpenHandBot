@@ -14,7 +14,7 @@ CALLBACK_DATA_LIMIT = 64  # حد تيليجرام بالبايت
 # OHB2-DEF-010/WP-2: العائلات الوحيدة اللي بتحمل مراجع callback في لوحة
 # الشات. ده **المصدر الوحيد للحقيقة**: `bot.refresh` بيستخدم نفس الـtuple وقت
 # تطبيع البصمة، واختبار ثابت بيتأكد إن الباني فعلاً بيصدر العائلات دي بالظبط.
-REF_FAMILIES: tuple[str, ...] = ("full", "txt")
+REF_FAMILIES: tuple[str, ...] = ("full",)
 
 
 def preview_ref(_scope: str) -> str:
@@ -33,7 +33,6 @@ def preview_ref(_scope: str) -> str:
 # وبنسلّم لوحة بديلة بمعرّفات ثابتة + نص مرئي فيه المعرّف كامل والمسار البديل.
 _CONVERSATION_CALLBACK_SHAPES: tuple[str, ...] = (
     "open:{id}",
-    "txt:{id}",
     "delete:{id}",
     "deleteok:{id}",
     "full:{id}",
@@ -138,8 +137,6 @@ DELETE = "🗑 حذف الشات"
 DELETE_CONFIRM = "🗑 أكّد الحذف"
 DELETE_CANCEL = "إلغاء"
 FULL_REPLY = "عرض كامل"
-# OHB2-BOT-REPLY-TXT-FILE-BUTTON: زر منفصل لتنزيل الرد الكامل كملف .txt.
-TXT_REPLY = "ملف النص"
 NOTIFICATIONS = "الإشعارات"
 NOTIF_MENU = "notif:menu"
 NOTIF_TOGGLE = "notif:toggle"
@@ -214,20 +211,6 @@ def conversation_actions(
                 reply_row.append(_btn(FULL_REPLY, callback_data=full_cb))
         if reply_row:
             rows.append(reply_row)
-        # OHB2-BOT-REPLY-TXT-FILE-BUTTON: زر منفصل تمامًا (callback مختلف) لتنزيل الرد
-        # الكامل كملف .txt.
-        txt_row: list[InlineKeyboardButton] = []
-        if refs is None:
-            txt_cb: str | None = f"txt:{conversation_id}"
-        else:
-            try:
-                txt_cb = f"txt:{refs('txt')}"
-            except CallbackRefCapacityExhausted:
-                txt_cb = None
-        if txt_cb is not None:
-            txt_row.append(_btn(TXT_REPLY, callback_data=txt_cb))
-        if txt_row:
-            rows.append(txt_row)
     extra: list[InlineKeyboardButton] = []
     if not features.is_hidden("files"):
         extra.append(_btn(FILES, callback_data=files_cb or f"files:{conversation_id}:0"))

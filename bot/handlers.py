@@ -65,7 +65,7 @@ from .messages import (
     pr_url,
     state_label,
 )
-from .sender import TextDocumentTooLargeError, send_long, send_text_document
+from .sender import send_long
 
 log = logging.getLogger(__name__)
 
@@ -642,7 +642,7 @@ def _store_exchange(context, conversation_id, user_text, reply):
 async def _get_exchange(context, conversation_id):
     """آخر تبادل من الكاش لو لسه طازة، وإلا من الـ API (وبيخزّنه).
 
-    الكاش بيخدم أزرار full/txt بس — فتح الشات (open) بيقرا طازة دايماً.
+    الكاش بيخدم زر full بس — فتح الشات (open) بيقرا طازة دايماً.
     """
     cache = context.bot_data.setdefault("exchange_cache", {})
     hit = cache.get(conversation_id)
@@ -969,7 +969,7 @@ def record_update_failure(
     1. **معالج الأخطاء** (`handle_processing_error`) لأي استثناء بيوصل لـ PTB — بما فيه
        اللي الـ handler بيبتلعه في `except` ثم يرجّع (PTB بيبتلعه ويرجّع عاديًّا).
     2. مسارات الـ handler اللي بتلتقط استثناء وتعرّض رسالة للمستخدم ثم ترجع عاديًّا
-       (زي `delete_conversation_confirm`/`list_conversations`/`send_reply_txt`) — بنسجّل
+       (زي `delete_conversation_confirm`/`list_conversations`) — بنسجّل
        الفشل **من جوّه** الـ handler عشان قرار الإقرار يفضل صحيح.
 
     الفشل المُسجَّل ⇒ `processed_updates.outcome` غير مؤهّل + صف في `update_failures`،
@@ -1474,7 +1474,7 @@ async def _open_conversation_view(
     """يفتح شات موجود بنفس مسار العرض/الاختيار، للكولباك أو للأمر."""
     client = context.bot_data["client"]
     # OHB2-09-06: تفويض ملكية الشات أولًا (نفس عقد FileService)، بعدين نجيب آخر تبادل طازة.
-    # (فتح الشات بيقرا طازة دايماً — مش من كاش full/txt.)
+    # (فتح الشات بيقرا طازة دايماً — مش من كاش full.)
     conv, status, message, auth_exc = await _authorized_conversation_status(
         client, context, conversation_id
     )
@@ -1689,87 +1689,6 @@ async def full_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
     mark_explicitly_ignored(update, context)
 
-
-async def send_reply_txt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """OHB2-BOT-REPLY-TXT-FILE-BUTTON: يبعت **الرد الكامل** كملف `.txt` قابل للتنزيل.
-
-    إجراء منفصل تمامًا عن «عرض كامل» (callback مختلف `txt:`، ومسار إرسال مختلف:
-    `send_document` بدل `<pre>`). المصدر هو **نفس** مصدر full — آخر تبادل كامل من
-    الـ API (`get_last_exchange`، بلا حدّ تقسيم الرسايل)، مش نص رسالة تيليجرام واحدة.
-
-    التفويض: نفس عقد `_authorized_conversation` (ملكية/معرّف/شاهد حذف/فشل مغلق) قبل أي
-    قراءة أو إرسال — فمستحيل مستخدم يجيب رد حد تاني بتغيير الـ callback data.
-    """
-    q = update.callback_query
-    await _safe_answer(q)
-    if not _allowed(update, context.bot_data["config"]):
-        # OHB2-MANUAL-POLLING-HANDLER-OUTCOME: رفض تفويض مقصود ⇒ نتيجة صريحة.
-        _authorization_ignored(update, context)
-        return
-    ref = await _consume_ref(update, context, "txt")
-    if ref is None:
-        return
-    conversation_id = ref["conversation_id"]
-    chat_id = q.message.chat_id
-    # OHB2-WP-03 (DEF-004): مسار التفويض المفصّل عشان نفرّق الفشل التشغيلي (ينتشر) عن
-    # الرفض المتوقّع (يرجع عادي)، بدل ما نبلع 5xx/429 كتجاهل.
-    _conv, status, message, auth_exc = await _authorized_conversation_status(
-        context.bot_data["client"], context, conversation_id
-    )
-    if _conv is None:
-        displayed = await _safe_send_html(context.bot, chat_id, message)
-        if status is FileStatus.UPSTREAM_ERROR and not _is_expected_upstream_rejection(auth_exc):
-            await _raise_if_operational_api_failure(auth_exc)
-        if not displayed:
-            mark_display_failed(update, context, "send_txt_rejection_display_failed")
-            return
-        mark_explicitly_ignored(update, context)
-        return
-    try:
-        _, reply = await _get_exchange(context, conversation_id)
-    except ApiError as exc:
-        # OHB2-WP-03 (DEF-004): فشل قراءة آخر تبادل تشغيلي (5xx/429/بلا كود) ⇒ ينتشر
-        # (FAILED_TRANSIENT غير مؤهّل) بعد عرض الرسالة؛ رفض 4xx المتوقّع يرجّع عادي (تجاهل).
-        displayed = await _safe_send_html(context.bot, chat_id, error_text(exc))
-        await _raise_if_operational_api_failure(exc)
-        if not displayed:
-            mark_display_failed(update, context, "send_txt_error_display_failed")
-            return
-        mark_explicitly_ignored(update, context)
-        return
-    if not reply:
-        if not await _safe_send_html(context.bot, chat_id, "لسه مفيش رد للشات ده."):
-            mark_display_failed(update, context, "send_txt_no_reply_display_failed")
-            return
-        mark_explicitly_ignored(update, context)
-        return
-    reply_to = getattr(q.message, "message_id", None)
-    try:
-        await send_text_document(chat_id, reply, context.bot, reply_to_message_id=reply_to)
-    except TextDocumentTooLargeError:
-        # OD-02 Option B (2026-11-30): رفض حتميّ لحدّ المستخدم (ملف `.txt` أكبر من سقف
-        # تيليجرام) ⇒ قابل للإقرار **بس بعد** نجاح إشعار المستخدم. فشل الإشعار معناه إن
-        # الرفض ما وصلش للمستخدم ⇒ فشل عابر (إعادة محاولة)، وممنوع يتسجّل كرفض مؤهّل.
-        displayed = await _safe_send_html(context.bot, chat_id, "الرد كبير أوي للتنزيل كملف نصي.")
-        if not displayed:
-            mark_display_failed(update, context, "send_txt_too_large_notice_failed")
-            return
-        mark_rejected_ineligible(update, context, "text_document_too_large")
-        return
-    except (TelegramError, asyncio.TimeoutError) as exc:
-        # OHB2-WP-03 (NEW-DEF-04): فشل تسليم المستند (فشل عرض تيليجرام) ⇒ failed_transient.
-        log.warning("فشل إرسال ملف الرد النصي (%s)", type(exc).__name__)
-        await _safe_send_html(context.bot, chat_id, "تعذّر إرسال ملف النص دلوقتي، جرّب تاني.")
-        mark_display_failed(update, context, "send_txt_display_failed")
-        return
-    except Exception as exc:  # noqa: BLE001 — فشل الإرسال ⇒ ما ندّعيش النجاح؛ رسالة صريحة
-        log.warning("فشل إرسال ملف الرد النصي (%s)", type(exc).__name__)
-        # OHB2-MANUAL-POLLING-OUTCOME: فشل الإرسال الخارجي المُبتلَع ⇒ تسجيل فشل
-        # (مايتقبلش كنجاح).
-        record_update_failure(update, context, exc)
-        await _safe_send_html(context.bot, chat_id, "تعذّر إرسال ملف النص دلوقتي، جرّب تاني.")
-        return
-    mark_explicitly_ignored(update, context)
 
 
 async def delete_conversation_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

@@ -55,7 +55,7 @@ class Client:
         return {"id": OWNER_UUID}
 
     async def get_last_exchange(self, cid):
-        return ("برومت", "رد")
+        return ("برومت", "رد" * 900)
 
 
 class Bot:
@@ -207,7 +207,7 @@ def test_r02_site_open_ambiguous_delivery_retains_refs(tmp_path):
 
 def test_r02_site_open_success_keeps_refs(tmp_path):
     ctx = _open(tmp_path)
-    assert _count(ctx.bot_data["db"]) == 1  # فيه رد ⇒ txt
+    assert _count(ctx.bot_data["db"]) == 1  # رد مقطوع ⇒ full
     assert ctx.bot.sent
 
 

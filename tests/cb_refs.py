@@ -52,14 +52,3 @@ def full_payload(
 ) -> str:
     """`full:<real-token>` — حمولة جاهزة للاختبارات التي تقود `full_reply`."""
     return f"full:{issue_ref(db, 'full', cid, tg, now=now)}"
-
-
-def txt_payload(
-    db: Database,
-    cid: str,
-    tg: int = DEFAULT_TELEGRAM_ID,
-    *,
-    now: float | None = None,
-) -> str:
-    """`txt:<real-token>` — حمولة جاهزة للاختبارات التي تقود `send_reply_txt`."""
-    return f"txt:{issue_ref(db, 'txt', cid, tg, now=now)}"

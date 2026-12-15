@@ -16,7 +16,6 @@ from tests.cb_refs import (
     DEFAULT_TELEGRAM_ID,
     full_payload,
     issue_ref,
-    txt_payload,
 )
 
 CID = "c" * 56
@@ -43,14 +42,14 @@ def test_issue_ref_returns_real_bound_token(tmp_path):
 def test_issue_ref_token_is_single_use(tmp_path):
     db = _db(tmp_path)
     try:
-        token = issue_ref(db, "txt", CID, now=1000.0)
+        token = issue_ref(db, "full", CID, now=1000.0)
         with db._conn:
             first = db.consume_callback_ref_nocommit(
-                token, telegram_id=DEFAULT_TELEGRAM_ID, action_scope="txt", now=1001.0
+                token, telegram_id=DEFAULT_TELEGRAM_ID, action_scope="full", now=1001.0
             )
         with db._conn:
             second = db.consume_callback_ref_nocommit(
-                token, telegram_id=DEFAULT_TELEGRAM_ID, action_scope="txt", now=1002.0
+                token, telegram_id=DEFAULT_TELEGRAM_ID, action_scope="full", now=1002.0
             )
         assert first[1] == callback_refs.OK and first[0]["conversation_id"] == CID
         assert second == (None, callback_refs.CONSUMED)
@@ -61,14 +60,14 @@ def test_issue_ref_token_is_single_use(tmp_path):
 def test_issue_ref_enforces_scope_and_owner(tmp_path):
     db = _db(tmp_path)
     try:
-        token = issue_ref(db, "txt", CID, now=1000.0)
+        token = issue_ref(db, "full", CID, now=1000.0)
         with db._conn:
             assert db.consume_callback_ref_nocommit(
-                token, telegram_id=DEFAULT_TELEGRAM_ID, action_scope="full", now=1001.0
+                token, telegram_id=DEFAULT_TELEGRAM_ID, action_scope="status", now=1001.0
             ) == (None, callback_refs.SCOPE)
         with db._conn:
             assert db.consume_callback_ref_nocommit(
-                token, telegram_id=7, action_scope="txt", now=1001.0
+                token, telegram_id=7, action_scope="full", now=1001.0
             ) == (None, callback_refs.OWNER)
         assert db.lookup_callback_ref(token)["consumed_at"] is None
     finally:
@@ -91,25 +90,11 @@ def test_full_payload_binds_full_scope_and_owner(tmp_path):
         db.close()
 
 
-def test_txt_payload_binds_txt_scope_and_owner(tmp_path):
-    db = _db(tmp_path)
-    try:
-        payload = txt_payload(db, CID, 77)
-        prefix, token = payload.split(":", 1)
-        assert prefix == "txt"
-        assert len(payload.encode()) <= 64
-        row = db.lookup_callback_ref(token)
-        assert row["conversation_id"] == CID
-        assert row["telegram_id"] == 77
-        assert row["action_scope"] == "txt"
-    finally:
-        db.close()
-
 
 def test_issue_ref_accepts_explicit_owner(tmp_path):
     db = _db(tmp_path)
     try:
-        token = issue_ref(db, "txt", CID, 99, now=1000.0)
+        token = issue_ref(db, "full", CID, 99, now=1000.0)
         assert db.lookup_callback_ref(token)["telegram_id"] == 99
     finally:
         db.close()
@@ -150,5 +135,15 @@ def test_copy_scope_is_removed(tmp_path):
         assert "copy" not in callback_refs.KNOWN_SCOPES
         with pytest.raises(ValueError):
             issue_ref(db, "copy", CID)
+    finally:
+        db.close()
+
+
+def test_txt_scope_is_removed(tmp_path):
+    db = _db(tmp_path)
+    try:
+        assert "txt" not in callback_refs.KNOWN_SCOPES
+        with pytest.raises(ValueError):
+            issue_ref(db, "txt", CID)
     finally:
         db.close()

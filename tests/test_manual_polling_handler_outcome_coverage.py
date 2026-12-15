@@ -24,13 +24,12 @@ from telegram.ext import ApplicationHandlerStop
 import bot.handlers as h
 from bot import update_outcomes as uo
 from bot.db import Database
-from bot.errors import ApiError, OperationalApiFailure
+from bot.errors import ApiError
 
 from tests import cb_refs
 from tests.test_duplicate_update_dispatch import OWNER_ID
 from tests.test_handlers import (
     DetailClient,
-    ExchangeClient,
     FakeQuery,
     _cb_update,
     _ctx_with,
@@ -42,8 +41,6 @@ def _cb(tmp_path, client, data, update_id):
     ctx = _ctx_with(tmp_path, client)
     if data == "status":
         data = cb_refs.status_payload(ctx.bot_data["db"], "c1", OWNER_ID)
-    elif data.startswith("txt:"):
-        data = cb_refs.txt_payload(ctx.bot_data["db"], data.split(":", 1)[1], OWNER_ID)
     update = _cb_update(OWNER_ID, data)
     update.update_id = update_id
     return update, ctx
@@ -167,22 +164,6 @@ def test_list_files_upstream_error_records_ambiguous(tmp_path):
     assert db.is_update_acknowledgment_eligible(9401) is False
 
 
-def test_send_reply_txt_transient_upstream_propagates(tmp_path):
-    """OHB2-WP-03 (DEF-004): فشل قراءة آخر تبادل التشغيلي في `send_reply_txt` بينتشر
-    (`OperationalApiFailure`) زي full/txt — كان بيتسجّل `partial_or_unknown` (أقل دقة)."""
-    client = ExchangeClient({"id": "c1", "title": "شات"}, exchange_error=ApiError("timeout"))
-    update, ctx = _cb(tmp_path, client, "txt:c1", 9402)
-    with pytest.raises(OperationalApiFailure):
-        asyncio.run(h.send_reply_txt(update, ctx))
-    # الفشل التشغيلي مايتسجّلش كـ تجاهل/نجاح (يرفع للمعالج ⇒ failed_transient).
-    assert ctx.bot_data["db"].update_outcome(9402) is None
-
-
-def test_send_reply_txt_permanent_rejection_records_ignored(tmp_path):
-    client = ExchangeClient({"id": "c1", "title": "شات"}, exchange_error=ApiError("gone", 404))
-    update, ctx = _cb(tmp_path, client, "txt:c1", 9403)
-    asyncio.run(h.send_reply_txt(update, ctx))
-    assert ctx.bot_data["db"].update_outcome(9403) == uo.EXPLICITLY_IGNORED
 
 
 def test_show_status_display_failure_records_transient(tmp_path):

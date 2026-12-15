@@ -5,7 +5,7 @@
 
 - **`DEF-004`:** فشل التفويض **التشغيلي** (`5xx`/`429`/بلا كود) في مواقع التفويض الستة
   يحفظ دلالات fail-closed (غير مؤهّل للإقرار): مسارات العرض بتسجّل `failed_transient`،
-  و`full`/`txt` بتنتشر (`OperationalApiFailure`)؛ بينما **الرفض النهائي المتوقّع**
+  و`full` بتنتشر (`OperationalApiFailure`)؛ بينما **الرفض النهائي المتوقّع**
   (`4xx`) يرجّع عاديًّا ⇒ `explicitly_ignored` (مؤهّل).
 - **`NEW-DEF-04`:** فشل تسليم تيليجرام (`TelegramError`/`TimedOut`) على نداءات الإرسال
   الخام (`send_message`/`send_long`/`send_document`) بيتسجّل
@@ -27,7 +27,6 @@ import bot.handlers as h
 from bot import deletion
 from bot import update_outcomes as uo
 from bot.errors import ApiError, OperationalApiFailure
-from bot.sender import TextDocumentTooLargeError
 
 from tests import cb_refs
 from tests.test_handlers import (
@@ -93,10 +92,6 @@ def _cb(tmp_path, client, data, update_id, bot=None):
         ctx.bot = bot
     if data.startswith("full:"):
         data = cb_refs.full_payload(
-            ctx.bot_data["db"], data.split(":", 1)[1], OWNER_ID
-        )
-    if data.startswith("txt:"):
-        data = cb_refs.txt_payload(
             ctx.bot_data["db"], data.split(":", 1)[1], OWNER_ID
         )
     update = _t55_cb_update(CQ(data))
@@ -174,36 +169,6 @@ def test_display_site_expected_rejection_is_ignored(name, handler, data, code, t
     )
     assert raised is None, f"{name}"
     assert ctx.bot_data["db"].update_outcome(8101) == uo.EXPLICITLY_IGNORED, f"{name}"
-
-
-# ============================================================================
-# 4) `send_reply_txt` — التفويض ينتشر؛ فشل تسليم المستند ⇒ display
-# ============================================================================
-def test_send_reply_txt_auth_operational_failure_propagates(tmp_path):
-    _update, ctx, raised = _run_cb(
-        h.send_reply_txt, tmp_path, _AuthClient(open_error=ApiError("down", 503)),
-        "txt:A", 8300,
-    )
-    assert isinstance(raised, OperationalApiFailure)
-    # الانتشار قبل أي تسجيل ⇒ مفيش تجاهل/نجاح كاذب (المعالج يسجّل failed_transient).
-    assert ctx.bot_data["db"].update_outcome(8300) is None
-
-
-def test_send_reply_txt_auth_expected_rejection_is_ignored(tmp_path):
-    _update, ctx, raised = _run_cb(
-        h.send_reply_txt, tmp_path, _AuthClient(open_error=ApiError("gone", 404)),
-        "txt:A", 8301,
-    )
-    assert raised is None
-    assert ctx.bot_data["db"].update_outcome(8301) == uo.EXPLICITLY_IGNORED
-
-
-def test_send_reply_txt_document_delivery_failure_is_transient(tmp_path):
-    bot = FailSendBot(fail_document=TimedOut())
-    _update, ctx, _r = _run_cb(
-        h.send_reply_txt, tmp_path, ExchangeClient(CONV55, reply="ردي"), "txt:A", 8302, bot=bot
-    )
-    assert ctx.bot_data["db"].update_outcome(8302) == uo.FAILED_TRANSIENT
 
 
 # ============================================================================
@@ -374,47 +339,6 @@ def test_send_prompt_concurrent_winner_keeps_winner_outcome(tmp_path, monkeypatc
 # 10) فروع نتائج `DEF-004` الدقيقة: رفض نهائي مؤهّل مقابل غموض غير مؤهّل
 #     (كانت بلا اختبار مباشر: تغيير النتيجة لـ `explicitly_ignored` ما كانش يكسر أي اختبار.)
 # ============================================================================
-def test_send_reply_txt_oversized_records_rejected_ineligible(tmp_path, monkeypatch):
-    """`TextDocumentTooLargeError` + إشعار ناجح ⇒ `rejected_ineligible` **مؤهّل** (OD-02 Option B).
-
-    الرفض حتميّ (حدّ حجم تيليجرام) ومعروف قبل التنفيذ، والمستخدم اتبلّغ فعلًا ⇒ إعادة
-    التسليم مش هتغيّر النتيجة، فالقرار يتسجّل مؤهّلًا للحدّ. القرار المعتمد 2026-11-30
-    (Option B) — قبل كده كان `failed_permanent` غير مؤهّل ويوقف الحدّ بلا فايدة.
-    """
-    def boom(*_a, **_k):
-        raise TextDocumentTooLargeError()
-
-    monkeypatch.setattr(h, "send_text_document", boom)
-    _update, ctx, raised = _run_cb(
-        h.send_reply_txt, tmp_path, ExchangeClient(CONV55, reply="ردي"), "txt:A", 9100
-    )
-    assert raised is None
-    db = ctx.bot_data["db"]
-    assert db.update_outcome(9100) == uo.REJECTED_INELIGIBLE
-    assert db.is_update_acknowledgment_eligible(9100) is True
-
-
-def test_send_reply_txt_oversized_notice_failure_stays_transient(tmp_path, monkeypatch):
-    """`TextDocumentTooLargeError` + فشل الإشعار ⇒ `failed_transient` **غير مؤهّل**.
-
-    الشرط الملزم في Option B: لا إقرار لرفض لم يصل للمستخدم. فشل عرض الإشعار ⇒ إعادة
-    محاولة (fail-closed)، وممنوع يُسجَّل كرفض مؤهّل.
-    """
-    def boom(*_a, **_k):
-        raise TextDocumentTooLargeError()
-
-    async def notice_failed(*_a, **_k):
-        return False
-
-    monkeypatch.setattr(h, "send_text_document", boom)
-    monkeypatch.setattr(h, "_safe_send_html", notice_failed)
-    _update, ctx, raised = _run_cb(
-        h.send_reply_txt, tmp_path, ExchangeClient(CONV55, reply="ردي"), "txt:A", 9101
-    )
-    assert raised is None
-    db = ctx.bot_data["db"]
-    assert db.update_outcome(9101) == uo.FAILED_TRANSIENT
-    assert db.is_update_acknowledgment_eligible(9101) is False
 
 
 def test_delete_confirm_remote_failed_records_ambiguous(tmp_path, monkeypatch):
@@ -450,7 +374,6 @@ class _FailingEditQ(CQ):
 
 _REPLY_HANDLERS = [
     pytest.param(h.full_reply, "full:A", id="full_reply"),
-    pytest.param(h.send_reply_txt, "txt:A", id="send_reply_txt"),
 ]
 
 
@@ -460,10 +383,6 @@ def _run_reply_handler(handler, tmp_path, client, data, update_id, *, fail_displ
         ctx.bot = FailSendBot(fail_message=TimedOut())
     if data.startswith("full:"):
         data = cb_refs.full_payload(
-            ctx.bot_data["db"], data.split(":", 1)[1], OWNER_ID
-        )
-    if data.startswith("txt:"):
-        data = cb_refs.txt_payload(
             ctx.bot_data["db"], data.split(":", 1)[1], OWNER_ID
         )
     update = _t55_cb_update(CQ(data))

@@ -329,7 +329,7 @@ def test_show_status_wrong_scope_ref_is_denied(tmp_path):
     client = CountingDetailClient({"id": "c1", "title": "شات", "execution_status": "running"})
     ctx = _ctx_with(tmp_path, client)
     db = ctx.bot_data["db"]
-    payload = f"status:{cb_refs.issue_ref(db, 'txt', 'c1', 1)}"
+    payload = f"status:{cb_refs.issue_ref(db, 'full', 'c1', 1)}"
     update = _cb_update(1, payload)
     update.update_id = 9030
     asyncio.run(h.show_status(update, ctx))
@@ -989,9 +989,7 @@ def test_open_short_reply_has_no_full_button(tmp_path):
     q = CQ("open:A")
     asyncio.run(h.open_conversation(_t55_cb_update(q), ctx))
     cbs = _markup_callbacks(q.markups[-1])
-    assert any(cb.startswith("txt:") for cb in cbs)
-    assert not any(cb.startswith("full:") for cb in cbs)
-    assert not any(cb.startswith("copy:") for cb in cbs)
+    assert not any(cb.startswith(("full:", "txt:", "copy:")) for cb in cbs)
 
 
 

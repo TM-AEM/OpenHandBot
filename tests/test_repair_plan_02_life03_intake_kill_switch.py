@@ -175,7 +175,7 @@ def test_disabled_intake_does_not_block_text_path(tmp_path, monkeypatch):
 
     src = inspect.getsource(h_mod.handle_attachment)
     assert "attachment_document_intake_enabled" in src
-    for name in ("handle_text", "handle_reply", "send_reply_txt"):
+    for name in ("handle_text", "handle_reply"):
         fn = getattr(h_mod, name, None)
         if fn is not None:
             assert "attachment_document_intake_enabled" not in inspect.getsource(fn)
