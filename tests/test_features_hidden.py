@@ -55,10 +55,11 @@ def test_core_actions_remain_available_in_menu_and_conversation():
     assert "cancelroute" not in convo
 
 
-def test_deferred_callbacks_are_restored_in_user_facing_menus():
-    """OHB2-09-06: زر الملفات المسترجَع ظاهر في قائمة المحادثة."""
+def test_files_button_is_retired_from_user_facing_menus():
+    """زر الملفات متقفل على main؛ الـhandlers باقية للرسائل القديمة."""
     convo = _callbacks(kb.conversation_actions("c1"))
-    assert "files:c1:0" in convo
+    assert "files:c1:0" not in convo
+    assert not any(cb.startswith(("files:", "fbo:")) for cb in convo)
 
 
 def test_app_registers_deferred_handlers_when_restored(tmp_path):

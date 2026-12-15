@@ -50,14 +50,16 @@ def test_conversation_actions_has_new_buttons():
     assert not any(cb.startswith("status:") for cb in cbs)
     assert "open:c1" not in cbs
     assert "cancelroute" not in cbs
-    # الملفات مسترجعة (ظاهرة افتراضيًا).
-    assert "files:c1:0" in cbs
+    assert "files:c1:0" not in cbs
 
 
-def test_conversation_actions_shows_deferred_when_unhidden(monkeypatch):
-    monkeypatch.setattr(kb.features, "DEFERRED_FEATURES_HIDDEN", False)
-    cbs = _callbacks(kb.conversation_actions("c1"))
-    assert "files:c1:0" in cbs
+def test_conversation_actions_files_button_is_retired():
+    markup = kb.conversation_actions("c1")
+    cbs = _callbacks(markup)
+    labels = [button.text for row in markup.inline_keyboard for button in row]
+    assert "files:c1:0" not in cbs
+    assert "الملفات" not in labels
+    assert not any(cb.startswith(("files:", "fbo:")) for cb in cbs)
 
 
 # =====================================================================
@@ -195,7 +197,7 @@ def test_conversation_actions_never_issues_status_ref():
 
     cbs = _callbacks(kb.conversation_actions("c1", refs=refs))
     assert not any(cb.startswith("status:") for cb in cbs)
-    assert any(cb.startswith("files:") for cb in cbs)
+    assert not any(cb.startswith(("files:", "fbo:")) for cb in cbs)
     assert "list:0" in cbs
 
 
@@ -205,5 +207,5 @@ def test_conversation_actions_omits_both_when_capacity_exhausted():
 
     cbs = _callbacks(kb.conversation_actions("c1", refs=refs))
     assert not any(cb.startswith("status:") for cb in cbs)
-    assert any(cb.startswith("files:") for cb in cbs)
+    assert not any(cb.startswith(("files:", "fbo:")) for cb in cbs)
     assert "list:0" in cbs

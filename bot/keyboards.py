@@ -5,7 +5,6 @@ from typing import Callable
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
-from . import features
 from .callback_refs import CallbackRefCapacityExhausted
 from .messages import format_conversation_view
 
@@ -132,7 +131,6 @@ NEW_CHAT = "شات جديد"
 NO_REPO = "🚫 بدون مستودع"
 MY_CHATS = "شاتاتي"
 MORE = "المزيد"
-FILES = "الملفات"
 DELETE = "🗑 حذف الشات"
 DELETE_CONFIRM = "🗑 أكّد الحذف"
 DELETE_CANCEL = "إلغاء"
@@ -211,11 +209,9 @@ def conversation_actions(
                 reply_row.append(_btn(FULL_REPLY, callback_data=full_cb))
         if reply_row:
             rows.append(reply_row)
-    extra: list[InlineKeyboardButton] = []
-    if not features.is_hidden("files"):
-        extra.append(_btn(FILES, callback_data=files_cb or f"files:{conversation_id}:0"))
-    if extra:
-        rows.append(extra)
+    # The files entry point is retired on main; `files_cb` stays accepted for
+    # legacy callers and old file-browser messages.
+    del files_cb
     rows.append([_btn(BACK, callback_data="list:0")])
     # OHB2-C7: زر حذف الشات (محلي فقط) — منفصل في صف لوحده عشان مايتضغطش بالغلط،
     # والحذف الفعلي محتاج تأكيد صريح (`delete_confirm_menu`).
@@ -224,13 +220,9 @@ def conversation_actions(
 
 
 def files_only_menu(files_cb: str) -> InlineKeyboardMarkup:
-    """لوحة احتياطية قصيرة لمتصفح الملفات لما معرّف الشات الطويل يكسر حد 64 بايت."""
-    return InlineKeyboardMarkup(
-        [
-            [_btn(FILES, callback_data=files_cb)],
-            [_btn(MY_CHATS, callback_data="list:0")],
-        ]
-    )
+    """لوحة احتياطية قصيرة؛ زر الملفات متقفل على main."""
+    del files_cb
+    return InlineKeyboardMarkup([[_btn(MY_CHATS, callback_data="list:0")]])
 
 
 def delete_confirm_menu(conversation_id: str) -> InlineKeyboardMarkup:

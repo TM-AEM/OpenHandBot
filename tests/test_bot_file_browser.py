@@ -376,7 +376,8 @@ def test_long_conversation_id_callbacks_stay_within_64_bytes(tmp_path):
 
     markup = kb.conversation_actions("c" * 32, files_cb=token)
     cbs2 = _callbacks(markup)
-    assert token in cbs2
+    assert token not in cbs2
+    assert not any(cb.startswith(("files:", "fbo:")) for cb in cbs2)
     assert all(len(cb.encode()) <= 64 for cb in cbs2)
 
 
@@ -388,7 +389,7 @@ def test_browse_back_returns_conversation_actions(tmp_path):
     u = _cb(f"fbb:{nav}")
     asyncio.run(h.browse_back(u, ctx))
     assert "رجعت للشات" in u.callback_query.edits[-1]
-    assert token in _callbacks(u.callback_query.edits_markup[-1])
+    assert token not in _callbacks(u.callback_query.edits_markup[-1])
 
 
 def test_long_cid_browse_back_uses_short_fallback(tmp_path):
@@ -400,7 +401,7 @@ def test_long_cid_browse_back_uses_short_fallback(tmp_path):
     u = _cb(f"fbb:{nav}")
     asyncio.run(h.browse_back(u, ctx))
     cbs = _callbacks(u.callback_query.edits_markup[-1])
-    assert token in cbs
+    assert token not in cbs
     assert "list:0" in cbs
     assert all(len(cb.encode()) <= 64 for cb in cbs)
 
@@ -411,7 +412,7 @@ def test_long_cid_empty_root_uses_short_fallback(tmp_path):
     ctx = _ctx(tmp_path, client)
     update, token = _open(ctx, cid=cid)
     cbs = _callbacks(update.callback_query.edits_markup[-1])
-    assert token in cbs
+    assert token not in cbs
     assert "list:0" in cbs
     assert all(len(cb.encode()) <= 64 for cb in cbs)
 
@@ -431,7 +432,7 @@ def test_empty_root_reports_no_files(tmp_path):
     ctx = _ctx(tmp_path, client)
     update, token = _open(ctx)
     assert "ما فيهاش ملفات" in update.callback_query.edits[-1]
-    assert token in _callbacks(update.callback_query.edits_markup[-1])
+    assert token not in _callbacks(update.callback_query.edits_markup[-1])
 
 
 def test_directory_with_only_nested_directories(tmp_path):
@@ -559,7 +560,7 @@ def test_empty_refresh_invalidates_old_snapshot(tmp_path):
     assert cache.get(old_nav) is None
     assert cache.conversation_for(token.removeprefix("fbo:")) == "c1"
     callbacks = _callbacks(u.callback_query.edits_markup[-1])
-    assert token in callbacks
+    assert token not in callbacks
     assert not any(
         cb.startswith(("fbp:", "fbd:", "fbf:", "fbx:", "fbb:")) for cb in callbacks
     )
@@ -616,7 +617,7 @@ def test_open_empty_invalidates_existing_snapshot(tmp_path):
     assert cache.get(old_nav) is None
     assert cache.conversation_for(token.removeprefix("fbo:")) == "c1"
     callbacks = _callbacks(u.callback_query.edits_markup[-1])
-    assert token in callbacks
+    assert token not in callbacks
     assert not any(
         cb.startswith(("fbp:", "fbd:", "fbf:", "fbx:", "fbb:")) for cb in callbacks
     )
