@@ -9,7 +9,9 @@ from __future__ import annotations
 import ipaddress
 import posixpath
 import re
+import socket
 import unicodedata
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from urllib.parse import urlsplit, urlunsplit
 
@@ -19,13 +21,30 @@ AGENT_SERVER_NAME = "AGENT_SERVER"
 UPLOAD_PATH = "/api/file/upload"
 UPLOAD_TIMEOUT_SECONDS = 60.0
 MAX_REMOTE_FILE_BYTES = 3 * 1024 * 1024
-MAX_REMOTE_PATH_LEN = 1024
 MAX_URL_LEN = 2048
 
 _HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._~-]+$")
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_NUMERIC_HOST_RE = re.compile(r"^[0-9.]+$")
+_RESERVED_HOST_SUFFIXES = frozenset(
+    {
+        "localhost",
+        "local",
+        "internal",
+        "home.arpa",
+        "arpa",
+        "lan",
+        "corp",
+        "intranet",
+        "localdomain",
+        "test",
+        "example",
+        "invalid",
+        "onion",
+    }
+)
 
 
 class AgentAccessError(RuntimeError):
@@ -50,6 +69,8 @@ class AgentAccess:
     base_url: str
     session_api_key: str
     sandbox_id: str
+    allowed_hosts: tuple[str, ...] = ()
+    resolved_addresses: tuple[str, ...] = ()
 
 
 def _fail(message: str) -> None:
@@ -60,31 +81,152 @@ def _has_forbidden_chars(value: str) -> bool:
     return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
 
 
-def _validate_host(host: str) -> None:
-    if not host or len(host) > 253 or host.startswith(".") or host.endswith("."):
+def _normalise_host(raw: str) -> str:
+    if not isinstance(raw, str):
         _fail("Agent Server host is invalid")
-    if ".." in host or any(ch.isspace() for ch in host):
+    host = raw.strip().lower()
+    if (
+        not host
+        or len(host) > 253
+        or host.startswith(".")
+        or host.endswith(".")
+        or ".." in host
+        or not host.isascii()
+        or any(ch.isspace() or ord(ch) < 0x21 or ord(ch) == 0x7F for ch in host)
+    ):
         _fail("Agent Server host is invalid")
+    return host
 
+
+def _validate_host(host: str) -> str:
+    """Validate a canonical public host; return the normalized form.
+
+    Numeric-looking names are rejected before DNS. Python's ``ip_address`` accepts
+    canonical IPv4 only, so ``127.1``, ``10.1``, ``0x7f000001`` and similar
+    shortened/alternate forms are rejected as ambiguous instead of being treated as
+    ordinary DNS names.
+    """
+    host = _normalise_host(host)
     try:
         address = ipaddress.ip_address(host)
     except ValueError:
-        address = None
-    if address is not None:
-        # The owner accepted hostname-origin risk, not a local-network SSRF path.
+        labels = host.split(".")
+        if len(labels) < 2:
+            _fail("Agent Server host must be a fully-qualified name")
+        if _NUMERIC_HOST_RE.match(host):
+            _fail("Agent Server host has an ambiguous numeric form")
+        for label in labels:
+            if label.isdigit() or label.startswith(("0x", "0X")):
+                _fail("Agent Server host has an ambiguous numeric label")
+            if not _HOST_LABEL_RE.match(label):
+                _fail("Agent Server host is invalid")
+        if any(host == suffix or host.endswith("." + suffix) for suffix in _RESERVED_HOST_SUFFIXES):
+            _fail("Agent Server host is a reserved or internal name")
+        return host
+
+    # The owner accepted hostname-origin risk, not a local-network SSRF path.
+    if not address.is_global:
+        _fail("Agent Server host is not a public address")
+    return str(address)
+
+
+def parse_host_allowlist(raw: object) -> tuple[str, ...]:
+    """Parse exact hosts and ``.suffix`` entries; fail closed on unsafe syntax.
+
+    ``.example.com`` matches subdomains only (``a.example.com``), never the apex
+    ``example.com`` and never a lookalike such as ``evil-example.com``.
+    """
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        entries: Sequence[object] = raw.split(",")
+    elif isinstance(raw, (tuple, list, set, frozenset)):
+        entries = list(raw)
+    else:
+        _fail("Agent Server host allowlist is invalid")
+
+    normalized: set[str] = set()
+    for item in entries:
+        if not isinstance(item, str):
+            _fail("Agent Server host allowlist is invalid")
+        entry = item.strip().lower()
+        if not entry:
+            continue
+        if any(ch in entry for ch in "*/:@"):
+            _fail("Agent Server host allowlist entry is invalid")
+        if entry.startswith("."):
+            base = entry[1:]
+            if not base:
+                _fail("Agent Server host allowlist suffix is invalid")
+            try:
+                ipaddress.ip_address(base)
+            except ValueError:
+                pass
+            else:
+                _fail("Agent Server host allowlist suffix must be a hostname")
+            host = _validate_host(base)
+            normalized.add("." + host)
+        else:
+            normalized.add(_validate_host(entry))
+    return tuple(sorted(normalized))
+
+
+def host_allowed(host: str, allowed_hosts: Sequence[str]) -> bool:
+    host = _normalise_host(host)
+    for entry in allowed_hosts:
+        if entry.startswith("."):
+            if len(host) > len(entry) and host.endswith(entry):
+                return True
+        elif host == entry:
+            return True
+    return False
+
+
+def resolve_host_addresses(host: str) -> tuple[str, ...]:
+    """Default DNS resolver used by the outbox worker (blocking; run in a thread)."""
+    infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    return tuple(dict.fromkeys(info[4][0] for info in infos))
+
+
+def resolve_public_addresses(
+    host: str, resolver: Callable[[str], Sequence[str]]
+) -> tuple[str, ...]:
+    """Resolve a host and require every answer to be a global address."""
+    host = _validate_host(host)
+    try:
+        raw_addresses = resolver(host)
+    except Exception as exc:  # noqa: BLE001 — resolution failure is fail-closed
+        raise AgentAccessError("Agent Server host resolution failed") from exc
+    if not isinstance(raw_addresses, (tuple, list, set, frozenset)):
+        _fail("Agent Server host resolution returned an invalid result")
+    addresses: list[str] = []
+    for raw in raw_addresses:
+        if not isinstance(raw, str):
+            _fail("Agent Server host resolution returned an invalid address")
+        try:
+            address = ipaddress.ip_address(raw)
+        except ValueError as exc:
+            raise AgentAccessError("Agent Server host resolution returned an invalid address") from exc
         if not address.is_global:
-            _fail("Agent Server host is not a public address")
-        return
-
-    labels = host.split(".")
-    if len(labels) < 2:
-        _fail("Agent Server host must be a fully-qualified name")
-    if any(not _HOST_LABEL_RE.match(label) for label in labels):
-        _fail("Agent Server host is invalid")
+            _fail("Agent Server host resolves to a non-public address")
+        addresses.append(str(address))
+    if not addresses:
+        _fail("Agent Server host resolution returned no addresses")
+    return tuple(sorted(set(addresses)))
 
 
-def validate_agent_base_url(raw: object) -> str:
-    """Return a normalized HTTPS/443 Agent Server base URL or fail closed."""
+def validate_agent_base_url(
+    raw: object,
+    *,
+    allowed_hosts: Sequence[str] | None = None,
+    resolved_addresses: Sequence[str] | None = None,
+) -> str:
+    """Return a normalized HTTPS/443 Agent Server base URL or fail closed.
+
+    ``allowed_hosts`` is optional for structural validation; production callers pass
+    the owner-approved policy. ``resolved_addresses`` is optional and, when present,
+    every address must be global.
+    """
     if not isinstance(raw, str):
         _fail("Agent Server URL is missing")
     value = raw.strip()
@@ -110,7 +252,28 @@ def validate_agent_base_url(raw: object) -> str:
     host = parts.hostname
     if not host:
         _fail("Agent Server URL has no host")
-    _validate_host(host.lower())
+    host = _validate_host(host)
+
+    if allowed_hosts is not None:
+        policy = parse_host_allowlist(allowed_hosts)
+        if not policy or not host_allowed(host, policy):
+            _fail("Agent Server host is not in the owner-approved allowlist")
+    if resolved_addresses is not None:
+        if not isinstance(resolved_addresses, (tuple, list, set, frozenset)):
+            _fail("Agent Server resolved addresses are invalid")
+        checked = []
+        for raw_address in resolved_addresses:
+            if not isinstance(raw_address, str):
+                _fail("Agent Server resolved addresses are invalid")
+            try:
+                address = ipaddress.ip_address(raw_address)
+            except ValueError as exc:
+                raise AgentAccessError("Agent Server resolved addresses are invalid") from exc
+            if not address.is_global:
+                _fail("Agent Server host resolves to a non-public address")
+            checked.append(str(address))
+        if not checked:
+            _fail("Agent Server resolved addresses are empty")
 
     path = parts.path or ""
     if path and path != "/":
@@ -128,35 +291,48 @@ def validate_agent_base_url(raw: object) -> str:
     else:
         path = ""
 
-    return urlunsplit(("https", host.lower(), path.rstrip("/"), "", ""))
+    return urlunsplit(("https", host, path.rstrip("/"), "", ""))
 
 
-def _base_from_conversation_url(raw: object) -> str:
+def _base_from_conversation_url(
+    raw: object, *, allowed_hosts: Sequence[str]
+) -> str:
     if not isinstance(raw, str):
         _fail("Conversation URL is missing")
     marker = "/api/conversations/"
     index = raw.find(marker)
     if index <= 0:
         _fail("Conversation URL is invalid")
-    return validate_agent_base_url(raw[:index])
+    return validate_agent_base_url(raw[:index], allowed_hosts=allowed_hosts)
 
 
 def discover_agent_access(
-    conversation: object, expected_conversation_id: str
+    conversation: object,
+    expected_conversation_id: str,
+    *,
+    allowed_hosts: Sequence[str],
+    resolver: Callable[[str], Sequence[str]],
 ) -> AgentAccess:
     """Discover the exact conversation's sandbox Agent Server endpoint and key.
 
     The preferred source is ``sandbox.exposed_urls`` with exactly one
     ``AGENT_SERVER`` entry. ``conversation_url`` is accepted as a compatibility
     fallback because the Cloud API exposes the same runtime origin there. The
-    conversation id must match the requested id, and the key is read from the
-    sandbox object or the legacy top-level conversation field.
+    conversation id must match the requested id, the host must be in the explicit
+    owner allowlist, every resolved address must be public, and the key is read
+    from the sandbox object or the legacy top-level conversation field.
     """
     if not isinstance(conversation, dict):
         _fail("Conversation metadata is missing")
     conversation_id = conversation.get("id")
     if not isinstance(conversation_id, str) or conversation_id != expected_conversation_id:
         _fail("Conversation metadata does not match the target conversation")
+
+    policy = parse_host_allowlist(allowed_hosts)
+    if not policy:
+        _fail("Agent Server host allowlist is missing")
+    if not callable(resolver):
+        _fail("Agent Server DNS resolver is missing")
 
     sandbox = conversation.get("sandbox")
     if not isinstance(sandbox, dict):
@@ -178,9 +354,16 @@ def discover_agent_access(
     if len(matches) > 1:
         _fail("Expected exactly one AGENT_SERVER exposed URL")
     if matches:
-        base_url = validate_agent_base_url(matches[0].get("url"))
+        base_url = validate_agent_base_url(
+            matches[0].get("url"), allowed_hosts=policy
+        )
     else:
-        base_url = _base_from_conversation_url(conversation.get("conversation_url"))
+        base_url = _base_from_conversation_url(
+            conversation.get("conversation_url"), allowed_hosts=policy
+        )
+
+    host = urlsplit(base_url).hostname
+    resolved_addresses = resolve_public_addresses(host, resolver)
 
     key = sandbox.get("session_api_key")
     if key is None:
@@ -191,7 +374,13 @@ def discover_agent_access(
     if not key or len(key) > 4096 or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in key):
         _fail("Session API key is invalid")
 
-    return AgentAccess(base_url=base_url, session_api_key=key, sandbox_id=sandbox_id)
+    return AgentAccess(
+        base_url=base_url,
+        session_api_key=key,
+        sandbox_id=sandbox_id,
+        allowed_hosts=policy,
+        resolved_addresses=resolved_addresses,
+    )
 
 
 def safe_remote_filename(display_name: object, index: int) -> str:
@@ -222,16 +411,11 @@ def build_remote_path(
         raise AgentUploadError("فهرس الملف غير صالح.", transient=False)
 
     filename = safe_remote_filename(display_name, index)
-    path = f"/workspace/uploads/{conversation_id}/{batch_id}/{filename}"
-    if len(path) > MAX_REMOTE_PATH_LEN or posixpath.normpath(path) != path:
-        raise AgentUploadError("مسار الملف البعيد غير صالح.", transient=False)
-    if not path.startswith("/workspace/uploads/"):
-        raise AgentUploadError("مسار الملف البعيد خارج مساحة الرفع.", transient=False)
-    return path
+    return f"/workspace/uploads/{conversation_id}/{batch_id}/{filename}"
 
 
 def _upload_filename(remote_path: str) -> str:
-    return remote_path.rsplit("/", 1)[-1] or "file"
+    return remote_path.rsplit("/", 1)[-1]
 
 
 async def upload_file(
@@ -240,13 +424,15 @@ async def upload_file(
     data: bytes,
     *,
     transport: httpx.AsyncBaseTransport | None = None,
+    resolver: Callable[[str], Sequence[str]] | None = None,
 ) -> None:
     """Upload one bounded file to the documented Agent Server endpoint.
 
     Only ``X-Session-API-Key`` is sent. The Cloud ``Authorization`` header is never
     constructed here. Redirects, including same-origin redirects, are rejected.
     The response must be a JSON object with ``file_size`` equal to the uploaded
-    byte count; anything else fails closed.
+    byte count; anything else fails closed. If ``resolver`` is supplied, DNS is
+    re-checked immediately before the request and a changed answer fails closed.
     """
     if not isinstance(data, (bytes, bytearray)) or not data:
         raise AgentUploadError("الملف فاضي أو غير صالح.", transient=False)
@@ -260,8 +446,25 @@ async def upload_file(
         or "%" in remote_path
     ):
         raise AgentUploadError("مسار الملف البعيد غير صالح.", transient=False)
+    if not access.allowed_hosts:
+        raise AgentUploadError("قائمة مضيفي Agent Server غير مضبوطة.", transient=False)
+    if not access.resolved_addresses:
+        raise AgentUploadError("عنوان Agent Server غير متحقّق.", transient=False)
 
-    base_url = validate_agent_base_url(access.base_url)
+    try:
+        base_url = validate_agent_base_url(
+            access.base_url,
+            allowed_hosts=access.allowed_hosts,
+            resolved_addresses=access.resolved_addresses,
+        )
+        if resolver is not None:
+            host = urlsplit(base_url).hostname
+            fresh = resolve_public_addresses(host, resolver)
+            if set(fresh) != set(access.resolved_addresses):
+                raise AgentAccessError("Agent Server DNS answer changed")
+    except AgentAccessError as exc:
+        raise AgentUploadError("بيانات Agent Server غير صالحة.", transient=False) from exc
+
     url = f"{base_url}{UPLOAD_PATH}"
     headers = {"X-Session-API-Key": access.session_api_key}
     try:
@@ -324,6 +527,10 @@ __all__ = [
     "MAX_REMOTE_FILE_BYTES",
     "build_remote_path",
     "discover_agent_access",
+    "host_allowed",
+    "parse_host_allowlist",
+    "resolve_host_addresses",
+    "resolve_public_addresses",
     "safe_remote_filename",
     "upload_file",
     "validate_agent_base_url",

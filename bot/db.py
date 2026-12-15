@@ -1237,6 +1237,7 @@ class AttachmentItem:
     staging_token: str | None = None
     display_name: str | None = None
     size_bytes: int | None = None
+    content_sha256: str | None = None
     status: str = ATTACHMENT_BATCH_PENDING
     created_at: str | None = None
     updated_at: str | None = None
@@ -1507,6 +1508,7 @@ class Database:
                 staging_token TEXT,
                 display_name  TEXT,
                 size_bytes    INTEGER,
+                content_sha256 TEXT,
                 status        TEXT NOT NULL DEFAULT 'pending',
                 created_at    TEXT,
                 updated_at    TEXT
@@ -1951,6 +1953,11 @@ class Database:
         # Nullable for every legacy/text row; no existing row is reinterpreted.
         if outbox_cols and "attachment_batch_id" not in outbox_cols:
             self._conn.execute("ALTER TABLE outbox ADD COLUMN attachment_batch_id TEXT")
+        attachment_item_cols = {
+            r["name"] for r in self._conn.execute("PRAGMA table_info(attachment_items)")
+        }
+        if attachment_item_cols and "content_sha256" not in attachment_item_cols:
+            self._conn.execute("ALTER TABLE attachment_items ADD COLUMN content_sha256 TEXT")
         creation_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(creation_jobs)")}
         if creation_cols and "client_ref" not in creation_cols:
             self._conn.execute("ALTER TABLE creation_jobs ADD COLUMN client_ref TEXT")
@@ -2400,6 +2407,7 @@ class Database:
         staging_token: str | None = None,
         display_name: str | None = None,
         size_bytes: int | None = None,
+        content_sha256: str | None = None,
         status: str = ATTACHMENT_BATCH_PENDING,
         now: str | None = None,
     ) -> None:
@@ -2410,7 +2418,8 @@ class Database:
         """
         stamp = now or datetime.now(timezone.utc).isoformat()
         self._insert_attachment_item_nocommit(
-            item_id, batch_id, staging_token, display_name, size_bytes, status, stamp
+            item_id, batch_id, staging_token, display_name, size_bytes,
+            content_sha256, status, stamp,
         )
         self._conn.commit()
 
@@ -2421,20 +2430,23 @@ class Database:
         staging_token: str | None,
         display_name: str | None,
         size_bytes: int | None,
+        content_sha256: str | None,
         status: str,
         stamp: str,
     ) -> None:
         """إدراج صف عنصر **جوه معاملة المستدعي** (بدون commit). مصدر واحد للإدراج."""
         self._conn.execute(
             "INSERT INTO attachment_items"
-            "(item_id, batch_id, staging_token, display_name, size_bytes, status, "
-            "created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+            "(item_id, batch_id, staging_token, display_name, size_bytes, "
+            "content_sha256, status, created_at, updated_at) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 item_id,
                 batch_id,
                 staging_token,
                 display_name,
                 None if size_bytes is None else int(size_bytes),
+                content_sha256,
                 status,
                 stamp,
                 stamp,
@@ -2492,6 +2504,7 @@ class Database:
         *,
         size_bytes: int,
         staging_token: str | None = None,
+        content_sha256: str | None = None,
         now: str | None = None,
     ) -> bool:
         """OHB2-LIFE-01/F2 + A4-F5: انتقال **ذرّي مشروط** للعنصر `pending ⇒ stored`.
@@ -2534,13 +2547,14 @@ class Database:
                 return False
             cur = conn.execute(
                 "UPDATE attachment_items SET status=?, size_bytes=?, staging_token=?, "
-                "updated_at=? WHERE item_id=? AND status=? AND EXISTS ("
+                "content_sha256=?, updated_at=? WHERE item_id=? AND status=? AND EXISTS ("
                 "SELECT 1 FROM attachment_batches b WHERE b.batch_id="
                 "attachment_items.batch_id AND b.status=?)",
                 (
                     ATTACHMENT_ITEM_STORED,
                     int(size_bytes),
                     staging_token,
+                    content_sha256,
                     effective_now,
                     item_id,
                     ATTACHMENT_BATCH_PENDING,
@@ -3473,9 +3487,9 @@ class Database:
                 )
             cur = conn.execute(
                 "INSERT INTO attachment_items"
-                "(item_id, batch_id, staging_token, display_name, size_bytes, status, "
-                "created_at, updated_at) "
-                "SELECT ?, ?, ?, ?, ?, ?, ?, ? "
+                "(item_id, batch_id, staging_token, display_name, size_bytes, "
+                "content_sha256, status, created_at, updated_at) "
+                "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? "
                 "WHERE EXISTS (SELECT 1 FROM attachment_batches b "
                 "WHERE b.batch_id=? AND b.telegram_id=? AND b.conversation_id=? "
                 "AND b.status=?)",
@@ -3484,6 +3498,7 @@ class Database:
                     batch.batch_id,
                     staging_token,
                     display_name,
+                    None,
                     None,
                     ATTACHMENT_BATCH_PENDING,
                     now,
@@ -3554,7 +3569,7 @@ class Database:
                 ),
             )
             self._insert_attachment_item_nocommit(
-                item_id, batch_id, staging_token, display_name, None,
+                item_id, batch_id, staging_token, display_name, None, None,
                 ATTACHMENT_BATCH_PENDING, now,
             )
             self._mark_processed_nocommit(
@@ -3587,6 +3602,7 @@ class Database:
             staging_token=row["staging_token"],
             display_name=row["display_name"],
             size_bytes=row["size_bytes"],
+            content_sha256=row["content_sha256"],
             status=row["status"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],

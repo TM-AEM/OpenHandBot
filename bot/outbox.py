@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 
 from telegram.error import TelegramError
@@ -656,7 +657,15 @@ async def _retry_pre_cas(db, bot, item, reason: str, notice: str | None) -> None
         await safe_send(bot, item.chat_id, notice)
 
 
-async def _upload_attachment_batch(db, store, item, conv: dict) -> None:
+async def _upload_attachment_batch(
+    db,
+    store,
+    item,
+    conv: dict,
+    *,
+    allowed_hosts,
+    resolver,
+) -> None:
     """Upload every stored file of one dispatching batch, in stable order."""
     batch = db.get_attachment_batch(item.attachment_batch_id, telegram_id=item.chat_id)
     if batch is None or batch.conversation_id != item.conversation_id:
@@ -667,12 +676,20 @@ async def _upload_attachment_batch(db, store, item, conv: dict) -> None:
     if not items:
         raise agent_files.AgentUploadError("دفعة المرفقات لا تحتوي ملفات.", transient=False)
 
-    access = agent_files.discover_agent_access(conv, item.conversation_id)
+    access = await asyncio.to_thread(
+        agent_files.discover_agent_access,
+        conv,
+        item.conversation_id,
+        allowed_hosts=allowed_hosts,
+        resolver=resolver,
+    )
     for index, attachment in enumerate(items, 1):
         if (
             attachment.status != db_module.ATTACHMENT_ITEM_STORED
             or not isinstance(attachment.staging_token, str)
             or not attachment.staging_token
+            or not isinstance(attachment.content_sha256, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", attachment.content_sha256)
             or isinstance(attachment.size_bytes, bool)
             or not isinstance(attachment.size_bytes, int)
             or attachment.size_bytes <= 0
@@ -680,7 +697,11 @@ async def _upload_attachment_batch(db, store, item, conv: dict) -> None:
         ):
             raise agent_files.AgentUploadError("ملف مرفق غير مكتمل أو غير صالح.", transient=False)
         try:
-            data = store.read(attachment.staging_token, attachment.size_bytes)
+            data = store.read(
+                attachment.staging_token,
+                attachment.size_bytes,
+                expected_sha256=attachment.content_sha256,
+            )
         except Exception as exc:  # noqa: BLE001 — staging failure is a safe local rejection
             raise agent_files.AgentUploadError("تعذّر قراءة ملف المرفق.", transient=False) from exc
         remote_path = agent_files.build_remote_path(
@@ -689,7 +710,7 @@ async def _upload_attachment_batch(db, store, item, conv: dict) -> None:
             index,
             attachment.display_name,
         )
-        await agent_files.upload_file(access, remote_path, data)
+        await agent_files.upload_file(access, remote_path, data, resolver=resolver)
 
 
 async def _post_claimed(
@@ -701,6 +722,8 @@ async def _post_claimed(
     on_sent=None,
     attachment_store=None,
     remote_delivery_enabled: bool = False,
+    attachment_host_allowlist=(),
+    attachment_host_resolver=None,
 ) -> None:
     """يحاول الـ POST لعنصر محجوز (claimed) ولسه الإرسال مابدأش.
 
@@ -816,12 +839,31 @@ async def _post_claimed(
                         bot, chat_id, "تعذّر إرسال المرفقات: الإرسال البعيد غير مفعّل."
                     )
                 return
+            if not attachment_host_allowlist:
+                db.set_outbox_status_if_in(
+                    outbox_id, OUTBOX_FAILED, now_iso(), {OUTBOX_CLAIMED},
+                    "attachment_host_allowlist_missing",
+                )
+                if not _tombstoned(db, conversation_id):
+                    await safe_send(
+                        bot, chat_id,
+                        "تعذّر إرسال المرفقات: قائمة مضيفي Agent Server غير مضبوطة.",
+                    )
+                return
+            resolver = attachment_host_resolver or agent_files.resolve_host_addresses
             try:
                 # Re-read after resume so the sandbox's current exposed URLs are used.
                 conv = await get_conversation(client, conversation_id)
                 if not conv:
                     raise agent_files.AgentAccessError("Sandbox metadata is missing")
-                await _upload_attachment_batch(db, attachment_store, item, conv)
+                await _upload_attachment_batch(
+                    db,
+                    attachment_store,
+                    item,
+                    conv,
+                    allowed_hosts=attachment_host_allowlist,
+                    resolver=resolver,
+                )
             except agent_files.AgentUploadError as exc:
                 if exc.transient:
                     await _retry_pre_cas(
@@ -1135,6 +1177,8 @@ class OutboxWorker(_BaseWorker):
         on_sent=None,
         attachment_store=None,
         attachment_remote_delivery_enabled: bool = False,
+        attachment_host_allowlist=(),
+        attachment_host_resolver=None,
     ) -> None:
         super().__init__(client, db, bot, poll_interval=poll_interval, max_idle=max_idle)
         self._on_sent = on_sent
@@ -1142,6 +1186,8 @@ class OutboxWorker(_BaseWorker):
         self._attachment_remote_delivery_enabled = bool(
             attachment_remote_delivery_enabled
         )
+        self._attachment_host_allowlist = tuple(attachment_host_allowlist)
+        self._attachment_host_resolver = attachment_host_resolver
 
     def _claim(self):
         # قراءة ساعة واحدة: نفس اللحظة بتحدّد حدّ النضج ووقت الحجز، فمفيش عدم اتّساق
@@ -1158,6 +1204,8 @@ class OutboxWorker(_BaseWorker):
             on_sent=self._on_sent,
             attachment_store=self._attachment_store,
             remote_delivery_enabled=self._attachment_remote_delivery_enabled,
+            attachment_host_allowlist=self._attachment_host_allowlist,
+            attachment_host_resolver=self._attachment_host_resolver,
         )
 
     def _is_retry_pending(self, item) -> bool:

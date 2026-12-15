@@ -76,7 +76,9 @@ worker/process/مالك قاعدة تاني.
 """
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import threading
 import secrets
 import stat as _stat
@@ -372,6 +374,17 @@ def _read_head(path: Path) -> bytes:
         return handle.read(_HEAD_BYTES)
 
 
+def _sha256_path(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(str(path), "rb") as handle:
+        while True:
+            chunk = handle.read(65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def precheck_rejection(
     display_name: str | None,
     declared_size: int | None,
@@ -577,12 +590,20 @@ class StagingStore:
     def max_bytes(self) -> int:
         return self._max_bytes
 
-    def read(self, token: str, expected_size: int) -> bytes:
+    def read(
+        self,
+        token: str,
+        expected_size: int,
+        *,
+        expected_sha256: str | None = None,
+    ) -> bytes:
         """Read one stored attachment by opaque token, with strict bounds.
 
         The token is a single safe path component, the file is opened with
         ``O_NOFOLLOW``, must be a regular file inside the staging root, and its
-        exact size must match the DB row. Any mismatch fails closed.
+        exact size must match the DB row. When ``expected_sha256`` is supplied,
+        the bytes must match it too, which detects a same-size replacement.
+        Any mismatch fails closed.
         """
         if (
             not isinstance(token, str)
@@ -597,6 +618,11 @@ class StagingStore:
             or expected_size > self._max_bytes
         ):
             raise StagingError("حجم ملف المرفق غير صالح")
+        if expected_sha256 is not None and (
+            not isinstance(expected_sha256, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256)
+        ):
+            raise StagingError("بصمة ملف المرفق غير صالحة")
         path = self._root / token
         if not _is_within(self._root, path):
             raise StagingError("مسار ملف المرفق خارج الـ staging")
@@ -621,6 +647,11 @@ class StagingStore:
             data = b"".join(chunks)
             if len(data) != expected_size:
                 raise StagingError("قراءة ملف المرفق غير مكتملة")
+            if (
+                expected_sha256 is not None
+                and hashlib.sha256(data).hexdigest() != expected_sha256
+            ):
+                raise StagingError("محتوى ملف المرفق تغيّر بعد التخزين")
             return data
         finally:
             os.close(fd)
@@ -860,7 +891,15 @@ class StagingStore:
         return path, token, cap
 
     def _store_finalize(
-        self, *, item_id: str, path, token: str, cap: int, written: int, head: bytes
+        self,
+        *,
+        item_id: str,
+        path,
+        token: str,
+        cap: int,
+        written: int,
+        head: bytes,
+        digest: str,
     ) -> StageResult:
         """بعد الكتابة والتحقّق: الانتقال لـ `stored` **أو** حذف البايتات والرفض.
 
@@ -885,6 +924,7 @@ class StagingStore:
                 item_id,
                 size_bytes=written,
                 staging_token=token,
+                content_sha256=digest,
                 now=finalize_now.isoformat(),
             )
         except Exception as exc:  # noqa: BLE001 — فشل قاعدة ⇒ رفض مغلق
@@ -904,9 +944,9 @@ class StagingStore:
     def _store_write(
         self, *, path, chunks, cap: int, item_id: str, token: str
     ):
-        """خطوة الإدخال/الإخراج البحتة: كتابة مقيّدة + قراءة البصمة.
+        """خطوة الإدخال/الإخراج البحتة: كتابة مقيّدة + قراءة البصمة + SHA-256.
 
-        ترجّع `StageResult` عند فشل الكتابة، أو `(written, head)` عند النجاح.
+        ترجّع `StageResult` عند فشل الكتابة، أو `(written, head, digest)` عند النجاح.
         """
         try:
             written = self._write_to_path(path, chunks if chunks is not None else (), cap)
@@ -928,16 +968,17 @@ class StagingStore:
 
         # (3) تحقّق المحتوى الفعلي المكتوب (حجم/بصمة) — مفيش `stored` قبل كده.
         if written <= 0:
-            return written, b""
+            return written, b"", hashlib.sha256(b"").hexdigest()
         try:
             head = _read_head(path)
+            digest = _sha256_path(path)
         except OSError as exc:
             _safe_unlink(path)
             return StageResult(
                 StageStatus.WRITE_FAILED, item_id=item_id, staging_token=token,
                 error=type(exc).__name__,
             )
-        return written, head
+        return written, head, digest
 
     def store(
         self,
@@ -978,9 +1019,10 @@ class StagingStore:
             )
             if isinstance(wrote, StageResult):
                 return wrote
-            written, head = wrote
+            written, head, digest = wrote
             return self._store_finalize(
-                item_id=item_id, path=path, token=token, cap=cap, written=written, head=head
+                item_id=item_id, path=path, token=token, cap=cap,
+                written=written, head=head, digest=digest,
             )
 
     async def store_async(
@@ -1082,9 +1124,10 @@ class StagingStore:
             wrote = _box["wrote"]
             if isinstance(wrote, StageResult):
                 return wrote
-            written, head = wrote
+            written, head, digest = wrote
             return self._store_finalize(
-                item_id=item_id, path=path, token=token, cap=cap, written=written, head=head
+                item_id=item_id, path=path, token=token, cap=cap,
+                written=written, head=head, digest=digest,
             )
 
 

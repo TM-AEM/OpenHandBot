@@ -333,6 +333,7 @@ def build_application(config: Config) -> Application:
                 attachment_remote_delivery_enabled=(
                     config.attachment_remote_delivery_enabled
                 ),
+                attachment_host_allowlist=config.agent_server_host_allowlist,
             )
             application.bot_data["outbox_worker"] = outbox_worker
             outbox_worker.start()

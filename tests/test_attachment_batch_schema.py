@@ -120,6 +120,7 @@ def test_items_table_columns_and_not_null(tmp_path):
         "staging_token",
         "display_name",
         "size_bytes",
+        "content_sha256",
         "status",
         "created_at",
         "updated_at",
@@ -129,7 +130,7 @@ def test_items_table_columns_and_not_null(tmp_path):
     assert info["status"][3] == 1
     assert info["status"][4] == "'pending'"
     # المراجع الاختيارية قابلة للـ NULL (تُملأ في A1).
-    for col in ("staging_token", "display_name", "size_bytes"):
+    for col in ("staging_token", "display_name", "size_bytes", "content_sha256"):
         assert info[col][3] == 0, f"{col} should be nullable"
 
 

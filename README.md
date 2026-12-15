@@ -82,6 +82,7 @@ python main.py
 | `DB_PATH` | اختياري، مسار قاعدة SQLite، الافتراضي `bot_state.sqlite3` |
 | `ATTACHMENT_DOCUMENT_INTAKE_ENABLED` | اختياري، `0` (افتراضي) لإيقاف تخزين مستندات تيليجرام؛ `1` للتفعيل الصريح لمسار التخزين المحلي (`MT-2`) بعد مراجعة `docs/OPERATIONS_RUNBOOK.md` §3 و`OD-03` |
 | `ATTACHMENT_REMOTE_DELIVERY_ENABLED` | اختياري، `0` (افتراضي) لإيقاف رفع المرفقات إلى Agent Server؛ `1` يفعّل الرفع البعيد بعد قبول المالك للمخاطرة الموثّقة في `openhandbot-file-sending-spec.md` |
+| `AGENT_SERVER_HOST_ALLOWLIST` | **مطلوب عند تفعيل الرفع البعيد**: قائمة مضيفين مفصولة بفواصل. عنصر عادي = مطابقة تامة، وعنصر يبدأ بنقطة = لاحقة للمضيفات الفرعية فقط (`.example.com` يطابق `a.example.com` ولا يطابق `example.com` أو `evil-example.com`). اتركه فارغًا مع الرفع البعيد معطّلًا |
 
 ## الاختبار
 
@@ -175,6 +176,12 @@ TELEGRAM-PROMPT-DISPATCH): كل `update_id` بيعدّي حاجز الإدخال
 > الصلاحية داخل ذاكرة البوت، والوجهة من بيانات الـ sandbox الرسمية أو `conversation_url` فقط). القيمة الافتراضية `0`
 > تعني رفضًا مغلقًا بلا رفع. السجلات أدناه محفوظة تاريخيًّا.
 > تعليمات التنفيذ: [docs/spikes/TERMUX-FILE-UPLOAD-SPIKE.md](docs/spikes/TERMUX-FILE-UPLOAD-SPIKE.md).
+>
+> **`OHB2-FILE-SENDING-SECURITY-HARDENING`:** الرفع البعيد لا يعمل إلا مع
+> `AGENT_SERVER_HOST_ALLOWLIST` صريحة (مطابقة تامة أو لاحقة `.example.com` للمضيفات
+> الفرعية فقط). أي مضيف غير مسموح، أو عنوان DNS خاص/محلي، أو إعادة توجيه، أو مفتاح
+> جلسة غير صالح ⇒ رفض مغلق. لا توجد لاحقة رسمية مفترضة، ولا يتم اشتقاق المضيف من
+> رسالة تيليجرام. راجع `docs/OPERATIONS_RUNBOOK.md` §3 للتفاصيل والحدود.
 
 **الوضع التاريخي قبل 2026-12-13 (محفوظ):**
 

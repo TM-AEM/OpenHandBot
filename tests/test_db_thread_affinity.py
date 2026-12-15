@@ -59,6 +59,7 @@ KNOWN_EXTERNAL_OFFLOAD_TARGETS = frozenset(
     {
         "self._sync_lock.acquire",  # threading.Lock.acquire (bot/attachments.py)
         "_done.wait",  # threading.Event.wait (bot/attachments.py)
+        "agent_files.discover_agent_access",  # DNS resolution in bot/outbox.py
     }
 )
 
@@ -274,6 +275,7 @@ EXPECTED_RUNTIME_OFFLOAD_SITES = frozenset(
         ("bot/attachments.py", "store_async", "external", "_done.wait"),
         ("bot/attachments.py", "sweep_async", "repo", "_sweep_fs_tail"),
         ("bot/handlers.py", "_download_attachment_chunks", "repo", "_read_local_capped"),
+        ("bot/outbox.py", "_upload_attachment_batch", "external", "agent_files.discover_agent_access"),
     }
 )
 

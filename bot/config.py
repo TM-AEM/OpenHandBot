@@ -6,6 +6,8 @@ from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
+from . import agent_files
+
 
 @dataclass(frozen=True)
 class Config:
@@ -24,8 +26,10 @@ class Config:
     # النصوص/الأزرار ولا مسار رفض الوسائط غير المدعومة (اللي يفضل شغّالًا).
     attachment_document_intake_enabled: bool = False
     # Owner-authorized remote upload. Off by default; requires the explicit
-    # environment switch and the existing local document intake.
+    # environment switch, the existing local document intake, and an explicit
+    # owner-approved host allowlist.
     attachment_remote_delivery_enabled: bool = False
+    agent_server_host_allowlist: tuple[str, ...] = ()
 
     @property
     def secrets(self) -> tuple[str, ...]:
@@ -196,6 +200,20 @@ def load_config(env: dict | None = None) -> Config:
     attachment_remote_delivery_enabled = _parse_bool(
         env, "ATTACHMENT_REMOTE_DELIVERY_ENABLED", False
     )
+    try:
+        agent_server_host_allowlist = agent_files.parse_host_allowlist(
+            _clean(env, "AGENT_SERVER_HOST_ALLOWLIST")
+        )
+    except agent_files.AgentAccessError as exc:
+        raise ConfigError(
+            "AGENT_SERVER_HOST_ALLOWLIST غير صالح: استخدم مضيفًا كاملًا أو "
+            "لاحقة تبدأ بنقطة مثل .example.com"
+        ) from exc
+    if attachment_remote_delivery_enabled and not agent_server_host_allowlist:
+        raise ConfigError(
+            "AGENT_SERVER_HOST_ALLOWLIST مطلوب عند تفعيل "
+            "ATTACHMENT_REMOTE_DELIVERY_ENABLED"
+        )
 
     return Config(
         telegram_bot_token=token,
@@ -208,4 +226,5 @@ def load_config(env: dict | None = None) -> Config:
         db_path=db_path,
         attachment_document_intake_enabled=attachment_document_intake_enabled,
         attachment_remote_delivery_enabled=attachment_remote_delivery_enabled,
+        agent_server_host_allowlist=agent_server_host_allowlist,
     )

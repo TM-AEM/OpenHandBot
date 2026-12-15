@@ -131,3 +131,54 @@ def test_rejection_message_does_not_leak_url_credentials():
 # =====================================================================
 # (الحقل مش موجود في `Config` خلاص، فمفيش عقد يتختبر).
 # =====================================================================
+
+
+def test_secrets_and_repr_do_not_leak_credentials():
+    cfg = load_config(
+        {
+            "TELEGRAM_BOT_TOKEN": TOKEN,
+            "OPENHANDS_API_KEY": KEY,
+            "ALLOWED_TELEGRAM_ID": "123",
+        }
+    )
+    assert cfg.secrets == (TOKEN, KEY)
+    text = repr(cfg)
+    assert TOKEN not in text and KEY not in text
+
+
+def test_parse_ids_skips_empty_chunks_and_rejects_empty_result():
+    cfg = load_config(
+        {
+            "TELEGRAM_BOT_TOKEN": TOKEN,
+            "OPENHANDS_API_KEY": KEY,
+            "ALLOWED_TELEGRAM_ID": "123,",
+        }
+    )
+    assert cfg.allowed_telegram_ids == frozenset({123})
+    with pytest.raises(ConfigError):
+        load_config(
+            {
+                "TELEGRAM_BOT_TOKEN": TOKEN,
+                "OPENHANDS_API_KEY": KEY,
+                "ALLOWED_TELEGRAM_ID": ",",
+            }
+        )
+
+
+def test_invalid_notifier_interval_values_are_rejected():
+    for value in ("abc", "4"):
+        with pytest.raises(ConfigError):
+            load_config(
+                {
+                    "TELEGRAM_BOT_TOKEN": TOKEN,
+                    "OPENHANDS_API_KEY": KEY,
+                    "ALLOWED_TELEGRAM_ID": "123",
+                    "NOTIFIER_INTERVAL": value,
+                }
+            )
+
+
+def test_loopback_helper_rejects_empty_host():
+    from bot import config
+
+    assert config._is_loopback_host("") is False

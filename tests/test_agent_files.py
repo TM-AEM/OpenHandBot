@@ -18,6 +18,12 @@ CHAT = OWNER
 CID = "c" * 32
 NOW = datetime.now(timezone.utc)
 NOW_ISO = NOW.isoformat()
+ALLOWED_HOSTS = ("agent.example.com",)
+RESOLVED = ("93.184.216.34",)
+
+
+def _resolve(_host: str) -> tuple[str, ...]:
+    return RESOLVED
 
 
 def _conv(exposed: list[dict] | None = None) -> dict:
@@ -33,15 +39,15 @@ def _conv(exposed: list[dict] | None = None) -> dict:
             if exposed is not None
             else [
                 {"name": "OTHER", "url": "https://evil.example"},
-                {"name": "AGENT_SERVER", "url": "https://agent.example"},
+                {"name": "AGENT_SERVER", "url": "https://agent.example.com"},
             ],
         },
     }
 
 
 def test_discover_agent_access_selects_only_agent_server() -> None:
-    access = agent_files.discover_agent_access(_conv(), CID)
-    assert access.base_url == "https://agent.example"
+    access = agent_files.discover_agent_access(_conv(), CID, allowed_hosts=ALLOWED_HOSTS, resolver=_resolve)
+    assert access.base_url == "https://agent.example.com"
     assert access.session_api_key == "s" * 32
     assert access.sandbox_id == "sandbox_1"
 
@@ -58,8 +64,8 @@ def test_discover_agent_access_selects_only_agent_server() -> None:
             "sandbox": {
                 "status": "RUNNING",
                 "exposed_urls": [
-                    {"name": "AGENT_SERVER", "url": "https://a.example"},
-                    {"name": "AGENT_SERVER", "url": "https://b.example"},
+                    {"name": "AGENT_SERVER", "url": "https://a.example.com"},
+                    {"name": "AGENT_SERVER", "url": "https://b.example.com"},
                 ],
             },
         },
@@ -68,7 +74,7 @@ def test_discover_agent_access_selects_only_agent_server() -> None:
 )
 def test_discover_agent_access_rejects_missing_duplicate_or_wrong_conversation(conv) -> None:
     with pytest.raises(agent_files.AgentAccessError):
-        agent_files.discover_agent_access(conv, CID)
+        agent_files.discover_agent_access(conv, CID, allowed_hosts=ALLOWED_HOSTS, resolver=_resolve)
 
 
 @pytest.mark.parametrize(
@@ -76,12 +82,12 @@ def test_discover_agent_access_rejects_missing_duplicate_or_wrong_conversation(c
     [
         "http://agent.example",
         "https://user:pass@agent.example",
-        "https://agent.example/path?q=1",
-        "https://agent.example/path#frag",
-        "https://agent.example/../escape",
-        "https://agent.example:0",
-        "https://agent.example:99999",
-        "https://agent.example:8443",
+        "https://agent.example.com/path?q=1",
+        "https://agent.example.com/path#frag",
+        "https://agent.example.com/../escape",
+        "https://agent.example.com:0",
+        "https://agent.example.com:99999",
+        "https://agent.example.com:8443",
         "ftp://agent.example",
         "https:///missing-host",
     ],
@@ -89,24 +95,24 @@ def test_discover_agent_access_rejects_missing_duplicate_or_wrong_conversation(c
 def test_discover_agent_access_rejects_unsafe_urls(url) -> None:
     conv = _conv([{"name": "AGENT_SERVER", "url": url}])
     with pytest.raises(agent_files.AgentAccessError):
-        agent_files.discover_agent_access(conv, CID)
+        agent_files.discover_agent_access(conv, CID, allowed_hosts=ALLOWED_HOSTS, resolver=_resolve)
 
 
 def test_discover_agent_access_rejects_invalid_session_key() -> None:
     conv = _conv()
     conv["sandbox"]["session_api_key"] = "bad key"
     with pytest.raises(agent_files.AgentAccessError):
-        agent_files.discover_agent_access(conv, CID)
+        agent_files.discover_agent_access(conv, CID, allowed_hosts=ALLOWED_HOSTS, resolver=_resolve)
 
 
 def test_discover_agent_access_supports_conversation_url_and_top_level_key() -> None:
     conv = {
         "id": CID,
-        "conversation_url": f"https://agent.example/api/conversations/{CID}",
+        "conversation_url": f"https://agent.example.com/api/conversations/{CID}",
         "session_api_key": "s" * 32,
     }
-    access = agent_files.discover_agent_access(conv, CID)
-    assert access.base_url == "https://agent.example"
+    access = agent_files.discover_agent_access(conv, CID, allowed_hosts=ALLOWED_HOSTS, resolver=_resolve)
+    assert access.base_url == "https://agent.example.com"
     assert access.session_api_key == "s" * 32
     assert access.sandbox_id == ""
 
@@ -135,9 +141,11 @@ def test_upload_file_sends_exact_bytes_and_key_query_without_authorization() -> 
 
     async def run() -> None:
         access = agent_files.AgentAccess(
-            base_url="https://agent.example",
+            base_url="https://agent.example.com",
             session_api_key="k" * 32,
             sandbox_id="sandbox_1",
+            allowed_hosts=ALLOWED_HOSTS,
+            resolved_addresses=RESOLVED,
         )
         await agent_files.upload_file(
             access,
@@ -177,9 +185,11 @@ def test_upload_file_rejects_bad_responses(response) -> None:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)):
             await agent_files.upload_file(
                 agent_files.AgentAccess(
-                    base_url="https://agent.example",
+                    base_url="https://agent.example.com",
                     session_api_key="k" * 32,
                     sandbox_id="sandbox_1",
+                    allowed_hosts=ALLOWED_HOSTS,
+                    resolved_addresses=RESOLVED,
                 ),
                 "/workspace/uploads/c/b/01-a.txt",
                 b"hello",
@@ -198,9 +208,11 @@ def test_upload_file_maps_timeout_to_transient_error() -> None:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)):
             await agent_files.upload_file(
                 agent_files.AgentAccess(
-                    base_url="https://agent.example",
+                    base_url="https://agent.example.com",
                     session_api_key="k" * 32,
                     sandbox_id="sandbox_1",
+                    allowed_hosts=ALLOWED_HOSTS,
+                    resolved_addresses=RESOLVED,
                 ),
                 "/workspace/uploads/c/b/01-a.txt",
                 b"hello",
@@ -224,9 +236,11 @@ def test_upload_file_rejects_empty_or_oversized_payload_without_request() -> Non
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)):
             await agent_files.upload_file(
                 agent_files.AgentAccess(
-                    base_url="https://agent.example",
+                    base_url="https://agent.example.com",
                     session_api_key="k" * 32,
                     sandbox_id="sandbox_1",
+                    allowed_hosts=ALLOWED_HOSTS,
+                    resolved_addresses=RESOLVED,
                 ),
                 "/workspace/uploads/c/b/01-a.txt",
                 data,
@@ -273,6 +287,7 @@ def _seed_batch(db: Database, *, status: str = "pending") -> None:
         staging_token="token_1",
         display_name="a.txt",
         size_bytes=3,
+        content_sha256="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
         status="stored",
         now=NOW_ISO,
     )
@@ -505,7 +520,7 @@ def test_post_claimed_uploads_then_sends_prompt_with_path(tmp_path, monkeypatch)
     db, store, item = _post_claimed_item(tmp_path)
     uploaded: list[tuple[agent_files.AgentAccess, str, bytes]] = []
 
-    async def fake_upload(access, remote_path, data):
+    async def fake_upload(access, remote_path, data, **kwargs):
         uploaded.append((access, remote_path, data))
 
     monkeypatch.setattr(agent_files, "upload_file", fake_upload)
@@ -518,6 +533,8 @@ def test_post_claimed_uploads_then_sends_prompt_with_path(tmp_path, monkeypatch)
             item,
             attachment_store=store,
             remote_delivery_enabled=True,
+            attachment_host_allowlist=ALLOWED_HOSTS,
+            attachment_host_resolver=_resolve,
         )
     )
 
@@ -556,7 +573,7 @@ def test_post_claimed_permanent_upload_error_fails_batch(tmp_path, monkeypatch) 
 
     db, store, item = _post_claimed_item(tmp_path)
 
-    async def fail_upload(access, remote_path, data):
+    async def fail_upload(access, remote_path, data, **kwargs):
         raise agent_files.AgentUploadError("bad endpoint", transient=False)
 
     monkeypatch.setattr(agent_files, "upload_file", fail_upload)
@@ -570,6 +587,8 @@ def test_post_claimed_permanent_upload_error_fails_batch(tmp_path, monkeypatch) 
             item,
             attachment_store=store,
             remote_delivery_enabled=True,
+            attachment_host_allowlist=ALLOWED_HOSTS,
+            attachment_host_resolver=_resolve,
         )
     )
     assert client.sent == []
