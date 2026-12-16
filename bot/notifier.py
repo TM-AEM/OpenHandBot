@@ -58,6 +58,18 @@ STATUS_MESSAGES = {
     SANDBOX_ERROR: "❌ حدث خطأ في بيئة تنفيذ OpenHands.",
 }
 _DEFAULT_MESSAGE = "⚠️ تغيّرت حالة المحادثة."
+_FINAL_REPLY_LABEL = "\n\nرد الـ agent:\n"
+
+
+def _append_final_reply(message: str, reply: str | None) -> str:
+    """Append the final agent response to the notification text.
+
+    The response is intentionally not stored in ``notification_inbox`` because that
+    table has a small display cap; it is fetched when the durable event is delivered.
+    """
+    if not reply:
+        return message
+    return f"{message}{_FINAL_REPLY_LABEL}{reply}"
 
 
 def _retry_after_seconds(exc: RetryAfter) -> float:
@@ -376,6 +388,23 @@ class Notifier:
             )
             return True
 
+    async def _final_reply(self, conversation_id: str, status: str | None) -> str | None:
+        """Return the agent's final response only for confirmed completion.
+
+        ``finished`` is the authoritative completion status. Other terminal states
+        (error/stuck/waiting_for_confirmation) still get their status notification,
+        but must not be treated as a completed final response.
+        """
+        if status != "finished":
+            return None
+        getter = getattr(self._client, "get_last_reply", None)
+        if not callable(getter):
+            return None
+        reply = await getter(conversation_id)
+        if not isinstance(reply, str) or not reply.strip():
+            return None
+        return reply
+
     async def _deliver_pending_event(self, item) -> None:
         """يبعت حدثًا معلّقًا (استرجاع) ويحدّث حالته. الحدث **بيفضل موجود** دايمًا.
 
@@ -392,7 +421,10 @@ class Notifier:
         if self._allowed_chats is not None and dest not in self._allowed_chats:
             dest = self._chat_id
         try:
-            await send_long(dest, item.message, self._bot)
+            final_reply = await self._final_reply(
+                item.conversation_id, item.transition_status
+            )
+            await send_long(dest, _append_final_reply(item.message, final_reply), self._bot)
         except RetryAfter as exc:
             self._db.set_inbox_retry_deadline(
                 item.id, self._deadline_iso(_retry_after_seconds(exc))
@@ -566,7 +598,11 @@ class Notifier:
             return
 
         try:
-            await send_long(self._chat_id, format_notification(conv, status, self._base_url), self._bot)
+            final_reply = await self._final_reply(cid, status)
+            message = _append_final_reply(
+                format_notification(conv, status, self._base_url), final_reply
+            )
+            await send_long(self._chat_id, message, self._bot)
         except RetryAfter as exc:
             # OHB2-08-02R: تليجرام طلب انتظار (429). **مش** فشل دائم: ما نزوّدش عدّاد
             # المحاولات، وما نعلّمش الحالة. نسجّل موعد إعادة محاولة **دائم** (UTC) للمحادثة
