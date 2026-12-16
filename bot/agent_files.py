@@ -651,18 +651,29 @@ async def _upload_file_impl(
     headers = {"X-Session-API-Key": access.session_api_key}
     try:
         # Only the private test helper supplies a transport; production always pins.
-        if transport is None:
+        owns_transport = transport is None
+        if owns_transport:
             transport = PinnedAsyncHTTPTransport(
                 pinned_addresses,
                 expected_host=host,
             )
-        async with httpx.AsyncClient(
-            timeout=UPLOAD_TIMEOUT_SECONDS,
-            follow_redirects=False,
-            trust_env=False,
-            verify=True,
-            transport=transport,
-        ) as client:
+        try:
+            client = httpx.AsyncClient(
+                timeout=UPLOAD_TIMEOUT_SECONDS,
+                follow_redirects=False,
+                trust_env=False,
+                verify=True,
+                transport=transport,
+            )
+        except BaseException:
+            if owns_transport:
+                try:
+                    await transport.aclose()
+                except BaseException:
+                    # The constructor failure is the primary error; never mask it.
+                    pass
+            raise
+        async with client:
             response = await client.post(
                 url,
                 params={"path": remote_path},

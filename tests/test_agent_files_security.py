@@ -1079,9 +1079,58 @@ def test_public_upload_file_has_no_transport_override() -> None:
 
 def test_public_upload_closes_pinned_transport_on_success(monkeypatch) -> None:
     backend = _RecordingNetworkBackend()
-    _install_recording_pinned_transport(monkeypatch, backend)
+    transport_type = _install_recording_pinned_transport(monkeypatch, backend)
     _run_public_upload()
     assert backend.streams and backend.streams[0].closed == 1
+    assert transport_type.instances and transport_type.instances[0].closed == 1
+
+
+def test_public_upload_closes_pinned_transport_when_client_construction_fails(
+    monkeypatch,
+) -> None:
+    backend = _RecordingNetworkBackend()
+    transport_type = _install_recording_pinned_transport(monkeypatch, backend)
+
+    class _FailingClient:
+        def __init__(self, *_args, **_kwargs):
+            raise RuntimeError("client construction failed")
+
+    monkeypatch.setattr(agent_files.httpx, "AsyncClient", _FailingClient)
+    with pytest.raises(agent_files.AgentUploadError) as exc_info:
+        _run_public_upload()
+
+    assert isinstance(exc_info.value.__cause__, RuntimeError)
+    assert str(exc_info.value.__cause__) == "client construction failed"
+    assert exc_info.value.transient is False
+    assert transport_type.instances and transport_type.instances[0].closed == 1
+    assert backend.connected == []
+    assert backend.streams == []
+
+
+def test_public_upload_preserves_client_error_when_transport_close_fails(
+    monkeypatch,
+) -> None:
+    backend = _RecordingNetworkBackend()
+    transport_type = _install_recording_pinned_transport(monkeypatch, backend)
+
+    async def _failing_close(self) -> None:
+        self.closed += 1
+        raise RuntimeError("transport close failed")
+
+    monkeypatch.setattr(transport_type, "aclose", _failing_close)
+
+    class _FailingClient:
+        def __init__(self, *_args, **_kwargs):
+            raise RuntimeError("client construction failed")
+
+    monkeypatch.setattr(agent_files.httpx, "AsyncClient", _FailingClient)
+    with pytest.raises(agent_files.AgentUploadError) as exc_info:
+        _run_public_upload()
+
+    assert isinstance(exc_info.value.__cause__, RuntimeError)
+    assert str(exc_info.value.__cause__) == "client construction failed"
+    assert transport_type.instances and transport_type.instances[0].closed == 1
+    assert backend.connected == []
 
 
 def test_public_upload_closes_pinned_transport_on_http_error(monkeypatch) -> None:
@@ -1140,13 +1189,34 @@ def test_public_upload_closes_pinned_transport_on_cancellation(monkeypatch) -> N
     assert backend.streams and backend.streams[0].closed == 1
 
 
-def test_real_local_tls_pinned_transport_peer_sni_host_and_certificate(
-    tmp_path, monkeypatch
-) -> None:
-    if shutil.which("openssl") is None:
-        pytest.skip("openssl is required for the local TLS probe")
+def _remove_tls_files(cert, key) -> None:
+    cert.unlink(missing_ok=True)
+    key.unlink(missing_ok=True)
+
+
+def test_tls_material_cleanup_is_scoped_to_test_tmp(tmp_path) -> None:
     cert = tmp_path / "cert.pem"
     key = tmp_path / "key.pem"
+    keep = tmp_path / "keep.txt"
+    cert.write_text("cert", encoding="ascii")
+    key.write_text("key", encoding="ascii")
+    keep.write_text("keep", encoding="ascii")
+
+    _remove_tls_files(cert, key)
+
+    assert not cert.exists()
+    assert not key.exists()
+    assert keep.exists()
+
+
+def test_real_local_tls_pinned_transport_peer_sni_host_and_certificate(
+    tmp_path, monkeypatch, request
+) -> None:
+    cert = tmp_path / "cert.pem"
+    key = tmp_path / "key.pem"
+    request.addfinalizer(lambda: _remove_tls_files(cert, key))
+    if shutil.which("openssl") is None:
+        pytest.skip("openssl is required for the local TLS probe")
     subprocess.run(
         [
             "openssl",
