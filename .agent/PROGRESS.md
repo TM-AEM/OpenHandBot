@@ -7696,3 +7696,129 @@ Keep the notifier and outbox behavior intact.
 - The disabled review subsystem still authorizes through legacy `watched.chat_id`; no
   production path creates new watch rows, so review remains limited to existing legacy rows.
 - Committed and pushed to `origin/main`; no PR/deploy; independent review and CI are not run.
+
+---
+
+# PROGRESS — OHB2-FILE-SENDING-SECURITY-HARDENING (2026-12-11)
+
+## Status
+`DONE` — تنفيذ وتحقّق محلي كامل. `E5` CI و`E6` مراجعة مستقلة و`E7` قبول المالك
+و`E8` رفع حي: **UNVERIFIED / INDEPENDENT_REVIEW_BLOCKED** (غير متاحة في هذه الجلسة).
+
+## Stage 1 — Task intake and requirements contract
+| Field | Value |
+|---|---|
+| Task ID | `OHB2-FILE-SENDING-SECURITY-HARDENING` |
+| Type | security hardening + integration (attachments → outbox → Agent Server) |
+| Requested by | owner (استكمال مسار إرسال الملفات بعد قبول المخاطرة) |
+| Objective | إغلاق F-01..F-09: allowlist صريحة، منع SSRF/rebinding قدر الإمكان، عدم تسريب المفتاح، سلامة staging، عزل الدفعات، دورة حياة terminal، الحذف أثناء الرفع، الفشل المغلق، والاختبارات/التوثيق. |
+| In scope | `bot/agent_files.py`, `bot/config.py`, `bot/app.py`, `bot/outbox.py`, `bot/attachments.py`, `bot/db.py`, `.env.example`, `README.md`, `docs/OPERATIONS_RUNBOOK.md`, اختبارات Python. |
+| Out of scope | PR/push/merge، نشر، رفع حي إلى Agent Server، تغيير معماري، إضافة اعتماديات، تعديلات frontend. |
+
+### Baseline Git state
+- Repo: `/workspace/project/OpenHandBot`; branch: `main`; HEAD: `add69fb1ffe0230330ac7a0104240fa56c6df936`.
+- Working tree: 13 modified + 1 untracked (كلها من هذه المهمة)؛ `git diff --stat` = 13 files changed, 519 insertions(+), 84 deletions(-).
+- لا تغييرات مستخدم أُعيدت أو حُذفت.
+
+### Acceptance criteria
+| # | Criterion | Evidence class |
+|---|---|---|
+| 1 | لا رفع بلا `AGENT_SERVER_HOST_ALLOWLIST` صريحة؛ مطابقة تامة أو `.suffix` للمضيفات الفرعية فقط؛ لا لاحقة افتراضية؛ الإعداد يفشل عند التفعيل بلا قائمة. | E1+E2+E3 |
+| 2 | رفض المضيفات/العناوين الداخلية والغامضة (IP مختصر/بديل، loopback، private، link-local، reserved، Unicode/underscore)، ورفض إجابة DNS غير عامة أو فارغة أو فاشلة. | E3 |
+| 3 | لا `Authorization`، لا متابعة redirects، ولا تسريب للمفتاح/الـ URL في رسائل الخطأ. | E3 |
+| 4 | staging يُقرأ بحجم + SHA-256 مخزّن؛ استبدال ملف بنفس الحجم يُرفض. | E3 |
+| 5 | رفض دفعة مرفقات من محادثة أخرى؛ trigger يعكس sent/unknown/failed/discarded إلى delivered/uncertain/failed. | E3 |
+| 6 | حذف الشات أثناء الرفع يمنع إرسال البرومت؛ فشل رفع جزئي عابر لا يرسل برومت؛ فشل إرسال غامض بعد الرفع لا يُعاد تلقائيًّا. | E3 |
+| 7 | غياب المفتاح/الـ allowlist/البصمة يفشل مغلقًا بلا رفع وبلا إرسال. | E3 |
+| 8 | full pytest + coverage ratchet + pyflakes + compile + bandit + pip-audit + quality gates تنجح. | E1+E3+E4 |
+
+## Stage 2 — Design and impact map
+- **F-01:** `parse_host_allowlist`/`host_allowed` في `agent_files.py`؛ `Config.agent_server_host_allowlist`؛ تمريرها من `app.py` إلى `OutboxWorker` ثم `_post_claimed`.
+- **F-02:** `_validate_host` يرفض IP غير العام والأشكال الرقمية الغامضة والمضيفات المحجوزة؛ `resolve_public_addresses` يتحقق من كل إجابة DNS؛ إعادة التحقق قبل كل رفع.
+- **F-03:** `httpx.AsyncClient(follow_redirects=False, trust_env=False)`؛ هيدر واحد فقط `X-Session-API-Key`؛ رسائل أخطاء ثابتة بلا URL/مفتاح.
+- **F-04:** `content_sha256` في `attachment_items` (schema + migration)، `_sha256_path` أثناء التخزين، `StagingStore.read(expected_sha256=...)`.
+- **F-05/F-06:** `attachment_batch_id` موجود؛ التحقق من تطابق المحادثة؛ trigger terminal mirroring.
+- **F-07:** فحص الحذف بعد الرفع وقبل CAS الإرسال؛ transient upload → `_retry_pre_cas` بلا برومت؛ unknown بعد CAS لا يُعاد.
+- **F-08:** غياب المفتاح/الـ allowlist/البصمة → `AgentAccessError`/`AgentUploadError` permanent → `failed` بلا إرسال.
+- **F-09:** اختبارات أمنية جديدة + تحديث توقعات schema/offload inventory + توثيق.
+- **Rejected alternatives:** افتراض لاحقة `all-hands.dev` (لا دليل ملكية)؛ الاعتماد على URL من رسالة تيليجرام؛ تخطي DNS check؛ إعادة الإرسال بعد CAS (يكسر at-most-once)؛ تخزين المفتاح أو طباعته.
+- **Risk tier:** High (schema/outbox/auth/secrets)، Medium (config)، Low (docs).
+
+## Stage 3 — Test-first implementation
+- أُضيف `tests/test_agent_files_security.py` (83 اختبارًا/حالة) يغطي F-01..F-09 ومسارات الأخطاء.
+- حُدّثت `tests/test_agent_files.py` للتوقيع الجديد + بصمة المحتوى.
+- حُدّثت `tests/test_attachment_batch_schema.py` لعمود `content_sha256`.
+- حُدّث `tests/test_db_thread_affinity.py` بقصد لإضافة موقع DNS offload الجديد.
+- أُضيفت اختبارات `bot/config.py` للأسرار/repr والفروع المتبقية.
+
+## Stage 4 — Risk-based verification
+| # | Criterion | Class | What ran | Result |
+|---|---|---|---|---|
+| 1 | allowlist/config | E1+E2+E3 | `tests/test_agent_files_security.py`, `tests/test_config.py` | PASS |
+| 2 | SSRF/DNS | E3 | security tests + probes | PASS |
+| 3 | credentials/redirects | E3 | `test_redirect_is_not_followed_and_key_is_not_forwarded`, `test_upload_error_does_not_echo_key_or_url` | PASS |
+| 4 | staging SHA-256 | E3 | `test_staging_read_rejects_same_size_replacement`, `test_staging_store_records_hash` | PASS |
+| 5 | isolation/trigger | E3 | `test_outbox_rejects_batch_from_another_conversation`, `test_outbox_trigger_mirrors_terminal_states` | PASS |
+| 6 | lifecycle | E3 | `test_chat_deleted_during_upload_is_not_sent`, `test_partial_upload_transient_error_retries_without_prompt`, `test_uncertain_send_after_upload_is_not_retried` | PASS |
+| 7 | fail closed | E3 | `test_missing_hash_fails_closed_without_upload`, `test_missing_allowlist_fails_closed_without_upload`, `test_session_key_unavailable_on_later_read_fails_closed` | PASS |
+| 8 | full/static/gates | E1+E3+E4 | commands below | PASS |
+
+```text
+$ python -m pytest -q
+3305 passed, 60 subtests passed in 353.09s
+
+$ python -m pytest -q --cov=bot --cov=main --cov-report=term --cov-report=json:coverage.json
+TOTAL 9656 statements, 1046 missed, 89% (8610 covered)
+coverage ratchet: current=8610/9656 (8916 bp) >= baseline=8307/9321 (8912 bp) → PASS
+
+$ python -m pyflakes bot/ automation/ tools/ main.py tests/
+PYFLAKES:0
+
+$ python -m compileall -q bot automation tools main.py
+COMPILE:0
+
+$ python -m bandit -q -r bot/ automation/ tools/ main.py -lll -s B613
+BANDIT:0
+
+$ python -m pip_audit -r requirements-dev.txt
+No known vulnerabilities found
+
+$ python3 tools/check_quality_gates.py
+quality gates: OK
+
+$ git diff --check
+DIFFCHECK:0
+```
+
+## Stage 5 — Code quality / self-review
+- أُزيلت فروع دفاعية غير قابلة للوصول (path length/normalisation بعد تحقق المكوّنات) لتقليل التعقيد وتغطية أفضل.
+- لا debug/temp/TODO، لا أسرار، لا اعتماديات جديدة، ولا تغيير سلوك خارج النطاق.
+- self-review فقط (E0/E1)؛ ليس مراجعة مستقلة.
+
+## Stage 6 — Delivery gate
+- **E5 CI:** `UNVERIFIED` — لم يُشغَّل push/CI في هذه الجلسة.
+- **E6 independent review:** `INDEPENDENT_REVIEW_BLOCKED` — لا هوية مراجع منفصلة.
+- **E7 owner acceptance:** `UNVERIFIED`.
+- **E8 live upload:** `UNVERIFIED` — لم يُجرَ اتصال إنتاجي.
+- **Residual risks:** DNS rebinding غير مُزال نهائيًّا (التحقق قبل الاتصال فقط)؛ فشل رفع جزئي قد يترك ملفات بعيدة يتيمة؛ الرفع ليس exactly-once؛ الصفوف القديمة بلا `content_sha256` تفشل مغلقًا وتحتاج إعادة رفع.
+
+## Changed-file manifest
+| Path | Change |
+|---|---|
+| `bot/agent_files.py` | allowlist، DNS validation/recheck، URL/host hardening، upload resolver، إزالة فروع ميتة. |
+| `bot/config.py` | `agent_server_host_allowlist` + إلزامه عند تفعيل الرفع البعيد. |
+| `bot/app.py` | تمرير allowlist إلى `OutboxWorker`. |
+| `bot/outbox.py` | تمرير allowlist/resolver، فشل مغلق عند غيابها، DNS offload، SHA-256 read. |
+| `bot/attachments.py` | `_sha256_path`، `content_sha256` عبر التخزين، `read(expected_sha256=...)`. |
+| `bot/db.py` | عمود `content_sha256` + migration + تمريره في insert/update/row mapping. |
+| `.env.example`, `README.md`, `docs/OPERATIONS_RUNBOOK.md` | توثيق allowlist والحدود الأمنية. |
+| `tests/test_agent_files.py` | تحديث توقيع discovery/upload + hash. |
+| `tests/test_agent_files_security.py` | اختبارات F-01..F-09 ومسارات الأخطاء. |
+| `tests/test_attachment_batch_schema.py`, `tests/test_db_thread_affinity.py`, `tests/test_config.py` | تحديث التوقعات وإضافة تغطية. |
+
+## Final Git state
+- Branch `main`; HEAD `add69fb1ffe0230330ac7a0104240fa56c6df936`; التغييرات محلية غير ملتزَمة.
+- لا commit/push/PR/merge/release/deploy.
+
+## Next step
+- مراجعة مستقلة (E6) على فرع `agent/*`، ثم CI (E5)، ثم قبول المالك (E7) ورفع حي واحد (E8).
