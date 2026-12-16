@@ -1,5 +1,9 @@
 python-telegram-bot[all]==22.8
 httpx==0.28.1
+# OHB2-DNS-PIN: `bot/agent_files.py` imports httpcore directly for the pinned
+# network backend and replaces HTTPX's private pool. Keep the tested version
+# explicit so an HTTPX/httpcore upgrade is a deliberate, re-tested change.
+httpcore==1.0.9
 python-dotenv==1.2.4
 # OHB2-MT-2 (Plan 10 §3.1): `anyio` تبعيّة **مباشرة** لمسار بثّ التنزيل
 # (`bot/attachments.py` و`bot/handlers.py` بيستوردوا `anyio`/`anyio.to_thread` صراحةً)،

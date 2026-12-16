@@ -147,7 +147,7 @@ def test_upload_file_sends_exact_bytes_and_key_query_without_authorization() -> 
             allowed_hosts=ALLOWED_HOSTS,
             resolved_addresses=RESOLVED,
         )
-        await agent_files.upload_file(
+        await agent_files._upload_file_with_test_transport(
             access,
             "/workspace/uploads/c/b/01-a.txt",
             b"hello",
@@ -183,7 +183,7 @@ def test_upload_file_rejects_bad_responses(response) -> None:
 
     async def run() -> None:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)):
-            await agent_files.upload_file(
+            await agent_files._upload_file_with_test_transport(
                 agent_files.AgentAccess(
                     base_url="https://agent.example.com",
                     session_api_key="k" * 32,
@@ -206,7 +206,7 @@ def test_upload_file_maps_timeout_to_transient_error() -> None:
 
     async def run() -> None:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)):
-            await agent_files.upload_file(
+            await agent_files._upload_file_with_test_transport(
                 agent_files.AgentAccess(
                     base_url="https://agent.example.com",
                     session_api_key="k" * 32,
@@ -234,7 +234,7 @@ def test_upload_file_rejects_empty_or_oversized_payload_without_request() -> Non
 
     async def run(data: bytes) -> None:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)):
-            await agent_files.upload_file(
+            await agent_files._upload_file_with_test_transport(
                 agent_files.AgentAccess(
                     base_url="https://agent.example.com",
                     session_api_key="k" * 32,

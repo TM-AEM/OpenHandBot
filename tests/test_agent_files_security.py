@@ -3,9 +3,15 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
+import shutil
+import socket
+import ssl
+import subprocess
 import threading
 from datetime import datetime, timezone
 
+import httpcore
 import httpx
 import pytest
 
@@ -179,7 +185,7 @@ def test_upload_rechecks_allowlist_and_dns_before_request() -> None:
         return httpx.Response(200, json={"file_size": 3})
 
     async def run(access, resolver):
-        await agent_files.upload_file(
+        await agent_files._upload_file_with_test_transport(
             access,
             "/workspace/uploads/c/b/01-a.txt",
             b"abc",
@@ -211,7 +217,7 @@ def test_redirect_is_not_followed_and_key_is_not_forwarded() -> None:
         )
 
     async def run() -> None:
-        await agent_files.upload_file(
+        await agent_files._upload_file_with_test_transport(
             _access(),
             "/workspace/uploads/c/b/01-a.txt",
             b"abc",
@@ -232,7 +238,7 @@ def test_upload_error_does_not_echo_key_or_url() -> None:
         raise httpx.ConnectError("boom", request=request)
 
     async def run() -> None:
-        await agent_files.upload_file(
+        await agent_files._upload_file_with_test_transport(
             _access(),
             "/workspace/uploads/c/b/01-a.txt",
             b"abc",
@@ -644,7 +650,7 @@ def test_upload_rejects_invalid_path_and_missing_allowlist() -> None:
 )
 def test_upload_maps_other_transport_errors(handler) -> None:
     async def run() -> None:
-        await agent_files.upload_file(
+        await agent_files._upload_file_with_test_transport(
             _access(),
             "/workspace/uploads/c/b/01-a.txt",
             b"abc",
@@ -666,7 +672,7 @@ def test_upload_maps_other_transport_errors(handler) -> None:
 )
 def test_upload_rejects_unexpected_success_shapes(response) -> None:
     async def run() -> None:
-        await agent_files.upload_file(
+        await agent_files._upload_file_with_test_transport(
             _access(),
             "/workspace/uploads/c/b/01-a.txt",
             b"abc",
@@ -843,7 +849,7 @@ def test_upload_rechecks_dns_off_event_loop_thread() -> None:
 
     async def run() -> None:
         loop_threads.append(threading.get_ident())
-        await agent_files.upload_file(
+        await agent_files._upload_file_with_test_transport(
             _access(),
             "/workspace/uploads/c/b/01-a.txt",
             b"abc",
@@ -906,3 +912,562 @@ def test_staging_helpers_do_not_follow_symlinks(tmp_path) -> None:
         attachments._read_head(link)
     with pytest.raises(OSError):
         attachments._sha256_path(link)
+
+
+class _FakeNetworkStream(httpcore.AsyncNetworkStream):
+    def __init__(
+        self,
+        *,
+        status: int = 200,
+        body: bytes = b'{"file_size": 3}',
+        mode: str = "ok",
+    ) -> None:
+        self.status = status
+        self.body = body
+        self.mode = mode
+        self.request = bytearray()
+        self.server_hostname: str | None = None
+        self.tls_context: ssl.SSLContext | None = None
+        self.closed = 0
+        self._response_sent = False
+
+    async def start_tls(
+        self,
+        ssl_context: ssl.SSLContext,
+        server_hostname: str | None = None,
+        timeout: float | None = None,
+    ) -> "_FakeNetworkStream":
+        self.tls_context = ssl_context
+        self.server_hostname = server_hostname
+        return self
+
+    async def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        self.request.extend(buffer)
+
+    async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        if self.mode == "timeout":
+            await asyncio.sleep(timeout if timeout is not None else 3600)
+            raise httpcore.ReadTimeout("simulated read timeout")
+        if self.mode == "read_error":
+            raise httpcore.ReadError("simulated read error")
+        if self._response_sent:
+            return b""
+        self._response_sent = True
+        reason = b"OK" if self.status == 200 else b"Found"
+        return (
+            b"HTTP/1.1 "
+            + str(self.status).encode()
+            + b" "
+            + reason
+            + b"\r\nContent-Type: application/json\r\nContent-Length: "
+            + str(len(self.body)).encode()
+            + b"\r\n\r\n"
+            + self.body
+        )
+
+    async def aclose(self) -> None:
+        self.closed += 1
+
+
+class _RecordingNetworkBackend(httpcore.AsyncNetworkBackend):
+    def __init__(
+        self,
+        *,
+        fail_addresses: set[str] | None = None,
+        status: int = 200,
+        mode: str = "ok",
+    ) -> None:
+        self.fail_addresses = fail_addresses or set()
+        self.status = status
+        self.mode = mode
+        self.connected: list[tuple[str, int]] = []
+        self.streams: list[_FakeNetworkStream] = []
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options=None,
+    ) -> httpcore.AsyncNetworkStream:
+        self.connected.append((host, port))
+        if host in self.fail_addresses:
+            raise httpcore.ConnectError("simulated connection failure")
+        stream = _FakeNetworkStream(status=self.status, mode=self.mode)
+        self.streams.append(stream)
+        return stream
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options=None,
+    ) -> httpcore.AsyncNetworkStream:
+        raise httpcore.ConnectError("unix sockets are not used")
+
+    async def sleep(self, seconds: float) -> None:
+        await asyncio.sleep(0)
+
+
+def _run_upload_with_transport(transport, resolver=_resolve) -> None:
+    async def run() -> None:
+        await agent_files._upload_file_with_test_transport(
+            _access(),
+            "/workspace/uploads/c/b/01-a.txt",
+            b"abc",
+            transport=transport,
+            resolver=resolver,
+        )
+
+    asyncio.run(run())
+
+
+def _install_recording_pinned_transport(monkeypatch, backend: _RecordingNetworkBackend):
+    real_transport = agent_files.PinnedAsyncHTTPTransport
+
+    class _RecordingTransport(real_transport):
+        instances: list["_RecordingTransport"] = []
+
+        def __init__(self, addresses, *, expected_host=None, **_kwargs):
+            super().__init__(
+                addresses,
+                expected_host=expected_host,
+                network_backend=backend,
+            )
+            self.closed = 0
+            type(self).instances.append(self)
+
+        async def __aexit__(self, *args) -> None:
+            self.closed += 1
+            await super().__aexit__(*args)
+
+        async def aclose(self) -> None:
+            self.closed += 1
+            await super().aclose()
+
+    monkeypatch.setattr(agent_files, "PinnedAsyncHTTPTransport", _RecordingTransport)
+    return _RecordingTransport
+
+
+def _run_public_upload() -> None:
+    async def run() -> None:
+        await agent_files.upload_file(
+            _access(),
+            "/workspace/uploads/c/b/01-a.txt",
+            b"abc",
+            resolver=_resolve,
+        )
+
+    asyncio.run(run())
+
+
+def test_public_upload_file_has_no_transport_override() -> None:
+    assert "transport" not in inspect.signature(agent_files.upload_file).parameters
+    assert "_upload_file_with_test_transport" not in agent_files.__all__
+
+    with pytest.raises(TypeError):
+        agent_files.upload_file(
+            _access(),
+            "/workspace/uploads/c/b/01-a.txt",
+            b"abc",
+            transport=httpx.MockTransport(
+                lambda _request: httpx.Response(200, json={"file_size": 3})
+            ),
+        )
+
+
+def test_public_upload_closes_pinned_transport_on_success(monkeypatch) -> None:
+    backend = _RecordingNetworkBackend()
+    _install_recording_pinned_transport(monkeypatch, backend)
+    _run_public_upload()
+    assert backend.streams and backend.streams[0].closed == 1
+
+
+def test_public_upload_closes_pinned_transport_on_http_error(monkeypatch) -> None:
+    backend = _RecordingNetworkBackend(status=500)
+    _install_recording_pinned_transport(monkeypatch, backend)
+    with pytest.raises(agent_files.AgentUploadError):
+        _run_public_upload()
+    assert backend.streams and backend.streams[0].closed == 1
+
+
+def test_public_upload_closes_pinned_transport_on_read_error(monkeypatch) -> None:
+    backend = _RecordingNetworkBackend(mode="read_error")
+    _install_recording_pinned_transport(monkeypatch, backend)
+    with pytest.raises(agent_files.AgentUploadError):
+        _run_public_upload()
+    assert backend.streams and backend.streams[0].closed == 1
+
+
+def test_public_upload_closes_pinned_transport_on_connection_error(monkeypatch) -> None:
+    backend = _RecordingNetworkBackend(fail_addresses={PUBLIC[0]})
+    transport_type = _install_recording_pinned_transport(monkeypatch, backend)
+    with pytest.raises(agent_files.AgentUploadError):
+        _run_public_upload()
+    assert transport_type.instances and transport_type.instances[0].closed == 1
+
+
+def test_public_upload_closes_pinned_transport_on_timeout(monkeypatch) -> None:
+    backend = _RecordingNetworkBackend(mode="timeout")
+    _install_recording_pinned_transport(monkeypatch, backend)
+    monkeypatch.setattr(agent_files, "UPLOAD_TIMEOUT_SECONDS", 0.05)
+    with pytest.raises(agent_files.AgentUploadError):
+        _run_public_upload()
+    assert backend.streams and backend.streams[0].closed == 1
+
+
+def test_public_upload_closes_pinned_transport_on_cancellation(monkeypatch) -> None:
+    backend = _RecordingNetworkBackend(mode="timeout")
+    _install_recording_pinned_transport(monkeypatch, backend)
+
+    async def run() -> None:
+        task = asyncio.create_task(
+            agent_files.upload_file(
+                _access(),
+                "/workspace/uploads/c/b/01-a.txt",
+                b"abc",
+                resolver=_resolve,
+            )
+        )
+        while not backend.streams:
+            await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    assert backend.streams and backend.streams[0].closed == 1
+
+
+def test_real_local_tls_pinned_transport_peer_sni_host_and_certificate(
+    tmp_path, monkeypatch
+) -> None:
+    if shutil.which("openssl") is None:
+        pytest.skip("openssl is required for the local TLS probe")
+    cert = tmp_path / "cert.pem"
+    key = tmp_path / "key.pem"
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=agent.example.com",
+            "-addext",
+            "subjectAltName=DNS:agent.example.com",
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    observed: dict[str, object] = {}
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(cert, key)
+
+    def record_sni(_ssl_object, server_name, _context):
+        observed.setdefault("snis", []).append(server_name)
+
+    server_context.set_servername_callback(record_sni)
+
+    async def handle(reader, writer) -> None:
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+            headers = {}
+            for line in head.split(b"\r\n")[1:]:
+                if b":" in line:
+                    name, value = line.split(b":", 1)
+                    headers[name.strip().lower()] = value.strip()
+            length = int(headers.get(b"content-length", b"0"))
+            if length:
+                await reader.readexactly(length)
+            observed["peer"] = writer.get_extra_info("peername")
+            observed["host"] = headers.get(b"host", b"").decode("ascii")
+            body = b'{"ok":true}'
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                b"Content-Length: "
+                + str(len(body)).encode()
+                + b"\r\nConnection: close\r\n\r\n"
+                + body
+            )
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    original_policy = agent_files._is_public_address
+    monkeypatch.setattr(
+        agent_files,
+        "_is_public_address",
+        lambda address: True if address.is_loopback else original_policy(address),
+    )
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    client_context = ssl.create_default_context(cafile=str(cert))
+
+    async def run() -> None:
+        server = await asyncio.start_server(handle, "127.0.0.1", 0, ssl=server_context)
+        port = server.sockets[0].getsockname()[1]
+        try:
+            transport = agent_files.PinnedAsyncHTTPTransport(
+                ("127.0.0.1",),
+                expected_host="agent.example.com",
+                verify=client_context,
+            )
+            async with httpx.AsyncClient(
+                transport=transport,
+                trust_env=False,
+                timeout=5,
+            ) as client:
+                response = await client.post(
+                    f"https://agent.example.com:{port}/probe",
+                    content=b"abc",
+                )
+            assert response.status_code == 200
+
+            wrong_transport = agent_files.PinnedAsyncHTTPTransport(
+                ("127.0.0.1",),
+                expected_host="wrong.example.com",
+                verify=client_context,
+            )
+            async with httpx.AsyncClient(
+                transport=wrong_transport,
+                trust_env=False,
+                timeout=5,
+            ) as client:
+                with pytest.raises(httpx.ConnectError):
+                    await client.post(
+                        f"https://wrong.example.com:{port}/probe",
+                        content=b"abc",
+                    )
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(run())
+    assert observed["peer"][0] == "127.0.0.1"
+    assert observed["snis"][0] == "agent.example.com"
+    assert observed["snis"][-1] == "wrong.example.com"
+    assert str(observed["host"]).startswith("agent.example.com:")
+
+
+def test_upload_file_defaults_to_pinned_transport(monkeypatch) -> None:
+    backend = _RecordingNetworkBackend()
+    seen: list[tuple[tuple[str, ...], str | None]] = []
+    real_transport = agent_files.PinnedAsyncHTTPTransport
+
+    class _RecordingTransport(real_transport):
+        def __init__(self, addresses, *, expected_host=None, **_kwargs):
+            seen.append((tuple(addresses), expected_host))
+            super().__init__(
+                addresses,
+                expected_host=expected_host,
+                network_backend=backend,
+            )
+
+    monkeypatch.setattr(agent_files, "PinnedAsyncHTTPTransport", _RecordingTransport)
+
+    async def run() -> None:
+        await agent_files.upload_file(
+            _access(),
+            "/workspace/uploads/c/b/01-a.txt",
+            b"abc",
+            resolver=_resolve,
+        )
+
+    asyncio.run(run())
+    assert seen == [(PUBLIC, "agent.example.com")]
+    assert backend.connected == [("93.184.216.34", 443)]
+
+
+def test_upload_creates_a_fresh_pinned_transport_per_call(monkeypatch) -> None:
+    seen: list[tuple[str, ...]] = []
+    real_transport = agent_files.PinnedAsyncHTTPTransport
+
+    class _RecordingTransport(real_transport):
+        def __init__(self, addresses, *, expected_host=None, **_kwargs):
+            seen.append(tuple(addresses))
+            super().__init__(
+                addresses,
+                expected_host=expected_host,
+                network_backend=_RecordingNetworkBackend(),
+            )
+
+    monkeypatch.setattr(agent_files, "PinnedAsyncHTTPTransport", _RecordingTransport)
+
+    async def run() -> None:
+        await agent_files.upload_file(
+            _access(resolved=("93.184.216.34",)),
+            "/workspace/uploads/c/b/01-a.txt",
+            b"abc",
+            resolver=lambda _host: ("93.184.216.34",),
+        )
+        await agent_files.upload_file(
+            _access(resolved=("1.1.1.1",)),
+            "/workspace/uploads/c/b/01-a.txt",
+            b"abc",
+            resolver=lambda _host: ("1.1.1.1",),
+        )
+
+    asyncio.run(run())
+    assert seen == [("93.184.216.34",), ("1.1.1.1",)]
+
+
+def test_pinned_transport_uses_validated_ip_and_original_tls_identity(monkeypatch) -> None:
+    backend = _RecordingNetworkBackend()
+    calls: list[str] = []
+
+    def resolver(host: str) -> tuple[str, ...]:
+        calls.append(host)
+        return PUBLIC
+
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    transport = agent_files.PinnedAsyncHTTPTransport(
+        PUBLIC,
+        expected_host="agent.example.com",
+        network_backend=backend,
+    )
+    _run_upload_with_transport(transport, resolver)
+
+    assert calls == ["agent.example.com"]
+    assert backend.connected == [("93.184.216.34", 443)]
+    stream = backend.streams[0]
+    assert stream.server_hostname == "agent.example.com"
+    assert stream.tls_context is not None
+    assert stream.tls_context.check_hostname is True
+    assert stream.tls_context.verify_mode == ssl.CERT_REQUIRED
+    request = bytes(stream.request).lower()
+    assert b"host: agent.example.com" in request
+    assert b"x-session-api-key: " + (b"k" * 32) in request
+
+
+def test_pinned_transport_does_not_resolve_again_after_validation(monkeypatch) -> None:
+    backend = _RecordingNetworkBackend()
+    calls: list[str] = []
+
+    def resolver(host: str) -> tuple[str, ...]:
+        calls.append(host)
+        # Any second lookup would be the rebinding window; it must never happen.
+        return PUBLIC if len(calls) == 1 else ("127.0.0.1",)
+
+    def fail_getaddrinfo(*_args, **_kwargs):
+        raise AssertionError("transport performed an uncontrolled DNS lookup")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fail_getaddrinfo)
+    transport = agent_files.PinnedAsyncHTTPTransport(
+        PUBLIC,
+        expected_host="agent.example.com",
+        network_backend=backend,
+    )
+    _run_upload_with_transport(transport, resolver)
+
+    assert calls == ["agent.example.com"]
+    assert backend.connected == [("93.184.216.34", 443)]
+
+
+def test_pinned_transport_retries_only_validated_addresses() -> None:
+    backend = _RecordingNetworkBackend(fail_addresses={"93.184.216.34"})
+    transport = agent_files.PinnedAsyncHTTPTransport(
+        ("93.184.216.34", "1.1.1.1"),
+        expected_host="agent.example.com",
+        network_backend=backend,
+    )
+    _run_upload_with_transport(transport)
+
+    assert backend.connected == [
+        ("93.184.216.34", 443),
+        ("1.1.1.1", 443),
+    ]
+
+
+def test_pinned_transport_fails_closed_when_all_addresses_fail() -> None:
+    backend = _RecordingNetworkBackend(
+        fail_addresses={"93.184.216.34", "1.1.1.1"}
+    )
+    transport = agent_files.PinnedAsyncHTTPTransport(
+        ("93.184.216.34", "1.1.1.1"),
+        expected_host="agent.example.com",
+        network_backend=backend,
+    )
+    with pytest.raises(agent_files.AgentUploadError) as exc_info:
+        _run_upload_with_transport(transport)
+    assert exc_info.value.transient is True
+    assert backend.connected == [
+        ("93.184.216.34", 443),
+        ("1.1.1.1", 443),
+    ]
+
+
+def test_pinned_backend_rejects_unix_sockets() -> None:
+    backend = agent_files._PinnedAsyncNetworkBackend(
+        PUBLIC,
+        backend=_RecordingNetworkBackend(),
+    )
+    with pytest.raises(httpcore.ConnectError):
+        asyncio.run(backend.connect_unix_socket("/tmp/not-used"))
+
+
+def test_pinned_backend_delegates_sleep() -> None:
+    backend = agent_files._PinnedAsyncNetworkBackend(
+        PUBLIC,
+        backend=_RecordingNetworkBackend(),
+    )
+    asyncio.run(backend.sleep(0))
+
+
+def test_resolve_public_addresses_rejects_ipv6_literal() -> None:
+    with pytest.raises(agent_files.AgentAccessError):
+        agent_files.resolve_public_addresses("2001:4860:4860::8888", _resolve)
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "127.0.0.1",
+        "10.0.0.1",
+        "169.254.1.1",
+        "224.0.0.1",
+        "::1",
+        "ff02::1",
+        "::ffff:127.0.0.1",
+        "64:ff9b::7f00:1",
+    ],
+)
+def test_pinned_transport_rejects_non_public_addresses(address: str) -> None:
+    with pytest.raises(ValueError):
+        agent_files.PinnedAsyncHTTPTransport(
+            (address,),
+            expected_host="agent.example.com",
+            network_backend=_RecordingNetworkBackend(),
+        )
+
+
+def test_pinned_transport_rejects_host_mismatch() -> None:
+    transport = agent_files.PinnedAsyncHTTPTransport(
+        PUBLIC,
+        expected_host="other.example.com",
+        network_backend=_RecordingNetworkBackend(),
+    )
+    with pytest.raises(agent_files.AgentUploadError):
+        _run_upload_with_transport(transport)
+
+
+def test_pinned_transport_rejects_redirects() -> None:
+    transport = agent_files.PinnedAsyncHTTPTransport(
+        PUBLIC,
+        expected_host="agent.example.com",
+        network_backend=_RecordingNetworkBackend(status=302),
+    )
+    with pytest.raises(agent_files.AgentUploadError, match="إعادة التوجيه"):
+        _run_upload_with_transport(transport)

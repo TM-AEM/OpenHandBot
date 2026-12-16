@@ -11,11 +11,14 @@ import ipaddress
 import posixpath
 import re
 import socket
+import ssl
+import time
 import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit, urlunsplit
 
+import httpcore
 import httpx
 
 AGENT_SERVER_NAME = "AGENT_SERVER"
@@ -97,6 +100,111 @@ class AgentAccess:
     sandbox_id: str
     allowed_hosts: tuple[str, ...] = ()
     resolved_addresses: tuple[str, ...] = ()
+
+
+class _PinnedAsyncNetworkBackend(httpcore.AsyncNetworkBackend):
+    """Network backend that connects only to a pre-validated address set.
+
+    ``httpcore`` still builds the request authority and TLS ``server_hostname``
+    from the original URL. Only the TCP destination is replaced here.
+    """
+
+    def __init__(
+        self,
+        addresses: Sequence[str],
+        *,
+        expected_host: str | None = None,
+        backend: httpcore.AsyncNetworkBackend | None = None,
+    ) -> None:
+        parsed = tuple(ipaddress.ip_address(address) for address in addresses)
+        if not parsed or any(not _is_public_address(address) for address in parsed):
+            raise ValueError("pinned transport requires only public addresses")
+        self._addresses = tuple(str(address) for address in parsed)
+        self._expected_host = expected_host.lower() if expected_host else None
+        self._backend = backend or httpcore.AnyIOBackend()
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Sequence[tuple] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        if self._expected_host is not None and host.lower() != self._expected_host:
+            raise httpcore.ConnectError("pinned transport host mismatch")
+        deadline = None if timeout is None else time.monotonic() + timeout
+        last_error: Exception = httpcore.ConnectError("no pinned address available")
+        for address in self._addresses:
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            try:
+                return await self._backend.connect_tcp(
+                    address,
+                    port,
+                    timeout=remaining,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except (httpcore.ConnectError, httpcore.ConnectTimeout, OSError) as exc:
+                last_error = exc
+        raise last_error
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Sequence[tuple] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        raise httpcore.ConnectError("unix sockets are not allowed for pinned uploads")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._backend.sleep(seconds)
+
+
+class PinnedAsyncHTTPTransport(httpx.AsyncHTTPTransport):
+    """HTTPS transport whose TCP destination is fixed to validated IP addresses.
+
+    HTTPX 0.28.1 exposes no public ``network_backend`` parameter on
+    ``AsyncHTTPTransport``. We therefore replace its private ``httpcore`` pool
+    with an equivalent pool that uses :class:`_PinnedAsyncNetworkBackend`.
+    The URL hostname remains the HTTP authority and TLS identity; only
+    ``connect_tcp`` is pinned.
+    """
+
+    def __init__(
+        self,
+        pinned_addresses: Sequence[str],
+        *,
+        expected_host: str | None = None,
+        network_backend: httpcore.AsyncNetworkBackend | None = None,
+        verify: bool | str | ssl.SSLContext | None = True,
+        trust_env: bool = False,
+        limits: httpx.Limits | None = None,
+        retries: int = 0,
+    ) -> None:
+        limits = limits or httpx.Limits()
+        super().__init__(
+            verify=verify,
+            trust_env=trust_env,
+            http1=True,
+            http2=False,
+            limits=limits,
+            retries=retries,
+        )
+        self._pool = httpcore.AsyncConnectionPool(
+            ssl_context=httpx.create_ssl_context(verify=verify, trust_env=trust_env),
+            max_connections=limits.max_connections,
+            max_keepalive_connections=limits.max_keepalive_connections,
+            keepalive_expiry=limits.keepalive_expiry,
+            http1=True,
+            http2=False,
+            retries=retries,
+            network_backend=_PinnedAsyncNetworkBackend(
+                pinned_addresses,
+                expected_host=expected_host,
+                backend=network_backend,
+            ),
+        )
 
 
 def _fail(message: str) -> None:
@@ -498,7 +606,7 @@ def _upload_filename(remote_path: str) -> str:
     return remote_path.rsplit("/", 1)[-1]
 
 
-async def upload_file(
+async def _upload_file_impl(
     access: AgentAccess,
     remote_path: str,
     data: bytes,
@@ -506,14 +614,6 @@ async def upload_file(
     transport: httpx.AsyncBaseTransport | None = None,
     resolver: Callable[[str], Sequence[str]] | None = None,
 ) -> None:
-    """Upload one bounded file to the documented Agent Server endpoint.
-
-    Only ``X-Session-API-Key`` is sent. The Cloud ``Authorization`` header is never
-    constructed here. Redirects, including same-origin redirects, are rejected.
-    The response must be a JSON object with ``file_size`` equal to the uploaded
-    byte count; anything else fails closed. If ``resolver`` is supplied, DNS is
-    re-checked immediately before the request and a changed answer fails closed.
-    """
     if not isinstance(data, (bytes, bytearray)) or not data:
         raise AgentUploadError("الملف فاضي أو غير صالح.", transient=False)
     if len(data) > MAX_REMOTE_FILE_BYTES:
@@ -537,17 +637,25 @@ async def upload_file(
             allowed_hosts=access.allowed_hosts,
             resolved_addresses=access.resolved_addresses,
         )
+        host = urlsplit(base_url).hostname
+        pinned_addresses = access.resolved_addresses
         if resolver is not None:
-            host = urlsplit(base_url).hostname
             fresh = await asyncio.to_thread(resolve_public_addresses, host, resolver)
             if set(fresh) != set(access.resolved_addresses):
                 raise AgentAccessError("Agent Server DNS answer changed")
+            pinned_addresses = fresh
     except AgentAccessError as exc:
         raise AgentUploadError("بيانات Agent Server غير صالحة.", transient=False) from exc
 
     url = f"{base_url}{UPLOAD_PATH}"
     headers = {"X-Session-API-Key": access.session_api_key}
     try:
+        # Only the private test helper supplies a transport; production always pins.
+        if transport is None:
+            transport = PinnedAsyncHTTPTransport(
+                pinned_addresses,
+                expected_host=host,
+            )
         async with httpx.AsyncClient(
             timeout=UPLOAD_TIMEOUT_SECONDS,
             follow_redirects=False,
@@ -596,6 +704,47 @@ async def upload_file(
         raise AgentUploadError("رد خادم الملفات لا يحتوي حجمًا موثوقًا.", transient=False)
     if file_size != len(data):
         raise AgentUploadError("حجم الملف المؤكد لا يطابق المرسل.", transient=False)
+
+
+async def upload_file(
+    access: AgentAccess,
+    remote_path: str,
+    data: bytes,
+    *,
+    resolver: Callable[[str], Sequence[str]] | None = None,
+) -> None:
+    """Upload one bounded file to the documented Agent Server endpoint.
+
+    Only ``X-Session-API-Key`` is sent. The Cloud ``Authorization`` header is never
+    constructed here. Redirects, including same-origin redirects, are rejected.
+    The response must be a JSON object with ``file_size`` equal to the uploaded
+    byte count; anything else fails closed. If ``resolver`` is supplied, DNS is
+    re-checked immediately before the request and a changed answer fails closed.
+
+    This is the production entry point: it always constructs the pinned transport.
+    A transport override is intentionally not part of this API.
+    """
+    await _upload_file_impl(access, remote_path, data, resolver=resolver)
+
+
+async def _upload_file_with_test_transport(
+    access: AgentAccess,
+    remote_path: str,
+    data: bytes,
+    *,
+    transport: httpx.AsyncBaseTransport,
+    resolver: Callable[[str], Sequence[str]] | None = None,
+) -> None:
+    """Private test seam; never exported and never used by production callers."""
+    if transport is None:
+        raise TypeError("test transport is required")
+    await _upload_file_impl(
+        access,
+        remote_path,
+        data,
+        transport=transport,
+        resolver=resolver,
+    )
 
 
 __all__ = [

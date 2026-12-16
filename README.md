@@ -87,7 +87,9 @@ python main.py
 > **سياسة المضيف:** IPv6 literals مرفوضة؛ استخدم DNS hostname (إجابات DNS IPv6 العامة مدعومة).
 > اللواحق العامة المعروفة مثل `.co.uk` مرفوضة كمدخلات allowlist. عناوين multicast
 > والمحجوزة وNAT64 local-use مرفوضة، وبادئة NAT64 well-known تُقبل فقط إذا كان IPv4
-> المضمّن عامًّا.
+> المضمّن عامًّا. الرفع البعيد يستخدم transport مثبّتًا على عناوين IP المتحقّق منها:
+> اسم المضيف الأصلي يبقى هوية TLS وHTTP Host، لكن الاتصال TCP لا يعيد حل DNS.
+> التفاصيل والقيود في `docs/OPERATIONS_RUNBOOK.md` §3.
 
 ## الاختبار
 
