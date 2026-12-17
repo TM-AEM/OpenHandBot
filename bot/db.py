@@ -315,27 +315,6 @@ _AUTO_REVIEW_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _SECRETISH_CONFIG_KEYS = ("key", "token", "secret", "password", "credential", "authorization", "auth")
 
 
-def _valid_sha40(value: str | None) -> bool:
-    return isinstance(value, str) and bool(_AUTO_REVIEW_SHA_RE.match(value))
-
-
-def _valid_text(value: str, max_len: int, *, allow_empty: bool = False) -> bool:
-    if not isinstance(value, str):
-        return False
-    if not value and not allow_empty:
-        return False
-    if len(value) > max_len:
-        return False
-    return not any(ch.isspace() or ord(ch) < 32 for ch in value)
-
-
-def _valid_repo_full_name(value: str) -> bool:
-    if not isinstance(value, str) or not _AUTO_REVIEW_REPO_RE.match(value):
-        return False
-    owner, repo = value.split("/", 1)
-    return owner not in {".", ".."} and repo not in {".", ".."}
-
-
 def _contains_secretish_key(value) -> bool:
     if isinstance(value, dict):
         for key, item in value.items():
@@ -351,51 +330,6 @@ def _contains_secretish_key(value) -> bool:
 
 def _canonical_review_config(payload: dict) -> str:
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-
-
-def _valid_review_membership(item: AutoReviewMembership) -> bool:
-    return (
-        isinstance(item, AutoReviewMembership)
-        and isinstance(item.repository_id, int)
-        and not isinstance(item.repository_id, bool)
-        and item.repository_id > 0
-        and _valid_repo_full_name(item.repository_full_name)
-        and isinstance(item.pr_number, int)
-        and not isinstance(item.pr_number, bool)
-        and item.pr_number > 0
-        and isinstance(item.branch, str)
-        and _valid_text(item.branch, 256)
-        and _valid_sha40(item.base_sha)
-        and _valid_sha40(item.head_sha)
-    )
-
-
-def _membership_identity(item: AutoReviewMembership) -> tuple:
-    # repository_full_name is a display snapshot; repository_id is the stable identity.
-    return (
-        item.repository_id,
-        item.pr_number,
-        item.branch,
-        item.base_sha,
-        item.head_sha,
-    )
-
-
-def _ordered_memberships(
-    memberships: tuple[AutoReviewMembership, ...] | list[AutoReviewMembership],
-) -> tuple[AutoReviewMembership, ...] | None:
-    if not isinstance(memberships, (tuple, list)) or not memberships:
-        return None
-    ordered = tuple(sorted(memberships, key=lambda item: (item.repository_id, item.pr_number)))
-    if any(not _valid_review_membership(item) for item in ordered):
-        return None
-    seen: set[tuple[int, int]] = set()
-    for item in ordered:
-        key = (item.repository_id, item.pr_number)
-        if key in seen:
-            return None
-        seen.add(key)
-    return ordered
 
 
 # OHB2-P0-A0: حالات الدفعة/العنصر المحلية للمرفقات (نموذج بيانات A0 — المخطّط فقط).
