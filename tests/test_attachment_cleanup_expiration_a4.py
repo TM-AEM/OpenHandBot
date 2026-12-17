@@ -643,10 +643,13 @@ def test_sweep_is_invoked_from_existing_startup_hook_only():
 
     app_src = pathlib.Path(app_mod.__file__).read_text(encoding="utf-8")
     assert "AttachmentReaper(" in app_src
-    # داخل _post_init (hook الإقلاع الموجود)، مش worker جديد.
+    # داخل helper التعافي المستدعى من _post_init، مش worker جديد.
+    idx_recovery = app_src.index("async def _run_startup_recovery")
     idx_post_init = app_src.index("async def _post_init")
     idx_sweep = app_src.index("AttachmentReaper(")
-    assert idx_post_init < idx_sweep  # الاستدعاء جوه الـ hook
+    idx_call = app_src.index("await _run_startup_recovery(")
+    assert idx_recovery < idx_sweep  # الاستدعاء جوه helper التعافي
+    assert idx_post_init < idx_call  # والـ hook بيستدعي helper التعافي
 
 
 def test_reaper_does_not_create_second_sqlite_connection(tmp_path):

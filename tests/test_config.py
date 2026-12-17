@@ -23,6 +23,107 @@ def test_loads_required_values():
     assert cfg.api_base == "https://app.all-hands.dev/api/v1"
 
 
+def test_config_defaults_and_remote_delivery_off():
+    cfg = load_config(
+        {
+            "TELEGRAM_BOT_TOKEN": TOKEN,
+            "OPENHANDS_API_KEY": KEY,
+            "ALLOWED_TELEGRAM_ID": "123",
+        }
+    )
+    assert cfg.log_level == "INFO"
+    assert cfg.notifier_interval == 25
+    assert cfg.db_path == "bot_state.sqlite3"
+    assert cfg.attachment_document_intake_enabled is False
+    assert cfg.attachment_remote_delivery_enabled is False
+
+
+def test_invalid_telegram_token_message_does_not_leak_value():
+    with pytest.raises(ConfigError) as exc:
+        load_config(
+            {
+                "TELEGRAM_BOT_TOKEN": "not-a-token-secret",
+                "OPENHANDS_API_KEY": KEY,
+                "ALLOWED_TELEGRAM_ID": "123",
+            }
+        )
+    assert str(exc.value) == (
+        "TELEGRAM_BOT_TOKEN شكله غلط (المفروض زي 123456:ABC...)، راجع القيمة في BotFather"
+    )
+    assert "not-a-token-secret" not in str(exc.value)
+
+
+def test_invalid_api_key_message_does_not_leak_value():
+    with pytest.raises(ConfigError) as exc:
+        load_config(
+            {
+                "TELEGRAM_BOT_TOKEN": TOKEN,
+                "OPENHANDS_API_KEY": "sk-secret with space",
+                "ALLOWED_TELEGRAM_ID": "123",
+            }
+        )
+    assert str(exc.value) == (
+        "OPENHANDS_API_KEY شكله غلط (فيه مسافات أو قصير جداً)، انسخه تاني من الموقع"
+    )
+    assert "sk-secret" not in str(exc.value)
+
+
+def test_validation_order_is_preserved():
+    with pytest.raises(ConfigError) as exc:
+        load_config({})
+    assert str(exc.value) == (
+        "متغيرات بيئة ناقصة: TELEGRAM_BOT_TOKEN, OPENHANDS_API_KEY, ALLOWED_TELEGRAM_ID"
+    )
+
+    with pytest.raises(ConfigError) as exc:
+        load_config(
+            {
+                "TELEGRAM_BOT_TOKEN": "bad",
+                "OPENHANDS_API_KEY": "bad",
+                "ALLOWED_TELEGRAM_ID": "bad",
+                "OPENHANDS_BASE_URL": "ftp://bad",
+            }
+        )
+    assert "TELEGRAM_BOT_TOKEN" in str(exc.value)
+    assert "OPENHANDS_API_KEY" not in str(exc.value)
+
+    with pytest.raises(ConfigError) as exc:
+        load_config(
+            {
+                "TELEGRAM_BOT_TOKEN": TOKEN,
+                "OPENHANDS_API_KEY": "short",
+                "ALLOWED_TELEGRAM_ID": "bad",
+                "OPENHANDS_BASE_URL": "ftp://bad",
+            }
+        )
+    assert "OPENHANDS_API_KEY" in str(exc.value)
+    assert "ALLOWED_TELEGRAM_ID" not in str(exc.value)
+
+    with pytest.raises(ConfigError) as exc:
+        load_config(
+            {
+                "TELEGRAM_BOT_TOKEN": TOKEN,
+                "OPENHANDS_API_KEY": KEY,
+                "ALLOWED_TELEGRAM_ID": "bad",
+                "OPENHANDS_BASE_URL": "ftp://bad",
+            }
+        )
+    assert str(exc.value) == "ALLOWED_TELEGRAM_ID فيه قيمة مش رقم صحيح"
+
+    with pytest.raises(ConfigError) as exc:
+        load_config(
+            {
+                "TELEGRAM_BOT_TOKEN": TOKEN,
+                "OPENHANDS_API_KEY": KEY,
+                "ALLOWED_TELEGRAM_ID": "123",
+                "OPENHANDS_BASE_URL": "ftp://secret-host",
+                "NOTIFIER_INTERVAL": "bad",
+            }
+        )
+    assert str(exc.value) == "OPENHANDS_BASE_URL لازم يبدأ بـ http:// أو https://"
+    assert "secret-host" not in str(exc.value)
+
+
 def test_multiple_allowed_ids_are_rejected():
     # القرار 5: مستخدم واحد بس. أي أكتر من ID ⇒ رفض واضح (بدون طباعة القيم).
     with pytest.raises(ConfigError) as exc:
@@ -104,7 +205,10 @@ def _base(**over):
 def test_http_external_base_url_is_rejected():
     with pytest.raises(ConfigError) as exc:
         load_config(_base(OPENHANDS_BASE_URL="http://app.all-hands.dev"))
-    assert "https" in str(exc.value).lower()
+    assert str(exc.value) == (
+        "OPENHANDS_BASE_URL لازم يكون https:// لمضيف خارجي — "
+        "HTTP العادي مسموح بس للتطوير المحلي (localhost/127.0.0.1)"
+    )
 
 
 def test_http_public_ip_is_rejected():

@@ -1841,6 +1841,52 @@ def test_r07_transient_failure_keeps_refs_ambiguous(tmp_path):
     assert db.count_callback_refs() > before, "ambiguous failure must not retract"
 
 
+@pytest.mark.parametrize(
+    ("error", "expected_calls", "expected_delay"),
+    [
+        (RetryAfter(7), ["retract", "defer"], 7),
+        (BadRequest("Message is too long"), ["retract", "deactivate"], None),
+        (BadRequest("Message can't be edited"), ["retract", "deactivate"], None),
+        (TelegramError("connection reset"), ["defer"], None),
+    ],
+)
+def test_edit_outcome_side_effect_order(tmp_path, monkeypatch, error, expected_calls, expected_delay):
+    """Outcome handling must keep retraction before defer/deactivate."""
+    client = FakeClient(exchange=("برومت", "رد" * 900))
+    bot = FakeBot()
+    bot.edit_error = error
+    clock = Clock()
+    db, service = make_service(tmp_path, client=client, bot=bot, clock=clock)
+    target = _seed_changed(service)
+    calls = []
+    original_retract = service._retract_undelivered_refs
+    original_defer = service._defer
+    original_deactivate = service._deactivate
+
+    def retract(target_view, issued):
+        calls.append("retract")
+        return original_retract(target_view, issued)
+
+    def defer(target_view, reason, **kwargs):
+        calls.append("defer")
+        return original_defer(target_view, reason, **kwargs)
+
+    def deactivate(target_view, **kwargs):
+        calls.append("deactivate")
+        return original_deactivate(target_view, **kwargs)
+
+    monkeypatch.setattr(service, "_retract_undelivered_refs", retract)
+    monkeypatch.setattr(service, "_defer", defer)
+    monkeypatch.setattr(service, "_deactivate", deactivate)
+
+    asyncio.run(service.refresh(target))
+
+    assert calls == expected_calls
+    if expected_delay is not None:
+        row = db.get_conversation_view(OWNER_ID, CID)
+        assert parse(row.next_check_at) - clock.value == timedelta(seconds=expected_delay)
+
+
 def test_r07_retry_after_defers_target(tmp_path):
     """`RetryAfter` keeps its *scheduling* behaviour: the target is deferred, not stopped.
 

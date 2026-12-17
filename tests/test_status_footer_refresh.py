@@ -88,6 +88,55 @@ def _record(service, items):
     return text, markup
 
 
+def test_collect_status_changes_preserves_order_without_side_effects(db, monkeypatch):
+    client = FakeClient(
+        [
+            {"id": "c2", "title": "شات 2", "execution_status": "finished"},
+            {"id": "c1", "title": "شات 1", "execution_status": "finished"},
+        ]
+    )
+    bot = FakeBot()
+    service = ConversationListStatusService(client, db, bot, owner_id=OWNER_ID)
+    items = [
+        {"id": "c1", "title": "شات 1", "execution_status": "running"},
+        {"id": "c2", "title": "شات 2", "execution_status": "running"},
+    ]
+    _record(service, items)
+    before = db.get_setting(_stored_key())
+    writes = []
+    original_set_setting = db.set_setting
+
+    def set_setting(*args, **kwargs):
+        writes.append((args, kwargs))
+        return original_set_setting(*args, **kwargs)
+
+    monkeypatch.setattr(db, "set_setting", set_setting)
+
+    collected = asyncio.run(service._collect_status_changes())
+
+    assert collected is not None
+    _payload, collected_items, statuses = collected
+    assert [item["id"] for item in collected_items] == ["c1", "c2"]
+    assert list(statuses.items()) == [("c1", "finished"), ("c2", "finished")]
+    assert writes == []
+    assert db.get_setting(_stored_key()) == before
+    assert bot.edits == []
+
+
+def test_collect_status_changes_returns_none_without_side_effects(db):
+    client = FakeClient(
+        [{"id": "c1", "title": "شات", "execution_status": "running"}]
+    )
+    bot = FakeBot()
+    service = ConversationListStatusService(client, db, bot, owner_id=OWNER_ID)
+    _record(service, [{"id": "c1", "title": "شات", "execution_status": "running"}])
+    before = db.get_setting(_stored_key())
+
+    assert asyncio.run(service._collect_status_changes()) is None
+    assert db.get_setting(_stored_key()) == before
+    assert bot.edits == []
+
+
 def test_list_status_footer_updates_every_three_seconds(db):
     client = FakeClient(
         [{"id": "c1", "title": "شات", "execution_status": "running"}]

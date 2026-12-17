@@ -133,11 +133,8 @@ def _parse_ids(raw: str) -> list[int]:
     return ids
 
 
-def load_config(env: dict | None = None) -> Config:
-    if env is None:
-        load_dotenv()
-        env = os.environ
-
+def _parse_required_credentials(env) -> tuple[str, str, list[int]]:
+    """Validate required credentials and return the token, API key, and owner IDs."""
     token = _clean(env, "TELEGRAM_BOT_TOKEN")
     api_key = _clean(env, "OPENHANDS_API_KEY")
     allowed_raw = _clean(env, "ALLOWED_TELEGRAM_ID")
@@ -162,7 +159,11 @@ def load_config(env: dict | None = None) -> Config:
     allowed = _parse_ids(allowed_raw)
     if not allowed:
         raise ConfigError("ALLOWED_TELEGRAM_ID لازم يحتوي رقم واحد على الأقل")
+    return token, api_key, allowed
 
+
+def _parse_base_url(env) -> str:
+    """Validate the OpenHands base URL and its HTTPS/loopback policy."""
     base_url = _clean(env, "OPENHANDS_BASE_URL") or "https://app.all-hands.dev"
     if not _URL_RE.match(base_url):
         raise ConfigError("OPENHANDS_BASE_URL لازم يبدأ بـ http:// أو https://")
@@ -173,6 +174,16 @@ def load_config(env: dict | None = None) -> Config:
             "OPENHANDS_BASE_URL لازم يكون https:// لمضيف خارجي — "
             "HTTP العادي مسموح بس للتطوير المحلي (localhost/127.0.0.1)"
         )
+    return base_url
+
+
+def load_config(env: dict | None = None) -> Config:
+    if env is None:
+        load_dotenv()
+        env = os.environ
+
+    token, api_key, allowed = _parse_required_credentials(env)
+    base_url = _parse_base_url(env)
 
     interval_raw = _clean(env, "NOTIFIER_INTERVAL", "25")
     try:

@@ -90,71 +90,8 @@ async def _register_commands(application: Application, owner_id: int) -> None:
     )
 
 
-def build_application(config: Config) -> Application:
-    # OHB2-WP-07 (DEF-006): `concurrent_updates(False)` يفرض معالجة تحديثات
-    # `update_queue` تسلسليًّا على مستوى `Application`، بدل الاعتماد فقط على أن حلقة
-    # `bot.polling::TelegramPoller` (`dispatch_and_wait`: تحطّ التحديث في الطابور وتستنّى
-    # `update_queue.join()` قبل اللي بعده) هي المنتج الوحيد. التزامن داخل الدفعة **ممنوع**:
-    # المالك اعتمد `OD-04` **Option A** (2026-11-30) — سياسة معالجة متسلسلة، وهي مطابقة
-    # لـ `docs/OPERATIONS_RUNBOOK.md`. لا إثبات سلامة مستقلّ للتزامن مُدَّعى هنا.
-    # ملاحظة: هذا لا يسلسل النداءات المباشرة إلى `Application.process_update()` خارج
-    # `update_queue`، ولا العمليات الخلفية المنفصلة.
-    # OHB2-STAGE2 (D0): نبني التطبيق **بدون Updater** (`updater(None)`) ⇒ PTB بيسييب
-    # `update_queue` + `_update_fetcher` (بيوزّع على نفس الـ handlers) **بس مفيش سحب تلقائي**
-    # ⇒ مفيش poller تاني؛ حلقة `bot.polling` المخصّصة هي اللي بتسحب (نفس العملية/القاعدة).
-    app = (
-        Application.builder()
-        .token(config.telegram_bot_token)
-        .updater(None)
-        .concurrent_updates(False)
-        .build()
-    )
-    client = OpenHandsClient(config.openhands_base_url, config.openhands_api_key)
-    db = Database(config.db_path)
-    # One store owns the staging files; the handlers and outbox worker share it.
-    attachment_store = StagingStore(
-        db,
-        config.db_path,
-        max_items_per_batch=MAX_ITEMS_PER_BATCH,
-        max_total_bytes=MAX_STAGING_TOTAL_BYTES,
-    )
-    # OHB2-F01-L2/D6: تحذير تشغيلي بعد ما الحدّ المحفوظ بقى متاح — عدد الصفوف القديمة
-    # بلا نتيجة اللي لسه محتاجة قرار مشغّل. رقم بس: مفيش محتوى رسائل ولا معرّفات مستخدمين.
-    db.log_legacy_null_summary()
-    identity = IdentityCache(client)
-    browser_cache = BrowserCache()
-    exchange_cache: dict = {}
-    refresh_service = ConversationRefreshService(
-        client,
-        db,
-        app.bot,
-        identity=identity,
-        files_cb_factory=lambda cid: f"fbo:{browser_cache.token_for(cid)}",
-        exchange_cache=exchange_cache,
-        exchange_cache_max=handlers.EXCHANGE_CACHE_MAX,
-    )
-    list_status_service = ConversationListStatusService(
-        client, db, app.bot, owner_id=config.owner_id
-    )
-
-    # OHB2-MANUAL-POLLING-OUTCOME: معالج أخطاء PTB يسجّل فشل التحديث **بثبات** (غير مؤهّل
-    # للإقرار) بدل ما يُبتلع كنجاح. بدونه PTB بيسجّل الاستثناء ويرجّع عاديًّا ⇒ رجوع
-    # `process_update` يبان نجاح. ما بيعملش أي عملية خارجية وما بيعيدش رفع الاستثناء.
-    app.add_error_handler(handlers.handle_processing_error)
-
-    app.bot_data["config"] = config
-    app.bot_data["client"] = client
-    app.bot_data["db"] = db
-    app.bot_data["attachment_store"] = attachment_store
-    app.bot_data["identity_cache"] = (client, identity)
-    app.bot_data["file_browser_cache"] = browser_cache
-    app.bot_data["exchange_cache"] = exchange_cache
-    app.bot_data["refresh_service"] = refresh_service
-    app.bot_data["list_status_service"] = list_status_service
-    # OHB2-POST-PUB-01/F06: سبب فشل الإقلاع الحاجز (أو None). بيتحدّد في _post_init؛
-    # الـ readiness بيقراه عشان يعلن الحالة الحقيقية.
-    app.bot_data["startup_failed"] = None
-
+def _register_handlers(app: Application) -> None:
+    """Register every bot handler in the existing priority order."""
     # OHB2-DUPLICATE-TELEGRAM-PROMPT-DISPATCH: حاجز الإدخال في **أعلى أولوية** (group=-1)
     # لكل أنواع التحديثات (نص/كولباك/أمر). PTB بينفّذ handler واحد بس لكل مجموعة، فهو
     # أول حاجة تتشغّل وآخر حاجة في مجموعته؛ ولو التحديث مكرّر بيرمي `ApplicationHandlerStop`
@@ -227,6 +164,218 @@ def build_application(config: Config) -> Application:
     # محفوظة، وما بيحوّلش استثناء لتجاهل (شوف `handlers.handle_unmatched_update`).
     app.add_handler(TypeHandler(Update, handlers.handle_unmatched_update))
 
+
+async def _run_startup_recovery(
+    application: Application,
+    *,
+    config: Config,
+    db: Database,
+    client: OpenHandsClient,
+) -> None:
+    """Run existing startup recovery and pruning steps before workers start."""
+    # 0.1) OHB2-03: سجّل قائمة الأوامر في واجهة تيليجرام + ثبّت زر «الأوامر».
+    #      فشل الشبكة هنا ما يمنعش تشغيل البوت (الأوامر نفسها لسه شغالة بالكتابة).
+    try:
+        await _register_commands(application, config.owner_id)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("تعذّر تسجيل قائمة الأوامر (%s)", type(exc).__name__)
+    # 1) تعافي الصندوق (يحوّل 'sending'/'starting' المتروك لـ 'unknown') قبل أي معالجة.
+    await handlers.outbox_recover(application)
+    await handlers.creation_recover(application)
+    # 1.1) OHB2-STABILIZATION-F02: تسوية/تعافي الإكمال المحلي (صفوف قديمة sent/done من
+    #      غير intent + إعادة تأهيل العناصر منتهية الإجارة). بدون أي POST خارجي.
+    await completion_recover(application)
+    # 1.1a) استئناف حذف رسائل البرومت/الإقرار/التأكيد من الحالة الدائمة في outbox.
+    #      مفيش worker جديد: نفس مهام التنظيف الخفيفة، مع إعادة جدولة بعد restart.
+    resume_outbox_cleanup(application)
+    # 1.1b) OHB2-DUPLICATE-TELEGRAM-PROMPT-DISPATCH: تقليم سجل التحديثات المعالَجة
+    #      (إضافي/غير حرج — نافذة احتفاظ ضخمة). مايمنعش الإقلاع لو فشل.
+    #      OHB2-PLAN-01-STAGE3: التقليم بقى **واعيًا بحدّ الإقرار** — بنشيل بس الصفوف
+    #      `<= الحدّ` (مؤكَّدة عند تيليجرام، مش محتاجة ديدَب). الحدّ مونوتوني ومحفوظ ⇒
+    #      مفيش خطر إعادة تنفيذ. لو مفيش حدّ ⇒ no-op (مفيش تقليم بلا watermark مؤكَّد).
+    try:
+        boundary = db.get_acknowledgment_boundary()
+        removed = db.prune_processed_updates(
+            handlers.PROCESSED_UPDATES_KEEP, boundary
+        )
+        if removed:
+            log.info(
+                "تقليم سجل التحديثات المعالَجة (حدّ=%s): اتشال %s صف (باقي %s)",
+                boundary, removed, db.count_processed_updates(),
+            )
+    except Exception as exc:  # noqa: BLE001 — التقليم غير حرج
+        log.warning("تقليم سجل التحديثات المعالَجة اتخطّى (%s)", type(exc).__name__)
+    # 1.2) OHB2-REMOTE-DELETE: تسوية الحذف البعيد المعلّق (شات اتحذف من OpenHands واتقطع
+    #      قبل ما نثبّت، أو العكس). best-effort: ما تمنعش الإقلاع، وما بتخمّنش (تسيب
+    #      المجهول معلّق). بتشتغل قبل الـ workers عشان مايحصلش إحياء لشات متشاهد.
+    try:
+        await deletion.reconcile_pending_deletions(client, db)
+    except Exception as exc:  # noqa: BLE001 — التسوية ما تمنعش الإقلاع
+        log.warning("تسوية الحذف البعيد المعلّق اتخطّت (%s)", type(exc).__name__)
+    # 1.2a) Bounded retention for inactive/superseded conversation-view targets.
+    # Active targets are never touched; deletion removes rows atomically in DB.
+    try:
+        from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+        before = (
+            _dt.now(_tz.utc) - _td(days=db.CONVERSATION_VIEW_RETENTION_DAYS)
+        ).isoformat()
+        removed = db.prune_inactive_conversation_views(before)
+        if removed:
+            log.info("تقليم عروض الشات غير النشطة: اتشال %s صف", removed)
+    except Exception as exc:  # noqa: BLE001 — التقليم غير حرج
+        log.warning("تقليم عروض الشات غير النشطة اتخطّى (%s)", type(exc).__name__)
+    # 1.3) OHB2-P0-A4: كنس الـ staging المحلي للدفعات النهائية/المنتهية + رصد منظّم.
+    #      يُستدعى من hook الإقلاع **الموجود** (مفيش worker/مجدول/عملية/مالك قاعدة جديد).
+    #      محلي فقط (بلا نداء بعيد)؛ idempotent (إعادة الكنس آمنة عند إعادة التشغيل)؛
+    #      best-effort: ما يمنعش الإقلاع لو فشل.
+    try:
+        from datetime import datetime as _datetime, timezone as _timezone
+        from .attachments import AttachmentReaper
+        reaper = AttachmentReaper(db, config.db_path)
+        await reaper.sweep_async(now=_datetime.now(_timezone.utc))
+    except Exception as exc:  # noqa: BLE001 — الكنس (A4) ما يمنعش الإقلاع
+        log.warning("كنس الـ staging (A4) اتخطّى (%s)", type(exc).__name__)
+
+
+async def _start_workers(
+    application: Application,
+    *,
+    config: Config,
+    db: Database,
+    client: OpenHandsClient,
+    attachment_store: StagingStore,
+) -> None:
+    """Start the existing workers in order, preserving their idempotence guards."""
+    # 2) worker واحد مالك لكل جدول — يبدأوا بعد ما التعافي يخلص (عشان مايعالجوش
+    #    سجل 'sending'/'starting' قبل ما يتحوّل 'unknown'). الحرس ده يمنع worker
+    #    تاني لو اتنادت _post_init تاني (إعادة تهيئة مكرّرة).
+    refresh_service = application.bot_data["refresh_service"]
+
+    def on_prompt_sent(conversation_id: str, chat_id: int) -> None:
+        refresh_service.request_immediate(conversation_id, chat_id)
+
+    if application.bot_data.get("refresh_worker") is None:
+        refresh_worker = ConversationRefreshWorker(refresh_service)
+        application.bot_data["refresh_worker"] = refresh_worker
+        refresh_worker.start()
+    if application.bot_data.get("list_status_worker") is None:
+        list_status_worker = ConversationListStatusWorker(
+            application.bot_data["list_status_service"]
+        )
+        application.bot_data["list_status_worker"] = list_status_worker
+        list_status_worker.start()
+    if application.bot_data.get("outbox_worker") is None:
+        outbox_worker = OutboxWorker(
+            client, db, application.bot,
+            on_sent=on_prompt_sent,
+            attachment_store=attachment_store,
+            attachment_remote_delivery_enabled=(
+                config.attachment_remote_delivery_enabled
+            ),
+            attachment_host_allowlist=config.agent_server_host_allowlist,
+        )
+        application.bot_data["outbox_worker"] = outbox_worker
+        outbox_worker.start()
+    if application.bot_data.get("creation_worker") is None:
+        creation_worker = CreationWorker(
+            client, db, application.bot, config.openhands_base_url,
+            # OHB2-WP-05 (NEW-DEF-02): إبطال كاش قايمة الشات بعد اكتمال إنشاء شات
+            # (نفس نمط `_send_prompt`/`delete_conversation_confirm`).
+            on_created=lambda: application.bot_data.pop("list_cache", None),
+        )
+        application.bot_data["creation_worker"] = creation_worker
+        creation_worker.start()
+    # F02: worker الإكمال المحلي القابل للتعافي. ما بيعملش أي عملية خارجية (إشعارات
+    # + تسجيل متابعة بس). يبدأ بعد التعافي عشان يكمل الآثار المعلّقة من إعادة تشغيل.
+    if application.bot_data.get("completion_worker") is None:
+        completion_worker = CompletionWorker(
+            client, db, application.bot, config.openhands_base_url,
+            on_sent=on_prompt_sent,
+        )
+        application.bot_data["completion_worker"] = completion_worker
+        completion_worker.start()
+    # المُبلّغ العام (NTF-03): إشعارات كل المحادثات.
+    if application.bot_data.get("notifier") is None:
+        notifier = Notifier(
+            client,
+            db,
+            application.bot,
+            chat_id=config.owner_id,
+            interval=config.notifier_interval,
+            base_url=config.openhands_base_url,
+            allowed_chats=config.allowed_telegram_ids,
+        )
+        application.bot_data["notifier"] = notifier
+        notifier.start()
+
+
+def build_application(config: Config) -> Application:
+    # OHB2-WP-07 (DEF-006): `concurrent_updates(False)` يفرض معالجة تحديثات
+    # `update_queue` تسلسليًّا على مستوى `Application`، بدل الاعتماد فقط على أن حلقة
+    # `bot.polling::TelegramPoller` (`dispatch_and_wait`: تحطّ التحديث في الطابور وتستنّى
+    # `update_queue.join()` قبل اللي بعده) هي المنتج الوحيد. التزامن داخل الدفعة **ممنوع**:
+    # المالك اعتمد `OD-04` **Option A** (2026-11-30) — سياسة معالجة متسلسلة، وهي مطابقة
+    # لـ `docs/OPERATIONS_RUNBOOK.md`. لا إثبات سلامة مستقلّ للتزامن مُدَّعى هنا.
+    # ملاحظة: هذا لا يسلسل النداءات المباشرة إلى `Application.process_update()` خارج
+    # `update_queue`، ولا العمليات الخلفية المنفصلة.
+    # OHB2-STAGE2 (D0): نبني التطبيق **بدون Updater** (`updater(None)`) ⇒ PTB بيسييب
+    # `update_queue` + `_update_fetcher` (بيوزّع على نفس الـ handlers) **بس مفيش سحب تلقائي**
+    # ⇒ مفيش poller تاني؛ حلقة `bot.polling` المخصّصة هي اللي بتسحب (نفس العملية/القاعدة).
+    app = (
+        Application.builder()
+        .token(config.telegram_bot_token)
+        .updater(None)
+        .concurrent_updates(False)
+        .build()
+    )
+    client = OpenHandsClient(config.openhands_base_url, config.openhands_api_key)
+    db = Database(config.db_path)
+    # One store owns the staging files; the handlers and outbox worker share it.
+    attachment_store = StagingStore(
+        db,
+        config.db_path,
+        max_items_per_batch=MAX_ITEMS_PER_BATCH,
+        max_total_bytes=MAX_STAGING_TOTAL_BYTES,
+    )
+    # OHB2-F01-L2/D6: تحذير تشغيلي بعد ما الحدّ المحفوظ بقى متاح — عدد الصفوف القديمة
+    # بلا نتيجة اللي لسه محتاجة قرار مشغّل. رقم بس: مفيش محتوى رسائل ولا معرّفات مستخدمين.
+    db.log_legacy_null_summary()
+    identity = IdentityCache(client)
+    browser_cache = BrowserCache()
+    exchange_cache: dict = {}
+    refresh_service = ConversationRefreshService(
+        client,
+        db,
+        app.bot,
+        identity=identity,
+        files_cb_factory=lambda cid: f"fbo:{browser_cache.token_for(cid)}",
+        exchange_cache=exchange_cache,
+        exchange_cache_max=handlers.EXCHANGE_CACHE_MAX,
+    )
+    list_status_service = ConversationListStatusService(
+        client, db, app.bot, owner_id=config.owner_id
+    )
+
+    # OHB2-MANUAL-POLLING-OUTCOME: معالج أخطاء PTB يسجّل فشل التحديث **بثبات** (غير مؤهّل
+    # للإقرار) بدل ما يُبتلع كنجاح. بدونه PTB بيسجّل الاستثناء ويرجّع عاديًّا ⇒ رجوع
+    # `process_update` يبان نجاح. ما بيعملش أي عملية خارجية وما بيعيدش رفع الاستثناء.
+    app.add_error_handler(handlers.handle_processing_error)
+
+    app.bot_data["config"] = config
+    app.bot_data["client"] = client
+    app.bot_data["db"] = db
+    app.bot_data["attachment_store"] = attachment_store
+    app.bot_data["identity_cache"] = (client, identity)
+    app.bot_data["file_browser_cache"] = browser_cache
+    app.bot_data["exchange_cache"] = exchange_cache
+    app.bot_data["refresh_service"] = refresh_service
+    app.bot_data["list_status_service"] = list_status_service
+    # OHB2-POST-PUB-01/F06: سبب فشل الإقلاع الحاجز (أو None). بيتحدّد في _post_init؛
+    # الـ readiness بيقراه عشان يعلن الحالة الحقيقية.
+    app.bot_data["startup_failed"] = None
+
+    _register_handlers(app)
+
     async def _post_init(application: Application) -> None:
         # 0) صيانة تشغيل آمنة: فحص سريع للتكامل + تحسين + checkpoint للـ WAL.
         #    OHB2-POST-PUB-01/F06: نتيجة الفحص **مرجعية**. لو القاعدة تالفة/غير مؤكدة،
@@ -245,129 +394,14 @@ def build_application(config: Config) -> Application:
                 "راجع القاعدة يدويًا (مفيش إصلاح/حذف تلقائي)."
             )
             return
-        # 0.1) OHB2-03: سجّل قائمة الأوامر في واجهة تيليجرام + ثبّت زر «الأوامر».
-        #      فشل الشبكة هنا ما يمنعش تشغيل البوت (الأوامر نفسها لسه شغالة بالكتابة).
-        try:
-            await _register_commands(application, config.owner_id)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("تعذّر تسجيل قائمة الأوامر (%s)", type(exc).__name__)
-        # 1) تعافي الصندوق (يحوّل 'sending'/'starting' المتروك لـ 'unknown') قبل أي معالجة.
-        await handlers.outbox_recover(application)
-        await handlers.creation_recover(application)
-        # 1.1) OHB2-STABILIZATION-F02: تسوية/تعافي الإكمال المحلي (صفوف قديمة sent/done من
-        #      غير intent + إعادة تأهيل العناصر منتهية الإجارة). بدون أي POST خارجي.
-        await completion_recover(application)
-        # 1.1a) استئناف حذف رسائل البرومت/الإقرار/التأكيد من الحالة الدائمة في outbox.
-        #      مفيش worker جديد: نفس مهام التنظيف الخفيفة، مع إعادة جدولة بعد restart.
-        resume_outbox_cleanup(application)
-        # 1.1b) OHB2-DUPLICATE-TELEGRAM-PROMPT-DISPATCH: تقليم سجل التحديثات المعالَجة
-        #      (إضافي/غير حرج — نافذة احتفاظ ضخمة). مايمنعش الإقلاع لو فشل.
-        #      OHB2-PLAN-01-STAGE3: التقليم بقى **واعيًا بحدّ الإقرار** — بنشيل بس الصفوف
-        #      `<= الحدّ` (مؤكَّدة عند تيليجرام، مش محتاجة ديدَب). الحدّ مونوتوني ومحفوظ ⇒
-        #      مفيش خطر إعادة تنفيذ. لو مفيش حدّ ⇒ no-op (مفيش تقليم بلا watermark مؤكَّد).
-        try:
-            boundary = db.get_acknowledgment_boundary()
-            removed = db.prune_processed_updates(
-                handlers.PROCESSED_UPDATES_KEEP, boundary
-            )
-            if removed:
-                log.info(
-                    "تقليم سجل التحديثات المعالَجة (حدّ=%s): اتشال %s صف (باقي %s)",
-                    boundary, removed, db.count_processed_updates(),
-                )
-        except Exception as exc:  # noqa: BLE001 — التقليم غير حرج
-            log.warning("تقليم سجل التحديثات المعالَجة اتخطّى (%s)", type(exc).__name__)
-        # 1.2) OHB2-REMOTE-DELETE: تسوية الحذف البعيد المعلّق (شات اتحذف من OpenHands واتقطع
-        #      قبل ما نثبّت، أو العكس). best-effort: ما تمنعش الإقلاع، وما بتخمّنش (تسيب
-        #      المجهول معلّق). بتشتغل قبل الـ workers عشان مايحصلش إحياء لشات متشاهد.
-        try:
-            await deletion.reconcile_pending_deletions(client, db)
-        except Exception as exc:  # noqa: BLE001 — التسوية ما تمنعش الإقلاع
-            log.warning("تسوية الحذف البعيد المعلّق اتخطّت (%s)", type(exc).__name__)
-        # 1.2a) Bounded retention for inactive/superseded conversation-view targets.
-        # Active targets are never touched; deletion removes rows atomically in DB.
-        try:
-            from datetime import datetime as _dt, timedelta as _td, timezone as _tz
-            before = (
-                _dt.now(_tz.utc) - _td(days=db.CONVERSATION_VIEW_RETENTION_DAYS)
-            ).isoformat()
-            removed = db.prune_inactive_conversation_views(before)
-            if removed:
-                log.info("تقليم عروض الشات غير النشطة: اتشال %s صف", removed)
-        except Exception as exc:  # noqa: BLE001 — التقليم غير حرج
-            log.warning("تقليم عروض الشات غير النشطة اتخطّى (%s)", type(exc).__name__)
-        # 1.3) OHB2-P0-A4: كنس الـ staging المحلي للدفعات النهائية/المنتهية + رصد منظّم.
-        #      يُستدعى من hook الإقلاع **الموجود** (مفيش worker/مجدول/عملية/مالك قاعدة جديد).
-        #      محلي فقط (بلا نداء بعيد)؛ idempotent (إعادة الكنس آمنة عند إعادة التشغيل)؛
-        #      best-effort: ما يمنعش الإقلاع لو فشل.
-        try:
-            from datetime import datetime as _datetime, timezone as _timezone
-            from .attachments import AttachmentReaper
-            reaper = AttachmentReaper(db, config.db_path)
-            await reaper.sweep_async(now=_datetime.now(_timezone.utc))
-        except Exception as exc:  # noqa: BLE001 — الكنس (A4) ما يمنعش الإقلاع
-            log.warning("كنس الـ staging (A4) اتخطّى (%s)", type(exc).__name__)
-        # 2) worker واحد مالك لكل جدول — يبدأوا بعد ما التعافي يخلص (عشان مايعالجوش
-        #    سجل 'sending'/'starting' قبل ما يتحوّل 'unknown'). الحرس ده يمنع worker
-        #    تاني لو اتنادت _post_init تاني (إعادة تهيئة مكرّرة).
-        refresh_service = application.bot_data["refresh_service"]
-
-        def on_prompt_sent(conversation_id: str, chat_id: int) -> None:
-            refresh_service.request_immediate(conversation_id, chat_id)
-
-        if application.bot_data.get("refresh_worker") is None:
-            refresh_worker = ConversationRefreshWorker(refresh_service)
-            application.bot_data["refresh_worker"] = refresh_worker
-            refresh_worker.start()
-        if application.bot_data.get("list_status_worker") is None:
-            list_status_worker = ConversationListStatusWorker(
-                application.bot_data["list_status_service"]
-            )
-            application.bot_data["list_status_worker"] = list_status_worker
-            list_status_worker.start()
-        if application.bot_data.get("outbox_worker") is None:
-            outbox_worker = OutboxWorker(
-                client, db, application.bot,
-                on_sent=on_prompt_sent,
-                attachment_store=attachment_store,
-                attachment_remote_delivery_enabled=(
-                    config.attachment_remote_delivery_enabled
-                ),
-                attachment_host_allowlist=config.agent_server_host_allowlist,
-            )
-            application.bot_data["outbox_worker"] = outbox_worker
-            outbox_worker.start()
-        if application.bot_data.get("creation_worker") is None:
-            creation_worker = CreationWorker(
-                client, db, application.bot, config.openhands_base_url,
-                # OHB2-WP-05 (NEW-DEF-02): إبطال كاش قايمة الشات بعد اكتمال إنشاء شات
-                # (نفس نمط `_send_prompt`/`delete_conversation_confirm`).
-                on_created=lambda: application.bot_data.pop("list_cache", None),
-            )
-            application.bot_data["creation_worker"] = creation_worker
-            creation_worker.start()
-        # F02: worker الإكمال المحلي القابل للتعافي. ما بيعملش أي عملية خارجية (إشعارات
-        # + تسجيل متابعة بس). يبدأ بعد التعافي عشان يكمل الآثار المعلّقة من إعادة تشغيل.
-        if application.bot_data.get("completion_worker") is None:
-            completion_worker = CompletionWorker(
-                client, db, application.bot, config.openhands_base_url,
-                on_sent=on_prompt_sent,
-            )
-            application.bot_data["completion_worker"] = completion_worker
-            completion_worker.start()
-        # المُبلّغ العام (NTF-03): إشعارات كل المحادثات.
-        if application.bot_data.get("notifier") is None:
-            notifier = Notifier(
-                client,
-                db,
-                application.bot,
-                chat_id=config.owner_id,
-                interval=config.notifier_interval,
-                base_url=config.openhands_base_url,
-                allowed_chats=config.allowed_telegram_ids,
-            )
-            application.bot_data["notifier"] = notifier
-            notifier.start()
+        await _run_startup_recovery(application, config=config, db=db, client=client)
+        await _start_workers(
+            application,
+            config=config,
+            db=db,
+            client=client,
+            attachment_store=attachment_store,
+        )
 
     async def _post_shutdown(application: Application) -> None:
         outbox_worker: OutboxWorker | None = application.bot_data.get("outbox_worker")

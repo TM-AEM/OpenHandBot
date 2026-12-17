@@ -26,7 +26,9 @@ import json
 import logging
 import time
 from datetime import datetime, timedelta, timezone
+from typing import Callable
 
+from telegram import InlineKeyboardMarkup
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 
@@ -421,48 +423,146 @@ class ConversationRefreshService:
         finally:
             self._release(leased_target)
 
+    async def _authorize_and_fetch(
+        self, target: ConversationView
+    ) -> tuple[dict, str | None, str | None] | None:
+        """Authorize the target and fetch its latest exchange, or stop this refresh."""
+        conv, status, _message, auth_exc = await authorize_conversation_detailed(
+            self.client,
+            self._identity,
+            target.conversation_id,
+            self.db,
+            empty_is_ambiguous=True,
+        )
+        if conv is None:
+            if status is FileStatus.AMBIGUOUS:
+                self._defer(target, "بيانات الشات فارغة/غامضة")
+            elif status is FileStatus.UPSTREAM_ERROR and not (
+                auth_exc is not None and is_permanent(auth_exc)
+            ):
+                self._defer(target, "فشل مؤقت في تفويض الشات")
+            else:
+                self._deactivate(target, superseded=True)
+            return None
+
+        new_status = get_status(conv)
+        if new_status == "unknown":
+            # لا نستبدل حالة معروفة بحالة غائبة؛ الرسالة تفضل كما هي.
+            self._defer(target, "لا يوجد تحديث للحالة")
+            return None
+
+        try:
+            user_text, reply = await self.client.get_last_exchange(target.conversation_id)
+        except ApiError as exc:
+            if is_permanent(exc):
+                self._deactivate(target, superseded=True)
+            else:
+                self._defer(target, "فشل مؤقت في جلب آخر تبادل")
+            return None
+
+        if not self._is_current(target):
+            self._release(target)
+            return None
+        return conv, user_text, reply
+
+    def _prepare_refresh_render(
+        self,
+        target: ConversationView,
+        text: str,
+        reply: str | None,
+        reply_cut: bool,
+        files_cb: str | None,
+    ) -> tuple[
+        str,
+        Callable[[Callable[[str], str] | None], InlineKeyboardMarkup],
+    ] | None:
+        """Build the preview keyboard and fingerprint, or deactivate on failure."""
+        def render(refs):
+            return kb.conversation_actions(
+                target.conversation_id,
+                has_reply=reply is not None,
+                reply_cut=reply_cut,
+                files_cb=files_cb,
+                refs=refs,
+            )
+
+        try:
+            preview_markup = render(kb.preview_ref)
+        except ValueError:
+            # A conversation id that cannot fit Telegram callback limits is a
+            # permanent rendering failure, not a transient upstream failure.
+            self._deactivate(target, superseded=True)
+            return
+        # Canonical digest: the text plus the keyboard shape a full-capacity
+        # render would produce. It is deliberately independent of which families
+        # could obtain a reference right now, so a capacity-degraded delivery is
+        # never mistaken for changed content on the next refresh.
+        #
+        # N-04: this is *content identity*, not delivery state. It never proves
+        # that the keyboard a user is currently looking at carried every button,
+        # and it is not repaired merely by capacity becoming available — an
+        # unchanged refresh stays a no-op. The digest also covers the payload
+        # that is actually sent (the raw text; ``_edit`` only HTML-escapes it),
+        # so it cannot drift from the delivered message body.
+        fingerprint = view_fingerprint(text, preview_markup)
+        return fingerprint, render
+
+    def _handle_edit_outcome(
+        self,
+        target: ConversationView,
+        issued: list[IssuedRef],
+        outcome: str,
+        retry_after: float | None,
+    ) -> bool:
+        """Apply edit-result side effects; return False when the refresh must stop."""
+        if outcome == "retry":
+            # N-04: `RetryAfter` (429) ردّ **صريح** من تيليجرام على
+            # الطلب: اترفض بسبب flood limits ومااتنفّذش — مش مهلة ولا
+            # انقطاع اتصال. يعني عدم التسليم **مُبرهَن** بنفس المنطق
+            # اللي بيخلّي `oversized`/`permanent` قابلين للسحب.
+            #
+            # السحب **قبل** الجدولة: المحاولة الجاية بتبني لوحة جديدة
+            # بـ`_ref_issuer` وبتصدر مراجع جديدة، فالمراجع بتاعة المحاولة
+            # المرفوضة كانت هتفضل حيّة لحد الـTTL وتاكل من السعة بلا أي
+            # فايدة (تكرار 429 كان بيجمّع صفوف ميتة).
+            self._retract_undelivered_refs(target, issued)
+            self._defer(target, "Telegram RetryAfter", retry_after=retry_after)
+            return False
+        if outcome == "oversized":
+            # R-07: تيليجرام **رفض** التعديل صراحةً (الرسالة أطول من
+            # الحدّ) ⇒ التعديل **مااتطبّقش**، فعدم التسليم مُبرهَن
+            # (ردّ صريح من الخدمة، مش مهلة/انقطاع). نسحب المراجع
+            # الصادرة قبل الإيقاف بدل ما تفضل لحد الـTTL.
+            self._retract_undelivered_refs(target, issued)
+            log.warning(
+                "عرض الشات %s تجاوز حد رسالة تيليجرام؛ إيقاف التحديث التلقائي",
+                target.conversation_id,
+            )
+            self._deactivate(target, superseded=True)
+            return False
+        if outcome == "permanent":
+            # R-07: رفض دائم (محظور/بلا صلاحية/رسالة قديمة) ⇒ ردّ صريح
+            # يعني التعديل مااتطبّقش ⇒ سحب المراجع الصادرة.
+            self._retract_undelivered_refs(target, issued)
+            self._deactivate(target, superseded=True)
+            return False
+        if outcome == "transient":
+            # غامض (مهلة/انقطاع/خطأ شبكة): ممكن تيليجرام يكون طبّق
+            # التعديل ⇒ ممنوع السحب، المراجع تنتهي بالـTTL.
+            self._defer(target, "فشل مؤقت في تعديل رسالة تيليجرام")
+            return False
+        return True
+
     async def _refresh_leased(self, target: ConversationView) -> None:
         """Fetch fresh data, edit only on change, and persist the next schedule."""
         target = self._current_target(target)
         if target is None:
             return
         try:
-            conv, status, _message, auth_exc = await authorize_conversation_detailed(
-                self.client,
-                self._identity,
-                target.conversation_id,
-                self.db,
-                empty_is_ambiguous=True,
-            )
-            if conv is None:
-                if status is FileStatus.AMBIGUOUS:
-                    self._defer(target, "بيانات الشات فارغة/غامضة")
-                elif status is FileStatus.UPSTREAM_ERROR and not (
-                    auth_exc is not None and is_permanent(auth_exc)
-                ):
-                    self._defer(target, "فشل مؤقت في تفويض الشات")
-                else:
-                    self._deactivate(target, superseded=True)
+            fetched = await self._authorize_and_fetch(target)
+            if fetched is None:
                 return
-
-            new_status = get_status(conv)
-            if new_status == "unknown":
-                # لا نستبدل حالة معروفة بحالة غائبة؛ الرسالة تفضل كما هي.
-                self._defer(target, "لا يوجد تحديث للحالة")
-                return
-
-            try:
-                user_text, reply = await self.client.get_last_exchange(target.conversation_id)
-            except ApiError as exc:
-                if is_permanent(exc):
-                    self._deactivate(target, superseded=True)
-                else:
-                    self._defer(target, "فشل مؤقت في جلب آخر تبادل")
-                return
-
-            if not self._is_current(target):
-                self._release(target)
-                return
+            conv, user_text, reply = fetched
 
             # R-01: نفس باني النص المشترك اللي الفتح الصريح بيستخدمه — فالملاحظة
             # بتاعة المعرّف الطويل جزء من المحتوى في المسارين، وبصمة التحديث ما
@@ -480,34 +580,12 @@ class ConversationRefreshService:
             )
             terminal = is_terminal(get_status(conv))
 
-            def render(refs):
-                return kb.conversation_actions(
-                    target.conversation_id,
-                    has_reply=reply is not None,
-                    reply_cut=reply_cut,
-                    files_cb=files_cb,
-                    refs=refs,
-                )
-
-            try:
-                preview_markup = render(kb.preview_ref)
-            except ValueError:
-                # A conversation id that cannot fit Telegram callback limits is a
-                # permanent rendering failure, not a transient upstream failure.
-                self._deactivate(target, superseded=True)
+            prepared = self._prepare_refresh_render(
+                target, text, reply, reply_cut, files_cb
+            )
+            if prepared is None:
                 return
-            # Canonical digest: the text plus the keyboard shape a full-capacity
-            # render would produce. It is deliberately independent of which families
-            # could obtain a reference right now, so a capacity-degraded delivery is
-            # never mistaken for changed content on the next refresh.
-            #
-            # N-04: this is *content identity*, not delivery state. It never proves
-            # that the keyboard a user is currently looking at carried every button,
-            # and it is not repaired merely by capacity becoming available — an
-            # unchanged refresh stays a no-op. The digest also covers the payload
-            # that is actually sent (the raw text; ``_edit`` only HTML-escapes it),
-            # so it cannot drift from the delivered message body.
-            fingerprint = view_fingerprint(text, preview_markup)
+            fingerprint, render = prepared
 
             if fingerprint != target.last_fingerprint:
                 # The edit right is acquired before the final ownership check. A
@@ -558,41 +636,9 @@ class ConversationRefreshService:
                             self._retract_undelivered_refs(target, issued)
                             raise
                         outcome, retry_after = await self._edit(target, text, markup)
-                        if outcome == "retry":
-                            # N-04: `RetryAfter` (429) ردّ **صريح** من تيليجرام على
-                            # الطلب: اترفض بسبب flood limits ومااتنفّذش — مش مهلة ولا
-                            # انقطاع اتصال. يعني عدم التسليم **مُبرهَن** بنفس المنطق
-                            # اللي بيخلّي `oversized`/`permanent` قابلين للسحب.
-                            #
-                            # السحب **قبل** الجدولة: المحاولة الجاية بتبني لوحة جديدة
-                            # بـ`_ref_issuer` وبتصدر مراجع جديدة، فالمراجع بتاعة المحاولة
-                            # المرفوضة كانت هتفضل حيّة لحد الـTTL وتاكل من السعة بلا أي
-                            # فايدة (تكرار 429 كان بيجمّع صفوف ميتة).
-                            self._retract_undelivered_refs(target, issued)
-                            self._defer(target, "Telegram RetryAfter", retry_after=retry_after)
-                            return
-                        if outcome == "oversized":
-                            # R-07: تيليجرام **رفض** التعديل صراحةً (الرسالة أطول من
-                            # الحدّ) ⇒ التعديل **مااتطبّقش**، فعدم التسليم مُبرهَن
-                            # (ردّ صريح من الخدمة، مش مهلة/انقطاع). نسحب المراجع
-                            # الصادرة قبل الإيقاف بدل ما تفضل لحد الـTTL.
-                            self._retract_undelivered_refs(target, issued)
-                            log.warning(
-                                "عرض الشات %s تجاوز حد رسالة تيليجرام؛ إيقاف التحديث التلقائي",
-                                target.conversation_id,
-                            )
-                            self._deactivate(target, superseded=True)
-                            return
-                        if outcome == "permanent":
-                            # R-07: رفض دائم (محظور/بلا صلاحية/رسالة قديمة) ⇒ ردّ صريح
-                            # يعني التعديل مااتطبّقش ⇒ سحب المراجع الصادرة.
-                            self._retract_undelivered_refs(target, issued)
-                            self._deactivate(target, superseded=True)
-                            return
-                        if outcome == "transient":
-                            # غامض (مهلة/انقطاع/خطأ شبكة): ممكن تيليجرام يكون طبّق
-                            # التعديل ⇒ ممنوع السحب، المراجع تنتهي بالـTTL.
-                            self._defer(target, "فشل مؤقت في تعديل رسالة تيليجرام")
+                        if not self._handle_edit_outcome(
+                            target, issued, outcome, retry_after
+                        ):
                             return
 
             # Re-check again before committing the result/cache. A superseded target
@@ -937,18 +983,21 @@ class ConversationListStatusService:
             }
         )
 
-    async def refresh(self) -> bool:
+    async def _collect_status_changes(
+        self,
+    ) -> tuple[dict, list[dict], dict[str, str]] | None:
+        """Load the target and return changed statuses without persisting anything."""
         payload = self._load()
         if payload is None:
-            return False
-        items = payload.get("items") or []
+            return None
+        items = payload["items"]
         ids = [item["id"] for item in items if isinstance(item, dict) and item.get("id")]
         if not ids:
-            return False
+            return None
         try:
             conversations = await self.client.get_conversations(ids)
         except ApiError:
-            return False
+            return None
         by_id = {
             str(conv.get("id")): conv
             for conv in conversations
@@ -966,7 +1015,14 @@ class ConversationListStatusService:
             statuses[cid] = status
             changed = True
         if not changed:
+            return None
+        return payload, items, statuses
+
+    async def refresh(self) -> bool:
+        collected = await self._collect_status_changes()
+        if collected is None:
             return False
+        payload, items, statuses = collected
 
         display_items = [
             {

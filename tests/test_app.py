@@ -239,6 +239,60 @@ def test_creation_worker_wired_and_recovered_before_start(tmp_path, monkeypatch)
     assert creation is not None
 
 
+def test_startup_recovery_failure_propagates_before_worker_start(tmp_path, monkeypatch):
+    started = []
+
+    async def boom(application):
+        raise RuntimeError("recovery boom")
+
+    monkeypatch.setattr("bot.handlers.outbox_recover", boom)
+    monkeypatch.setattr("bot.outbox.OutboxWorker.start", lambda self: started.append("outbox"))
+    monkeypatch.setattr("bot.outbox.CreationWorker.start", lambda self: started.append("creation"))
+
+    app = build_application(make_config(tmp_path))
+
+    with pytest.raises(RuntimeError, match="recovery boom"):
+        asyncio.run(app.post_init(app))
+
+    assert started == []
+    assert app.bot_data.get("outbox_worker") is None
+
+
+def test_startup_recovery_cancellation_propagates_before_worker_start(tmp_path, monkeypatch):
+    started = []
+
+    async def cancel(application):
+        raise asyncio.CancelledError("recovery cancelled")
+
+    monkeypatch.setattr("bot.handlers.outbox_recover", cancel)
+    monkeypatch.setattr("bot.outbox.OutboxWorker.start", lambda self: started.append("outbox"))
+    monkeypatch.setattr("bot.outbox.CreationWorker.start", lambda self: started.append("creation"))
+
+    app = build_application(make_config(tmp_path))
+
+    with pytest.raises(asyncio.CancelledError, match="recovery cancelled"):
+        asyncio.run(app.post_init(app))
+
+    assert started == []
+    assert app.bot_data.get("outbox_worker") is None
+
+
+def test_startup_recovery_skipped_when_database_integrity_fails(tmp_path, monkeypatch):
+    called = []
+
+    async def record_recovery(*args, **kwargs):
+        called.append((args, kwargs))
+
+    monkeypatch.setattr("bot.app._run_startup_recovery", record_recovery)
+    app = build_application(make_config(tmp_path))
+    monkeypatch.setattr(app.bot_data["db"], "run_startup_maintenance", lambda: False)
+
+    asyncio.run(app.post_init(app))
+
+    assert called == []
+    assert app.bot_data["startup_failed"] == "database_integrity"
+
+
 def test_post_init_registers_notifier(tmp_path, monkeypatch):
     """التطبيق بيسجّل المُبلّغ في bot_data['notifier'] وما بيعملش task تاني."""
     calls = {"notifier_start": 0, "notifier_stop": 0}
