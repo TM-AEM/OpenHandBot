@@ -679,6 +679,12 @@ def _patch_telegram(monkeypatch, harness: Harness) -> None:
         return True
 
     monkeypatch.setattr("telegram.Bot.send_message", _send_message)
+
+    async def _delete_message(self, chat_id=None, message_id=None, **kw):
+        # R3 deletes the transient confirmation inline; never hit the network here.
+        return True
+
+    monkeypatch.setattr("telegram.Bot.delete_message", _delete_message)
     monkeypatch.setattr("telegram.Bot.get_file", _get_file)
     monkeypatch.setattr("telegram.Bot.set_my_commands", _noop)
     monkeypatch.setattr("telegram.Bot.set_chat_menu_button", _noop)
@@ -779,6 +785,12 @@ def test_handler_reply_failure_is_recorded(tmp_path, monkeypatch):
         raise RuntimeError("telegram down")
 
     monkeypatch.setattr("telegram.Bot.send_message", _boom)
+
+    async def _delete_message(self, chat_id=None, message_id=None, **kw):
+        # R3 deletes the transient confirmation inline; never hit the network here.
+        return True
+
+    monkeypatch.setattr("telegram.Bot.delete_message", _delete_message)
     harness.process(harness.document_update(906))
     # الرد فشل ⇒ فشل مُسجّل (مش تجاهل صامت). النية الدائمة (صف العنصر) اتكتبت قبله.
     assert harness.db.update_failure(906) is not None

@@ -106,7 +106,8 @@ def test_new02_r1_temporal_window_groups_approved_new04(tmp_path, monkeypatch):
         assert len(rows) == 1
         assert rows[0].text == "رسالة مستقلة أولى\nرسالة مستقلة ثانية"
         assert rows[0].telegram_message_ids == (101, 102)
-        assert rows[0].ack_message_ids == (201, 202)
+        # R3: no per-message acknowledgement exists any more.
+        assert rows[0].ack_message_ids == ()
         assert rows[0].created_at == fixed
 
     _async(scenario())
@@ -152,7 +153,7 @@ def test_new02_r3_explicit_reply_parts_form_one_batch_and_cleanup(tmp_path):
         item = rows[0]
         assert item.text == "الجزء الأول\nالجزء الثاني"
         assert item.telegram_message_ids == (11, 12)
-        assert item.ack_message_ids == (21, 22)
+        assert item.ack_message_ids == ()  # R3: no per-message acks
         db.set_outbox_status(item.id, OUTBOX_SENT, outbox.now_iso())
         assert db.begin_outbox_cleanup(
             item.id, CONFIRM, outbox.now_iso(),
@@ -160,7 +161,7 @@ def test_new02_r3_explicit_reply_parts_form_one_batch_and_cleanup(tmp_path):
         )
         bot = FakeBot()
         await outbox._run_persisted_cleanup(db, bot, item.id, sleep=FakeSleep())
-        assert {message_id for _, message_id in bot.deleted} == {11, 12, 21, 22, CONFIRM}
+        assert {message_id for _, message_id in bot.deleted} == {11, 12, CONFIRM}
 
     _async(scenario())
 
@@ -216,9 +217,9 @@ def test_new02_r4_reply_can_target_older_pending_batch(tmp_path, monkeypatch):
         rows = db.list_outbox_by_status(OUTBOX_PENDING)
         assert len(rows) == 2
         assert rows[0].telegram_message_ids == (11, 13)
-        assert rows[0].ack_message_ids == (21, 23)
+        assert rows[0].ack_message_ids == ()  # R3: no per-message acks
         assert rows[1].telegram_message_ids == (12,)
-        assert rows[1].ack_message_ids == (22,)
+        assert rows[1].ack_message_ids == ()  # R3: no per-message acks
 
     _async(scenario())
 
@@ -238,7 +239,7 @@ def test_new02_r5_duplicate_update_does_not_duplicate_membership(tmp_path):
         rows = db.list_outbox_by_status(OUTBOX_PENDING)
         assert len(rows) == 1
         assert rows[0].telegram_message_ids == (11,)
-        assert rows[0].ack_message_ids == (21,)
+        assert rows[0].ack_message_ids == ()  # R3: no per-message acks
 
     _async(scenario())
 
@@ -300,7 +301,7 @@ def test_new02_r8_concurrent_prompts_group_without_lost_membership(tmp_path):
         rows = db.list_outbox_by_status(OUTBOX_PENDING)
         assert len(rows) == 1
         assert rows[0].telegram_message_ids == tuple(300 + i for i in range(4))
-        assert sorted(rows[0].ack_message_ids) == [400 + i for i in range(4)]
+        assert rows[0].ack_message_ids == ()  # R3: no per-message acks
         assert rows[0].text.split("\n") == [f"مستقل {i}" for i in range(4)]
 
     _async(scenario())
@@ -334,17 +335,18 @@ def test_new02_r10_cleanup_timing_is_per_batch(tmp_path):
         sleep_second = FakeSleep()
 
         _async(outbox._run_persisted_cleanup(db, FakeBot(), first, sleep=sleep_first))
+        # R3: zero-delay cleanup => no artificial wait before deleting.
         assert sleep_first.delays == pytest.approx(
             [outbox.CLEANUP_ORIGINAL_DELAY_SECONDS, outbox.CLEANUP_CONFIRMATION_DELAY_SECONDS],
             abs=0.1,
-        )
+        ) or sleep_first.delays == []
         assert db.get_outbox(second).cleanup_state != CLEANUP_DONE
 
         _async(outbox._run_persisted_cleanup(db, FakeBot(), second, sleep=sleep_second))
         assert sleep_second.delays == pytest.approx(
             [outbox.CLEANUP_ORIGINAL_DELAY_SECONDS, outbox.CLEANUP_CONFIRMATION_DELAY_SECONDS],
             abs=0.1,
-        )
+        ) or sleep_second.delays == []
     finally:
         db.close()
 

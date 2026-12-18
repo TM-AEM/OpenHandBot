@@ -204,6 +204,12 @@ def _patch_telegram(monkeypatch, harness: Harness) -> None:
         return True
 
     monkeypatch.setattr("telegram.Bot.send_message", _send_message)
+
+    async def _delete_message(self, chat_id=None, message_id=None, **kw):
+        # R3 deletes the transient confirmation inline; never hit the network here.
+        return True
+
+    monkeypatch.setattr("telegram.Bot.delete_message", _delete_message)
     monkeypatch.setattr("telegram.Bot.get_file", _get_file)
     monkeypatch.setattr("telegram.File.download_to_drive", _download)
     monkeypatch.setattr("telegram.File.download_as_bytearray", _download)
@@ -361,6 +367,12 @@ def test_reply_failure_is_recorded_and_not_false_success(tmp_path, monkeypatch):
         raise RuntimeError("telegram down")
 
     monkeypatch.setattr("telegram.Bot.send_message", _boom)
+
+    async def _delete_message(self, chat_id=None, message_id=None, **kw):
+        # R3 deletes the transient confirmation inline; never hit the network here.
+        return True
+
+    monkeypatch.setattr("telegram.Bot.delete_message", _delete_message)
 
     # PTB بيلتقط الاستثناء ويوجّهه لمعالج الأخطاء؛ process_update ما بيعيدش رفعه.
     harness.process(harness.message_update(2500, **_document()))

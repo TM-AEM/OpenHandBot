@@ -71,7 +71,8 @@ def test_message_immediately_after_open_routes_to_opened_conversation(tmp_path):
     items = _pending(ctx)
     assert len(items) == 1
     assert items[0].conversation_id == "A"
-    assert update.message.replies == ["وصل ✅ — تم حفظ طلبك، ولسه هيتبعت."]
+    # R3: no per-message acknowledgement is sent.
+    assert update.message.replies == []
 
 
 def test_message_after_more_than_ten_minutes_routes_without_start(tmp_path):

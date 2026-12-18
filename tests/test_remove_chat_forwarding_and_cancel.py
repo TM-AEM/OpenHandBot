@@ -132,14 +132,13 @@ def test_ordinary_prompt_submission_and_selection_still_work(tmp_path):
     assert ctx.bot_data["db"].get_last_accessed_conversation(OWNER) == "B"
 
 
-def test_queued_ack_is_not_a_delivery_claim(tmp_path):
+def test_queued_prompt_sends_no_delivery_claim(tmp_path):
     ctx = make_context(OWNER, tmp_path)
     _open(ctx, "A")
     update = _send(ctx, "برومت")
 
-    assert update.message.replies
-    assert "تم حفظ طلبك" in update.message.replies[0]
-    assert "اتبعت" not in update.message.replies[0]
+    # R3: nothing is claimed at queue time — neither "saved" nor "sent".
+    assert update.message.replies == []
     assert len(_pending(ctx)) == 1
 
 

@@ -395,7 +395,8 @@ def test_route_survives_ten_minutes_of_inactivity(tmp_path):
     items = db.list_outbox_by_status("pending")
     assert len(items) == 1
     assert items[0].conversation_id == "conv-A"
-    assert "انتهت مهلة" not in update.message.replies[0]
+    # R3: no reply at all, so no expiry message either.
+    assert update.message.replies == []
 
 
 def test_route_with_activity_does_not_expire_while_in_use(tmp_path):

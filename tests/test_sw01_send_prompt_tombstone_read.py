@@ -236,7 +236,9 @@ def test_non_deleted_conversation_persists_prompt(tmp_path):
     update = _text_update(1, "برومت عادي")
     asyncio.run(h.handle_text(update, ctx))
     assert db.count_outbox() == 1  # البرومت اتحفظ بثبات
-    assert any("وصل" in r for r in update.message.replies)  # تأكيد الحفظ
+    # R3: no per-message acknowledgement; the only confirmation is transient and is
+    # sent after the submission is confirmed.
+    assert update.message.replies == []
     assert db.get_awaiting(1) == (None, None)  # حالة الانتظار اتستهلكت (reply)
 
 
@@ -303,19 +305,15 @@ def test_confirmation_failure_after_commit_keeps_prompt_durable(tmp_path, monkey
     db.set_last_accessed_conversation(1, CID)
 
     update = _text_update(1, "برومت", update_id=7777)
-    real_reply = update.message.reply_text
-    state = {"fail_ack": True}
 
-    async def flaky_reply(text, **kw):
-        if state["fail_ack"] and "وصل" in text:
-            state["fail_ack"] = False
-            raise RuntimeError("telegram send failed")
-        await real_reply(text, **kw)
+    async def failing_reply(text, **kw):
+        raise RuntimeError("telegram send failed")
 
-    update.message.reply_text = flaky_reply
-    with pytest.raises(RuntimeError):
-        asyncio.run(h.handle_text(update, ctx))
-    assert db.count_outbox() == 1  # البرومت اتحفظ بثبات رغم فشل التأكيد
+    update.message.reply_text = failing_reply
+    # R3: no acknowledgement is attempted on the prompt path, so a Telegram reply
+    # failure cannot surface here; the durable row must exist regardless.
+    asyncio.run(h.handle_text(update, ctx))
+    assert db.count_outbox() == 1  # البرومت اتحفظ بثبات
     assert db.get_awaiting(1) == (None, None)
     assert db.get_last_accessed_conversation(1) == CID
 
@@ -323,7 +321,7 @@ def test_confirmation_failure_after_commit_keeps_prompt_durable(tmp_path, monkey
     update2 = _text_update(1, "برومت", update_id=7777)
     asyncio.run(h.handle_text(update2, ctx))
     assert db.count_outbox() == 1  # مفيش برومت مكرّر
-    assert not any("وصل" in r for r in update2.message.replies)  # مفيش تأكيد كاذب
+    assert update2.message.replies == []
 
 
 def test_duplicate_update_creates_single_prompt(tmp_path):

@@ -97,7 +97,8 @@ def test_reply_acks_instantly_then_background(tmp_path, monkeypatch):
     monkeypatch.setattr(asyncio, "create_task", fake_create_task)
     asyncio.run(h.handle_text(update, ctx))
 
-    assert update.message.replies == ["وصل ✅ — تم حفظ طلبك، ولسه هيتبعت."]
+    # R3: مفيش إقرار لكل رسالة — التأكيد الوحيد عابر وبعد تأكيد التسليم.
+    assert update.message.replies == []
     # مفيش task جديد لكل برومت: الـ worker الواحد هو اللي بياخد السجل.
     assert scheduled == []
     assert ctx.bot_data["db"].count_outbox("pending") == 1
@@ -555,7 +556,8 @@ def test_outbox_confirmed_success_is_sent(tmp_path):
     )
     assert db.get_outbox(oid).status == "sent"
     assert client.sent_prompts == [("c1", "برومت")]
-    assert any("اتبعت" in s for s in bot.sent)
+    # R3: exactly one transient confirmation, then it is deleted immediately.
+    assert [s for s in bot.sent if s == "اتبعت ✅"] == ["اتبعت ✅"]
 
 
 def test_outbox_definite_rejection_is_failed_and_not_retried(tmp_path):
@@ -739,7 +741,7 @@ def test_send_prompt_persists_outbox_then_wakes_worker(tmp_path, monkeypatch):
     ctx.bot_data["outbox_worker"] = worker
     asyncio.run(h.handle_text(update, ctx))
 
-    assert update.message.replies == ["وصل ✅ — تم حفظ طلبك، ولسه هيتبعت."]
+    assert update.message.replies == []  # R3: مفيش إقرار لكل رسالة
     assert scheduled == []  # مفيش task لكل برومت — الـ worker الواحد هو المسؤول
     assert worker.woken == 1  # اتوقّظ بدل ما نعمل task جديد
     assert db.count_outbox("pending") == 1  # اتسجّل قبل ما التسليم يبدأ

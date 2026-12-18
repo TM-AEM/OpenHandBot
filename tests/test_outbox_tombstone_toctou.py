@@ -107,6 +107,12 @@ def test_tombstone_before_claim_worker_tick_sends_nothing(tmp_path):
     # طابع قديم عشان يستوفي نافذة التجميع فيتحجز فعلًا في الدورة.
     oid = add_pending(db, text=SECRET)
     db.set_outbox_status(oid, OUTBOX_PENDING, "2020-01-01T00:00:00+00:00")
+    # R3: maturity is anchored on created_at (first message), so age that column too.
+    with db._conn:
+        db._conn.execute(
+            "UPDATE outbox SET created_at=? WHERE id=?",
+            ("2020-01-01T00:00:00+00:00", oid),
+        )
     tombstone_in_progress(db)
     client, bot = RecordingClient(), RecordingBot()
     worker = outbox.OutboxWorker(client, db, bot, poll_interval=0.01, max_idle=0.02)
@@ -372,6 +378,12 @@ def test_tombstone_during_prep_worker_tick_sends_nothing(tmp_path):
     db = make_db(tmp_path)
     oid = add_pending(db, text=SECRET)
     db.set_outbox_status(oid, OUTBOX_PENDING, "2020-01-01T00:00:00+00:00")
+    # R3: maturity is anchored on created_at (first message), so age that column too.
+    with db._conn:
+        db._conn.execute(
+            "UPDATE outbox SET created_at=? WHERE id=?",
+            ("2020-01-01T00:00:00+00:00", oid),
+        )
     client, bot = TombstoneDuringPrepClient(db), RecordingBot()
     worker = outbox.OutboxWorker(client, db, bot, poll_interval=0.01, max_idle=0.02)
     asyncio.run(worker._tick())

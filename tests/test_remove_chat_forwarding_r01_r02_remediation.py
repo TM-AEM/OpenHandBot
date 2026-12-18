@@ -276,7 +276,7 @@ def test_cas_database_failure_is_not_acknowledged(tmp_path, monkeypatch):
     db.close()
 
 
-def test_cas_success_still_queues_prompt_and_ack(tmp_path):
+def test_cas_success_still_queues_prompt_without_ack(tmp_path):
     ctx = make_context(OWNER_ID, tmp_path)
     db = ctx.bot_data["db"]
     db.set_last_accessed_conversation(OWNER_ID, "A")
@@ -286,7 +286,7 @@ def test_cas_success_still_queues_prompt_and_ack(tmp_path):
     asyncio.run(h.handle_text(update, ctx))
 
     assert [item.conversation_id for item in db.list_outbox_by_status("pending")] == ["A"]
-    assert update.message.replies
-    assert "تم حفظ طلبك" in update.message.replies[0]
+    # R3: the prompt is queued without any per-message acknowledgement.
+    assert update.message.replies == []
     assert db.update_outcome(99103) == uo.DURABLE_INTENT_RECORDED
     db.close()

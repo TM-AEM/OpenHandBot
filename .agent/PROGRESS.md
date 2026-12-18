@@ -8094,3 +8094,108 @@ DIFFCHECK:0
 ## حالة Git
 - HEAD `11686190a2d47ec84e15ebf5af9d1a9bdaa47983` بلا تغيير؛ لا commit/push/PR/CI/deploy.
 - 18 ملفًا معدّلًا + ملفان جديدان (`bot/response_display.py`, `tests/test_response_display_invalidation.py`).
+
+---
+
+# PROGRESS — OHB2-PROMPT-BATCHING-OWNER-MESSAGE-CLEANUP-AND-EPHEMERAL-SUCCESS-R3 (2026-12-18)
+
+## Stage 1 — Intake and requirements contract
+| Field | Value |
+|---|---|
+| Task ID | `OHB2-PROMPT-BATCHING-OWNER-MESSAGE-CLEANUP-AND-EPHEMERAL-SUCCESS-R3` |
+| Type | behaviour change (prompt batching + confirmation lifecycle) |
+| Baseline | branch `main`, HEAD `bdc2b227bc7425eda647345f8aea0e6664cc3f1d` (= `origin/main`), clean tree |
+| In scope | `bot/db.py`, `bot/outbox.py`, `bot/handlers.py`, affected tests |
+| Out of scope | push to `main`, PR/merge, deploy, live Telegram/OpenHands calls, dependency changes |
+
+### Acceptance criteria
+1. Consecutive owner messages are collected into one prompt batch using a **fixed 2s window
+   anchored to the first message**; a later part never extends the deadline. (E3)
+2. The batch is submitted once the original 2s window expires (worker maturity from
+   `created_at`). (E3)
+3. No per-message acknowledgement is sent on the prompt path. (E3)
+4. The single success confirmation (`اتبعت ✅`) is **transient**: sent once after the
+   submission is confirmed, then deleted immediately with the id Telegram returned, in one
+   attempt with no retry loop and no persisted cleanup stage. (E3)
+5. If the confirmation id is unavailable or the delete fails, the row is never reported as
+   cleanly cleaned up and nothing is retried endlessly. (E3)
+6. Owner-input cleanup (R2) keeps working; full suite + pyflakes + quality gates green. (E3+E4+E1)
+
+## Stage 2 — Design and impact map
+- `bot/db.py`: `GROUP_WINDOW` 3s → **2s**; grouping predicate and maturity (`claim_outbox`,
+  `claim_outbox_by_id`, `_seconds_until_mature`) anchored on `created_at` (first part);
+  boundary stays inclusive (`<=`) to preserve NEW-04 behaviour; new
+  `CLEANUP_CONFIRMATION_HANDLED_INLINE` sentinel + `confirmation_already_deleted` on
+  `begin_outbox_cleanup`; `note_outbox_cleanup_error`.
+- `bot/outbox.py`: `_delete_transient_confirmation` (one attempt, classified outcome);
+  inline delete in `_complete_outbox` before persisting the plan; durable plan skips stage 2
+  for the sentinel; `CLEANUP_*_DELAY_SECONDS` → 0; docstrings corrected.
+- `bot/handlers.py`: removed the per-message "saved/queued" ack and its id tracking.
+- Tests: harnesses that run the real `Application` now also stub `telegram.Bot.delete_message`
+  (previously the inline delete would have hit the real Telegram API with a dummy token);
+  ack/3s assertions updated to R3 semantics; new `tests/test_r3_prompt_batch_lifecycle.py`.
+- Risk tiers: High (db grouping/maturity + outbox completion), Medium (handlers), Low (tests/docs).
+
+## Stage 3 — Test-first implementation
+New `tests/test_r3_prompt_batch_lifecycle.py` (9 tests): fixed 2s window, no deadline
+extension, no per-message ack, immediate delete with the returned id, permanent/transient
+delete failure recorded once without retry, send failure keeps the completion pending,
+durable plan never deletes the confirmation twice, missing id is not reported as clean.
+Existing grouping/NEW-04 tests were rewritten to the R3 semantics (not deleted).
+
+## Stage 4 — Verification evidence
+| # | Criterion | Class | Command | Result |
+|---|---|---|---|---|
+| 1 | 2s window from first part | E3 | `pytest tests/test_r3_prompt_batch_lifecycle.py tests/test_grouping.py tests/test_new04_prompt_grouping_debounce.py` | PASS (42 + 9) |
+| 2 | Submit after original window | E3 | same | PASS |
+| 3 | No per-message ack | E3 | same + `tests/test_handlers.py`, `tests/test_u04_concurrency.py` | PASS |
+| 4 | Transient confirmation deleted inline | E3 | `tests/test_r3_prompt_batch_lifecycle.py`, `tests/test_prompt_cleanup.py`, `tests/test_telegram_prompt_cleanup_durable.py` | PASS |
+| 5 | Failures honest, no retry loop | E3 | `tests/test_r3_prompt_batch_lifecycle.py` | PASS |
+| 6 | Full suite + static + gates | E1+E4 | see below | PASS |
+
+```text
+$ python -m pytest -q
+3508 passed, 60 subtests passed in 312.17s   (baseline 3498 passed; +10 new tests)
+
+$ python -m pyflakes bot/ automation/ tools/ main.py tests/
+PYFLAKES_EXIT:0
+
+$ python -m pytest -q --cov=bot --cov=main --cov-report=term
+TOTAL 10212 statements, 1069 missed, 90%   (ratchet baseline 89.12% — non-decreasing)
+
+$ python3 tools/check_quality_gates.py
+quality gates: OK  (exit 0)
+```
+
+## Stage 5 — Code quality / self-review
+- No test was deleted or weakened to get green: ack assertions became "no reply", timing
+  assertions moved to the new window, and cleanup assertions now expect the inline delete.
+- Found and fixed during self-review: harnesses without a `delete_message` stub reached the
+  real Telegram API (observed `InvalidToken` + an outbound socket) — 8 harness files now stub
+  it; stale "3s / T+5 / T+10" docstrings corrected; the exact-window boundary was accidentally
+  made exclusive and was restored to the previous inclusive behaviour.
+- No debug output, no secrets, no dependency changes.
+
+## Stage 6 — Delivery gate
+- Status: **DONE (implementation)** at E1/E3/E4.
+- E5 CI: `UNVERIFIED` (branch pushed only if authorized; see Git state).
+- E6 independent review: `INDEPENDENT_REVIEW_BLOCKED` (no separate reviewer identity).
+- E7 owner acceptance: `UNVERIFIED`.
+- Residual/known limits: the confirmation text is visible only for the duration of one API
+  round-trip; if the process dies between the inline delete and `begin_outbox_cleanup`, the
+  completion intent is recovered and a fresh confirmation is sent/deleted (the previous
+  message id is not retried). Legacy rows keep the two-stage cleanup path.
+
+## Changed-file manifest
+| Path | Change |
+|---|---|
+| `bot/db.py` | 2s window, `created_at` anchor, handled-inline sentinel, cleanup error note. |
+| `bot/outbox.py` | Inline transient-confirmation delete, zero cleanup delays, sentinel-aware plan. |
+| `bot/handlers.py` | Per-message acknowledgement removed. |
+| `tests/test_r3_prompt_batch_lifecycle.py` | New R3 acceptance tests (9). |
+| `tests/test_grouping.py`, `tests/test_new04_prompt_grouping_debounce.py` | Rewritten to fixed 2s first-anchored semantics. |
+| 8 harness test files | `telegram.Bot.delete_message` stub (no network). |
+| 11 other test files | Ack/notice assertions updated to the R3 contract. |
+
+## Git state
+- No commit/push/PR in this task unless explicitly authorized by the owner.

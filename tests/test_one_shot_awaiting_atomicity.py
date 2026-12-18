@@ -69,6 +69,12 @@ def _patch_telegram(monkeypatch):
         return True
 
     monkeypatch.setattr("telegram.Bot.send_message", _send_message)
+
+    async def _delete_message(self, chat_id=None, message_id=None, **kw):
+        # R3 deletes the transient confirmation inline; never hit the network here.
+        return True
+
+    monkeypatch.setattr("telegram.Bot.delete_message", _delete_message)
     monkeypatch.setattr("telegram.Bot.edit_message_text", _edit_message_text)
     monkeypatch.setattr("telegram.Bot.answer_callback_query", _noop)
     monkeypatch.setattr("telegram.Bot.set_my_commands", _noop)

@@ -93,7 +93,7 @@ def test_expired_reply_consumes_stale_state_when_routing_allowed(tmp_path):
     assert db.get_awaiting(OWNER) == (None, None)
 
 
-def test_prompt_ack_is_explicitly_queued_and_ack_id_is_persisted(tmp_path):
+def test_prompt_is_queued_without_per_message_ack(tmp_path):
     ctx = make_context(OWNER, tmp_path)
     db = ctx.bot_data["db"]
     db.set_awaiting(OWNER, "A", "reply")
@@ -109,9 +109,11 @@ def test_prompt_ack_is_explicitly_queued_and_ack_id_is_persisted(tmp_path):
 
     asyncio.run(h.handle_text(update, ctx))
 
-    assert replies == ["وصل ✅ — تم حفظ طلبك، ولسه هيتبعت."]
+    # R3: no per-message acknowledgement. The single transient confirmation is only
+    # sent after the submission is confirmed, so nothing is replied here.
+    assert replies == []
     item = db.list_outbox_by_status("pending")[0]
-    assert item.ack_message_ids == (700,)
+    assert item.ack_message_ids == ()
     assert item.telegram_message_ids == ()
 
 

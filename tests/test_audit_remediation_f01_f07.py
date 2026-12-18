@@ -101,7 +101,7 @@ def test_f02_outbox_success_registers_completion_and_completes(tmp_path):
     assert db.get_outbox(oid).status == "sent"
     assert not db.is_watched("c1")
     assert db.count_completion_pending() == 0  # الإشعار نجح ⇒ اتشال
-    assert any("اتبعت" in s for s in bot.sent)
+    assert any(s == "اتبعت ✅" for s in bot.sent)
 
 
 def test_f02_outbox_notification_failure_keeps_completion_and_recovers(tmp_path):
@@ -129,7 +129,7 @@ def test_f02_outbox_notification_failure_keeps_completion_and_recovers(tmp_path)
     worker = CompletionWorker(None, db, ok_bot)
     asyncio.run(worker._tick())
     assert db.get_completion_pending(COMPLETION_KIND_OUTBOX, oid) is None
-    assert any("اتبعت" in s for s in ok_bot.sent)
+    assert any(s == "اتبعت ✅" for s in ok_bot.sent)
     assert db.get_outbox(oid).status == "sent"  # مفيش POST خارجي مكرّر
 
 

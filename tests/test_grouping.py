@@ -1,6 +1,6 @@
-"""NEW-04: تجميع تلقائي بنافذة خمول 3 ثوانٍ، مع الحفاظ على هوية NEW-02.
+"""OHB2-R3: نافذة تجميع ثابتة (2s) مثبّتة على **أول** رسالة، مع هوية NEW-02.
 
-بنغطّي: التجميع داخل النافذة، إعادة ضبط العدّاد مع كل جزء، الحدّ عند 3 ثوانٍ،
+بنغطّي: التجميع جوّه النافذة، إن الانضمام **لا يمدّد** المهلة، الحدّ عند 2 ثوانٍ،
 الترتيب حسب Telegram message_id، منع تكرار نفس الرسالة، عزل المستخدم/الشات/الوجهة،
 تأخير نضج الـ worker، وعدم الإرسال المزدوج أو إعادة إرسال حالة غامضة.
 """
@@ -22,8 +22,8 @@ def _iso(dt):
 
 
 # ------------------------------------------------------------------ window const
-def test_group_window_is_three_seconds():
-    assert GROUP_WINDOW == timedelta(seconds=3)
+def test_group_window_is_two_seconds():
+    assert GROUP_WINDOW == timedelta(seconds=2)
 
 
 # ------------------------------------------------------------------ DAO semantics
@@ -31,18 +31,36 @@ def test_messages_within_window_group_into_one_row():
     db = Database(":memory:")
     db.add_or_group_outbox("c1", 99, "أول", _iso(T0), telegram_message_id=11)
     db.add_or_group_outbox(
-        "c1", 99, "تاني", _iso(T0 + timedelta(seconds=2.5)),
+        "c1", 99, "تاني", _iso(T0 + timedelta(seconds=1.0)),
         telegram_message_id=12,
     )
     db.add_or_group_outbox(
-        "c1", 99, "تالت", _iso(T0 + timedelta(seconds=5.0)),
+        "c1", 99, "تالت", _iso(T0 + timedelta(seconds=1.9)),
         telegram_message_id=13,
     )
     items = db.list_outbox_by_status("pending")
     assert len(items) == 1
     assert items[0].text == "أول\nتاني\nتالت"
     assert items[0].telegram_message_ids == (11, 12, 13)
-    assert items[0].updated_at == _iso(T0 + timedelta(seconds=5.0))
+    assert items[0].created_at == _iso(T0)  # المرساة أول رسالة — ما اتمدّدتش
+    db.close()
+
+
+def test_append_does_not_extend_the_window():
+    # R3: الانضمام لا يمدّد المهلة — رسالة بعد `created_at + 2s` تبدأ دفعة جديدة
+    # حتى لو الرسالة السابقة وصلت قبلها بلحظة.
+    db = Database(":memory:")
+    db.add_or_group_outbox("c1", 99, "أول", _iso(T0), telegram_message_id=11)
+    db.add_or_group_outbox(
+        "c1", 99, "تاني", _iso(T0 + timedelta(seconds=1.9)),
+        telegram_message_id=12,
+    )
+    db.add_or_group_outbox(
+        "c1", 99, "تالت", _iso(T0 + timedelta(seconds=2.1)),
+        telegram_message_id=13,
+    )
+    items = db.list_outbox_by_status("pending")
+    assert [item.text for item in items] == ["أول\nتاني", "تالت"]
     db.close()
 
 
@@ -422,7 +440,7 @@ def test_seconds_until_mature_at_matches_string_variant():
     db.add_or_group_outbox("c1", 99, "أ", _iso(T0))
     from_str = db.seconds_until_mature(_iso(T0 + timedelta(seconds=0.5)), GROUP_WINDOW)
     from_dt = db.seconds_until_mature_at(T0 + timedelta(seconds=0.5), GROUP_WINDOW)
-    assert from_str == from_dt == 2.5
+    assert from_str == from_dt == 1.5
     db.close()
 
 
@@ -475,8 +493,8 @@ def test_maturing_row_is_claimed_on_next_schedule(tmp_path):
 
     import bot.outbox as ob
 
-    before = T0 + timedelta(seconds=2.5)
-    after = T0 + timedelta(seconds=3.0)
+    before = T0 + timedelta(seconds=1.5)
+    after = T0 + timedelta(seconds=2.0)
     orig = ob._utcnow
 
     ob._utcnow = lambda: before  # type: ignore[assignment]

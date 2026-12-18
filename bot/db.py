@@ -97,6 +97,10 @@ CLEANUP_ORIGINALS_PENDING = "originals_pending"
 CLEANUP_CONFIRMATION_PENDING = "confirmation_pending"
 CLEANUP_DONE = "done"
 CLEANUP_FAILED = "failed"
+# OHB2-R3: رسالة التأكيد العابرة بتتحذف inline قبل تسجيل خطة التنظيف. القيمة 0 في
+# `cleanup_confirmation_message_id` معناها «اتحاول حذفها بالفعل — مفيش مرحلة تانية»،
+# بينما `None` تفضل معناها «المعرّف مش متاح» (ما ندّعيش اكتمال التنظيف).
+CLEANUP_CONFIRMATION_HANDLED_INLINE = 0
 
 # حالات طلب الشات الجديد (creation job) — الجدول منفصل عن outbox عشان الطلب
 # مالوش conversation_id لسه وقت التسجيل. نفس منطق الحجز/الغموض:
@@ -566,10 +570,11 @@ ATTACHMENT_BLOCKING_SELECTION_KINDS = frozenset({"newchat", "reposearch"})
 ATTACHMENT_BATCH_TTL = timedelta(minutes=15)
 
 
-# NEW-04: نافذة خمول 3 ثوانٍ لتجميع رسائل البرومت المتتالية. كل رسالة مقبولة تُحدّث
-# `updated_at`، والـ worker لا يحجز السجل قبل مرور 3 ثوانٍ من آخر جزء. الردّ الصريح
+# OHB2-R3: نافذة تجميع **ثابتة 2 ثانية** مثبّتة على أول رسالة في الدفعة.
+# `created_at` هو المرساة: انضمام رسائل جديدة **لا يمدّد** المهلة، والـ worker لا يحجز
+# السجل قبل `created_at + 2s`. رسالة بعد انتهاء النافذة تبدأ دفعة جديدة. الردّ الصريح
 # (`reply_to_message_id`) يظل دليلًا أقوى ويُجمّع حتى خارج النافذة (NEW-02).
-GROUP_WINDOW = timedelta(seconds=3)
+GROUP_WINDOW = timedelta(seconds=2)
 
 
 def _parse_iso(value: str | None) -> datetime | None:
@@ -5382,9 +5387,9 @@ class Database:
         """تجميع (NEW-04): سجل 'pending' واحد يمثّل دفعة البرومت المعلّقة.
 
         - رسالة عادية (بدون `reply_to_message_id`) تنضم لأحدث سجل 'pending' لنفس
-          `(conversation_id, chat_id)` إذا كان آخر تحديث له خلال `GROUP_WINDOW` (3s)،
-          وبشرط أن يكون السجل من نفس مصدر البوت (`client_ref=None`). كل انضمام يُحدّث
-          `updated_at` ⇒ يعيد تشغيل عدّاد الخمول.
+          `(conversation_id, chat_id)` إذا كانت **داخل** `GROUP_WINDOW` (2s) من
+          `created_at` (أول رسالة)، وبشرط أن يكون السجل من نفس مصدر البوت
+          (`client_ref=None`). الانضمام **لا يمدّد** المهلة (R3).
         - رسالة ردّ صريح (`reply_to_message_id`) تنضم للسجل الذي يحتوي الرسالة الأصلية
           حتى خارج النافذة (NEW-02)، ولا تُدمج بالوقت في سجل لا يحتوي هدف الردّ.
         - بدون هذه الشروط: سجل 'pending' جديد.
@@ -5614,7 +5619,7 @@ class Database:
                         conn.commit()
                         return int(existing["id"])
             pending_rows = conn.execute(
-                "SELECT id, text, updated_at, client_ref, telegram_message_ids, "
+                "SELECT id, text, created_at, updated_at, client_ref, telegram_message_ids, "
                 "telegram_message_parts FROM outbox "
                 "WHERE conversation_id=? AND chat_id=? AND status=? "
                 "AND attachment_batch_id IS NULL ORDER BY id DESC",
@@ -5642,9 +5647,11 @@ class Database:
                 latest = pending_rows[0]
                 if latest["client_ref"] is None:
                     now_dt = _parse_iso(now)
-                    row_dt = _parse_iso(latest["updated_at"])
+                    row_dt = _parse_iso(latest["created_at"])
                     if now_dt is not None and row_dt is not None:
                         elapsed = now_dt - row_dt
+                        # R3: المرساة أول رسالة (`created_at`)؛ الانضمام لا يمدّد
+                        # المهلة. الحدّ نفسه داخل النافذة (سلوك NEW-04 القائم).
                         if timedelta(0) <= elapsed <= effective_window:
                             row = latest
             mergeable = row is not None and attachment_batch_id is None
@@ -5864,6 +5871,7 @@ class Database:
         now: str,
         *,
         delay_seconds: float,
+        confirmation_already_deleted: bool = False,
     ) -> bool:
         """Persist the cleanup plan after the completion notice was accepted.
 
@@ -5871,8 +5879,15 @@ class Database:
         `telegram_message_ids`; acknowledgement IDs are in `ack_message_ids`. If both
         sets are empty, only the confirmation can be deleted. The caller schedules the
         task; a restart can reschedule from this durable state.
+
+        OHB2-R3: `confirmation_already_deleted=True` means the transient confirmation
+        was already deleted inline with its returned id; the row stores the
+        `CLEANUP_CONFIRMATION_HANDLED_INLINE` sentinel so stage 2 is skipped and the
+        cleanup can still finish as `done` once the originals are gone.
         """
-        if (
+        if confirmation_already_deleted:
+            confirmation_message_id = CLEANUP_CONFIRMATION_HANDLED_INLINE
+        elif (
             confirmation_message_id is not None
             and (
                 isinstance(confirmation_message_id, bool)
@@ -6012,6 +6027,14 @@ class Database:
             conn.rollback()
             raise
 
+    def note_outbox_cleanup_error(self, outbox_id: int, note: str) -> None:
+        """R3: يسجّل فشل حذف رسالة التأكيد العابرة (بلا إعادة محاولة وبلا ادّعاء نجاح)."""
+        with self._conn:
+            self._conn.execute(
+                "UPDATE outbox SET cleanup_last_error=? WHERE id=?",
+                (str(note)[:200], int(outbox_id)),
+            )
+
     def claim_outbox(self, now: str, mature_before: str | None = None) -> OutboxItem | None:
         """ياخد ذرّياً أقدم عنصر 'pending' ويحوّله 'claimed' (atomic claim).
 
@@ -6021,7 +6044,8 @@ class Database:
         مابدأش ⇒ لو العملية اتقطعت هنا يتعافى 'pending' (آمن). الـ 'sending' بيتسجّل
         بثبات قبل الـ POST مباشرة (شوف outbox._post_claimed).
 
-        لو `mature_before` اتحدّد، بنحجز بس السجلات اللي updated_at <= mature_before
+        لو `mature_before` اتحدّد، بنحجز بس السجلات اللي created_at <= mature_before
+        (R3: النضج مثبّت على أول رسالة، فالانضمام لا يؤجّل الإرسال)
         (نافذة تجميع القرار 2: نسيب الدفعة تستقر قبل الإرسال). القيمة None بتحافظ على
         السلوك القديم (أي 'pending').
         """
@@ -6035,7 +6059,7 @@ class Database:
         else:
             sql = (
                 "UPDATE outbox SET status=?, updated_at=? "
-                "WHERE id=(SELECT id FROM outbox WHERE status=? AND updated_at<=? ORDER BY id LIMIT 1) "
+                "WHERE id=(SELECT id FROM outbox WHERE status=? AND created_at<=? ORDER BY id LIMIT 1) "
                 "RETURNING *"
             )
             params = (OUTBOX_CLAIMED, now, OUTBOX_PENDING, mature_before)
@@ -6063,7 +6087,7 @@ class Database:
         else:
             sql = (
                 "UPDATE outbox SET status=?, updated_at=? "
-                "WHERE id=? AND status=? AND updated_at<=? RETURNING *"
+                "WHERE id=? AND status=? AND created_at<=? RETURNING *"
             )
             params = (OUTBOX_CLAIMED, now, int(outbox_id), OUTBOX_PENDING, mature_before)
         row = self._conn.execute(sql, params).fetchone()
@@ -6087,12 +6111,12 @@ class Database:
 
     def _seconds_until_mature(self, now_dt: datetime | None, window: timedelta) -> float | None:
         row = self._conn.execute(
-            "SELECT updated_at FROM outbox WHERE status=? ORDER BY updated_at LIMIT 1",
+            "SELECT created_at FROM outbox WHERE status=? ORDER BY created_at LIMIT 1",
             (OUTBOX_PENDING,),
         ).fetchone()
         if row is None:
             return None
-        row_dt = _parse_iso(row["updated_at"])
+        row_dt = _parse_iso(row["created_at"])
         if now_dt is None or row_dt is None:
             return 0.0
         return max(0.0, (row_dt + window - now_dt).total_seconds())

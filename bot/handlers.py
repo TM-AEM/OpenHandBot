@@ -3395,10 +3395,11 @@ async def _send_prompt(
     consume_expired: bool = False,
     attachment_batch_id: str | None = None,
 ) -> bool:
-    """يسجّل البرومت في الصندوق (بثبات) قبل أي إرسال.
+    """يسجّل البرومت في الصندوق (بثبات) قبل أي إرسال — بلا أي ردّ فوري.
 
-    F-02: the immediate reply is an acceptance/queue acknowledgement, not a delivery
-    claim. The actual delivery confirmation remains the completion notice.
+    OHB2-R3: مفيش إقرار لكل رسالة. الرسائل المتتالية بتتجمّع في دفعة واحدة (نافذة
+    2 ثانية مثبّتة على أول رسالة)، والتأكيد الوحيد ("اتبعت ✅") بيتبعت بعد
+    تأكيد التسليم لـ OpenHands وبيتحذف فورًا.
     """
     if not text.strip():
         # نص فاضي/مسافات ⇒ مفيش نية دائمة ⇒ تجاهل صريح (مفيش إعادة معالجة لاحقة).
@@ -3472,8 +3473,8 @@ async def _send_prompt(
             )
             return False
     # نسجّل 'pending' قبل ما نبدأ أي إرسال، عشان البرومت مايضيعش لو العملية اتقطعت.
-    # NEW-04: الرسائل المتتالية داخل نافذة 3 ثوانٍ تتجمّع في نفس سجل الصندوق؛
-    # الردّ الصريح يظل دليلًا أقوى ويعمل حتى خارج النافذة.
+    # OHB2-R3: الرسائل المتتالية داخل نافذة 2 ثانية (من أول رسالة) تتجمّع في نفس سجل
+    # الصندوق؛ الردّ الصريح يظل دليلًا أقوى ويعمل حتى خارج النافذة.
     # P1: بنمرّر `update_id` عشان تسجيل «معالَج» يحصل **ذرّيًا مع** كتابة السجل الدائم (نفس
     # المعاملة) ⇒ لو العملية ماتت قبل الكتابة، الحاجز مايتسجّلش ⇒ إعادة التسليم بتنفّذ (مفيش
     # فقد)؛ ولو اتكتب، إعادة التسليم مكرّرة ⇒ تتخطّى (مفيش ازدواج). القيمة 0 معناها إن
@@ -3549,20 +3550,8 @@ async def _send_prompt(
         return False
     # TASK 55 (C): ترتيب القايمة بيتغيّر بعد البرومت ⇒ نبطّل كاش القايمة.
     context.bot_data.pop("list_cache", None)
-    # F-02: this says "saved/queued", not "delivered". The later `اتبعت ✅` notice is
-    # the delivery confirmation. The target title remains visible for misroute detection.
-    ack = (
-        "وصل ✅ — تم حفظ طلبك، ولسه هيتبعت."
-        if not title
-        else f"وصل ✅ ← «{title[:40]}» — تم حفظ طلبك، ولسه هيتبعت."
-    )
-    ack_message = await update.message.reply_text(ack)
-    ack_id = getattr(ack_message, "message_id", None)
-    if isinstance(ack_id, int) and not isinstance(ack_id, bool) and ack_id > 0:
-        try:
-            db.add_outbox_ack_message_id(out_id, ack_id)
-        except Exception:  # noqa: BLE001 — untracked ack stays visible; never delete blindly
-            log.warning("تعذّر حفظ معرّف رسالة الإقرار للسجل %s", out_id)
+    # OHB2-R3: مفيش إقرار لكل رسالة/جزء. الدفعة بتتجمّع 2 ثانية وبعدها بيتبعت
+    # **تأكيد واحد عابر** ("اتبعت ✅") بعد تأكيد التسليم الفعلي، وبيتحذف فورًا.
     worker = context.bot_data.get("outbox_worker")
     if worker is not None:
         # worker واحد مالك؛ بنوقّظه بدل ما نعمل task جديد لكل برومت.

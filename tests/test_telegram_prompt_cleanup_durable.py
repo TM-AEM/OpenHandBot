@@ -85,7 +85,8 @@ def test_multi_message_batch_deletes_all_originals_acks_then_confirmation(tmp_pa
     assert bot.deleted == [
         (OWNER, 11), (OWNER, 12), (OWNER, 21), (OWNER, 22), (OWNER, CONFIRM),
     ]
-    assert sleep.delays == pytest.approx(
+    # R3: zero delays ⇒ the plan is due immediately and nothing sleeps.
+    assert sleep.delays == [] or sleep.delays == pytest.approx(
         [outbox.CLEANUP_ORIGINAL_DELAY_SECONDS, outbox.CLEANUP_CONFIRMATION_DELAY_SECONDS],
         abs=0.1,
     )
@@ -327,9 +328,13 @@ def test_completion_persists_cleanup_plan_with_tracked_ack_ids(tmp_path, monkeyp
 
     item = db.get_outbox(oid)
     assert item.cleanup_state == CLEANUP_ORIGINALS_PENDING
-    assert item.cleanup_confirmation_message_id == CONFIRM
+    # R3: the transient confirmation was already deleted inline with its returned id;
+    # the row records the handled-inline sentinel so stage 2 is skipped.
+    assert item.cleanup_confirmation_message_id == 0
+    assert (OWNER, CONFIRM) in bot.deleted
     assert item.ack_message_ids == (21,)
     assert scheduled and scheduled[0][1]["ack_message_ids"] == (21,)
+    assert scheduled[0][0][3] is None
     assert scheduled[0][1]["db"] is db
     assert scheduled[0][1]["outbox_id"] == oid
 

@@ -55,7 +55,7 @@ def test_state_change_between_messages_routes_to_latest_chat(tmp_path):
     assert [i.conversation_id for i in db.list_outbox_by_status("pending")] == ["conv-B"]
 
 
-def test_ack_stays_under_one_second_while_slow_export_runs(tmp_path):
+def test_prompt_handling_stays_under_one_second_while_slow_export_runs(tmp_path):
     ctx = make_context(1, tmp_path)
     ctx.bot_data["db"].set_awaiting(1, "conv-A", "reply")
     update = make_update(1, text="برومبت")
@@ -74,29 +74,25 @@ def test_ack_stays_under_one_second_while_slow_export_runs(tmp_path):
 
     elapsed = asyncio.run(go())
 
-    assert update.message.replies == ["وصل ✅ — تم حفظ طلبك، ولسه هيتبعت."]
+    # R3: no acknowledgement message at all — handling must still be fast.
+    assert update.message.replies == []
     assert elapsed < 1.0
-    assert ctx.bot_data["db"].count_outbox("pending") == 1  # اتحفظ بثبات قبل التأكيد
+    assert ctx.bot_data["db"].count_outbox("pending") == 1  # اتحفظ بثبات
 
 
-def test_ack_means_durably_saved(tmp_path):
+def test_prompt_is_durably_saved_from_another_connection(tmp_path):
     ctx = make_context(1, tmp_path)
     ctx.bot_data["db"].set_awaiting(1, "conv-A", "reply")
     update = make_update(1, text="مهم")
-    seen = {}
 
-    original = update.message.reply_text
-
-    async def reply_text(text, **kw):
-        # لحظة التأكيد: السجل لازم يكون موجود فعلاً من اتصال تاني (يعني committed)
-        other = Database(str(tmp_path / "t.sqlite3"))
-        seen["count"] = other.count_outbox("pending")
-        other.close()
-        await original(text, **kw)
-
-    update.message.reply_text = reply_text
     asyncio.run(h.handle_text(update, ctx))
-    assert seen["count"] == 1
+
+    # The row is committed: a separate connection must see it before any submission.
+    other = Database(str(tmp_path / "t.sqlite3"))
+    try:
+        assert other.count_outbox("pending") == 1
+    finally:
+        other.close()
 
 
 def test_application_requires_sequential_updates(tmp_path):

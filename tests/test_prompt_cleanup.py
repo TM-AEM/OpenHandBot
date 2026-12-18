@@ -27,7 +27,7 @@ from bot.outbox import (
 CID = "conv-cleanup"
 OWNER = 4242
 TEXT = "برومت مهم"
-EXACT = "اتبعت ✅"
+EXACT = "اتبعت ✅"  # R3: transient success confirmation
 
 
 class FakeMessage:
@@ -156,6 +156,9 @@ def test_confirmation_immediately_after_success_and_exact_text(tmp_path, monkeyp
     asyncio.run(_complete_outbox(db, bot, pending))
 
     assert bot.sent == [(OWNER, EXACT)]
+    # R3: the confirmation is deleted immediately with the id Telegram returned,
+    # and it is not part of the retryable cleanup plan.
+    assert (OWNER, 500) in bot.deleted
     assert db.is_watched(CID) is False
     assert db.get_completion_pending(COMPLETION_KIND_OUTBOX, oid) is None
     assert len(calls) == 1
@@ -163,7 +166,7 @@ def test_confirmation_immediately_after_success_and_exact_text(tmp_path, monkeyp
     assert args[0] is bot
     assert args[1] == OWNER
     assert args[2] == (11, 12)
-    assert args[3] == 500
+    assert args[3] is None
     assert kwargs["key"] == oid
 
 

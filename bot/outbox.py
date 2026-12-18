@@ -32,6 +32,7 @@ from .db import (
     OUTBOX_UNKNOWN,
 )
 from .errors import ApiError, describe_status, error_text
+from .response_display import classify_delete_error
 
 log = logging.getLogger(__name__)
 
@@ -92,12 +93,15 @@ _TARGET_UNCERTAIN_NOTICE = (
 )
 
 # OHB2-POST-PUB-01/F02: نصوص الإكمال المحلي (ثابتة ⇒ الإشعار القابل للتعافي يعيد نفس النص).
+# OHB2-R3: تأكيد نجاح واحد مختصر لكل دفعة — رسالة عابرة بتتحذف فور إرسالها.
 _OUTBOX_SENT_NOTICE = "اتبعت ✅"
 _CREATION_DONE_LINK_TEMPLATE = "بدأ الشات ✅\n{link}"
 
 # OHB2-TELEGRAM-MESSAGE-CLEANUP: مرحلتان متتاليتان بعد نجاح التسليم.
-CLEANUP_ORIGINAL_DELAY_SECONDS = 5.0
-CLEANUP_CONFIRMATION_DELAY_SECONDS = 5.0
+# OHB2-R3: صفر تأخير — رسائل المالك بتتحذف بعد تأكيد الإرسال مباشرة، ورسالة التأكيد
+# العابرة بتتحذف inline في `_complete_outbox` قبل جدولة تنظيف رسائل المالك.
+CLEANUP_ORIGINAL_DELAY_SECONDS = 0.0
+CLEANUP_CONFIRMATION_DELAY_SECONDS = 0.0
 CLEANUP_RETRY_DELAY_SECONDS = 5.0
 MAX_CLEANUP_ATTEMPTS = 3
 _cleanup_tasks: set[asyncio.Task] = set()
@@ -124,10 +128,10 @@ def _iso(dt: datetime) -> str:
 
 
 def grouping_mature_before(window: timedelta | None = None, now: datetime | None = None) -> str:
-    """حدّ نضج سجل 'pending' قبل الحجز = نهاية نافذة الخمول الحالية.
+    """حدّ نضج سجل 'pending' قبل الحجز = نهاية نافذة التجميع الحالية.
 
-    السجل يمثّل دفعة NEW-04؛ `updated_at` بيتحدّث مع كل جزء، والنافذة دي بتضمن إن الـ
-    worker ما يحجزش قبل مرور 3 ثوانٍ من آخر جزء. بنقرأ db_module.GROUP_WINDOW وقت
+    OHB2-R3: المرساة هي `created_at` (أول رسالة) — الانضمام لا يمدّد المهلة، فالـ worker
+    ما يحجزش قبل مرور `GROUP_WINDOW` (2s) من أول جزء. بنقرأ db_module.GROUP_WINDOW وقت
     النداء (مش كقيمة افتراضية متثبّتة) عشان الاختبارات تقدر تصغّر النافذة بشكل حتمي.
     """
     current = now or datetime.now(timezone.utc)
@@ -187,6 +191,34 @@ async def _safe_delete_message(bot, chat_id: int, message_id: int) -> bool:
         return False
 
 
+async def _delete_transient_confirmation(bot, chat_id: int, message_id: int) -> str:
+    """R3: يحذف رسالة التأكيد العابرة **بمعرّفها المرتجع** — محاولة واحدة بلا إعادة.
+
+    يرجّع `deleted` | `already_gone` | `permanent` | `transient`. أي فشل بيتسجّل بدقّة
+    (لوج + `cleanup_last_error`) ومايتحوّلش لحلقة إعادة: تيليجرام بيرفض حذف الرسائل
+    الأقدم من 48 ساعة أو بدون صلاحية بشكل دائم.
+    """
+    try:
+        await bot.delete_message(chat_id=chat_id, message_id=message_id)
+        return "deleted"
+    except TelegramError as exc:
+        outcome = classify_delete_error(exc)
+        if outcome == "already_gone":
+            log.info("R3: رسالة التأكيد %s/%s محذوفة بالفعل", chat_id, message_id)
+        else:
+            log.warning(
+                "R3: تعذّر حذف رسالة التأكيد %s/%s (%s، %s) — مش هنعيد المحاولة",
+                chat_id, message_id, outcome, type(exc).__name__,
+            )
+        return outcome
+    except Exception as exc:  # noqa: BLE001 — فشل الحذف مايغيّرش نجاح التسليم
+        log.warning(
+            "R3: خطأ غير متوقّع في حذف رسالة التأكيد %s/%s (%s)",
+            chat_id, message_id, type(exc).__name__,
+        )
+        return "transient"
+
+
 async def _delete_after_delivery(
     bot,
     chat_id: int,
@@ -195,7 +227,10 @@ async def _delete_after_delivery(
     *,
     sleep=asyncio.sleep,
 ) -> None:
-    """T+5: حذف رسائل المالك الأصلية، ثم T+10: حذف رسالة التأكيد."""
+    """حذف رسائل المالك الأصلية ثم رسالة التأكيد (مسار قديم بلا خطة دائمة).
+
+    OHB2-R3: التأكيد العابر بيتحذف inline في `_complete_outbox`، والتأخيرات بقت صفر.
+    """
     try:
         await sleep(CLEANUP_ORIGINAL_DELAY_SECONDS)
         for message_id in original_message_ids:
@@ -259,10 +294,11 @@ async def _delete_cleanup_ids(bot, chat_id: int, ids: tuple[int, ...]) -> bool:
 
 
 async def _run_persisted_cleanup(db, bot, outbox_id: int, *, sleep=asyncio.sleep) -> None:
-    """Resume the durable two-stage cleanup from the outbox row.
+    """Resume the durable cleanup from the outbox row.
 
-    Stage 1: originals + tracked acknowledgements at T+5.
-    Stage 2: the final completion notice at T+10.
+    Stage 1: originals + tracked acknowledgements.
+    Stage 2: the completion notice — skipped (`done`) when R3 already deleted it inline,
+    and reported as `failed` when its id was never captured.
     A partial deletion is persisted and retried; it is never reported as complete.
     """
     while True:
@@ -289,6 +325,13 @@ async def _run_persisted_cleanup(db, bot, outbox_id: int, *, sleep=asyncio.sleep
                     )
                     return
                 continue
+            if (
+                item.cleanup_confirmation_message_id
+                == db_module.CLEANUP_CONFIRMATION_HANDLED_INLINE
+            ):
+                # R3: التأكيد العابر اتحذف inline ⇒ مفيش مرحلة تانية.
+                db.mark_outbox_cleanup_done(outbox_id)
+                return
             if item.cleanup_confirmation_message_id is None:
                 db.mark_outbox_cleanup_failed(
                     outbox_id, "معرّف رسالة التأكيد غير متاح — لا ندّعي اكتمال التنظيف"
@@ -306,6 +349,9 @@ async def _run_persisted_cleanup(db, bot, outbox_id: int, *, sleep=asyncio.sleep
             if item is None or item.cleanup_state != db_module.CLEANUP_CONFIRMATION_PENDING:
                 continue
             confirmation_id = item.cleanup_confirmation_message_id
+            if confirmation_id == db_module.CLEANUP_CONFIRMATION_HANDLED_INLINE:
+                db.mark_outbox_cleanup_done(outbox_id)
+                return
             if confirmation_id is None:
                 db.mark_outbox_cleanup_failed(
                     outbox_id, "معرّف رسالة التأكيد غير متاح — لا ندّعي اكتمال التنظيف"
@@ -470,20 +516,37 @@ async def _complete_outbox(db, bot, item, base_url: str = "", on_sent=None) -> N
                     "إكمال %s: اتأكد التسليم لكن معرّف رسالة التأكيد غير متاح — "
                     "حذف التأكيد غير مضمون", item.ref_id,
                 )
+            # R3: التأكيد عابر ⇒ بنحاول حذفه **فورًا** بمعرّفه المرتجع من نفس نداء
+            # الإرسال، بلا انتظار مدّة أو رسالة مالك تانية. محاولة واحدة بس: الفشل
+            # بيتسجّل ومايتعاودش (مفيش حلقة إعادة ولا ادّعاء نجاح).
+            confirmation_outcome = "deleted"
+            if confirmation_id is not None:
+                confirmation_outcome = await _delete_transient_confirmation(
+                    bot, item.chat_id, confirmation_id
+                )
             # Persist the plan before clearing the completion intent, so a restart can
             # resume. If this write fails, completion_pending stays and is recovered.
+            # التأكيد مش جزء من الخطة (اتحاول حذفه فوق) ⇒ مفيش إعادة محاولة له.
             db.begin_outbox_cleanup(
                 item.ref_id,
-                confirmation_id,
+                None,
                 now_iso(),
                 delay_seconds=CLEANUP_ORIGINAL_DELAY_SECONDS,
+                confirmation_already_deleted=confirmation_id is not None,
             )
+            if confirmation_outcome not in ("deleted", "already_gone"):
+                try:
+                    db.note_outbox_cleanup_error(
+                        item.ref_id, f"confirmation_delete={confirmation_outcome}"
+                    )
+                except Exception:  # noqa: BLE001 — التسجيل نفسه مايكسرش التسليم
+                    log.warning("R3: تعذّر تسجيل فشل حذف التأكيد للسجل %s", item.ref_id)
             db.clear_completion_pending(COMPLETION_KIND_OUTBOX, item.ref_id)
             schedule_delivery_cleanup(
                 bot,
                 item.chat_id,
                 original_ids,
-                confirmation_id,
+                None,
                 key=item.ref_id,
                 ack_message_ids=ack_ids,
                 db=db,
@@ -1183,9 +1246,9 @@ class OutboxWorker(_BaseWorker):
       يفضل مؤهّل وتتطبق عليه الـ backoff — لحد MAX_OUTBOX_ATTEMPTS محاولات، وبعدها
       نعلّمه 'failed' (نهائي) بإشعار واحد (TASK 53). 'unknown'/'failed'/'sent' مش مؤهّلة
       أصلاً، فمستحيل يتعاودوا تلقائياً.
-    - NEW-04: ما بيحجزش سجل 'pending' قبل ما يعدّي تأخير النضج (db_module.GROUP_WINDOW).
-      الرسائل المتتالية بتتجمّع وقت القبول في نفس السجل وبتحدّث updated_at، فالـ worker
-      بيستنى 3 ثوانٍ من آخر جزء قبل ما يبعت الدفعة كاملة مرة واحدة.
+    - OHB2-R3: ما بيحجزش سجل 'pending' قبل ما يعدّي تأخير النضج (db_module.GROUP_WINDOW).
+      الرسائل المتتالية بتتجمّع وقت القبول في نفس السجل، والمهلة مثبّتة على `created_at`
+      (أول رسالة) — الانضمام مايمدّدهاش — فالـ worker بيبعت الدفعة كاملة مرة واحدة بعد 2s.
     """
 
     def __init__(

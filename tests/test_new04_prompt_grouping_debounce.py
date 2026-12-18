@@ -1,4 +1,4 @@
-"""NEW-04: durable 3-second inactivity grouping, restart, recovery, cancellation."""
+"""OHB2-R3: durable fixed 2-second grouping anchored to the first part."""
 import asyncio
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -36,8 +36,8 @@ def _add_batch(db: Database, *parts: tuple[int, str], start: datetime = T0) -> i
     return outbox_id
 
 
-def test_group_window_is_three_seconds():
-    assert GROUP_WINDOW == timedelta(seconds=3)
+def test_group_window_is_two_seconds():
+    assert GROUP_WINDOW == timedelta(seconds=2)
 
 
 def test_pending_batch_survives_restart_and_is_sent_once(tmp_path, monkeypatch):
@@ -103,22 +103,23 @@ def test_claimed_batch_is_returned_to_pending_after_crash(tmp_path, monkeypatch)
         db.close()
 
 
-def test_worker_waits_for_three_seconds_after_last_part(tmp_path, monkeypatch):
+def test_worker_waits_for_fixed_window_from_first_part(tmp_path, monkeypatch):
+    # R3: المهلة من أول جزء (T0) — مش من آخر جزء.
     db = Database(str(tmp_path / "debounce.sqlite3"))
     try:
         outbox_id = _add_batch(db, (81, "أ"), (82, "ب"), (83, "ج"))
         client = Client()
         worker = make_worker(db, client=client)
-        clock = [T0 + timedelta(seconds=2)]
+        clock = [T0 + timedelta(seconds=1.0)]
         monkeypatch.setattr(outbox, "_utcnow", lambda: clock[0])
         assert asyncio.run(worker._tick()) is False
         assert client.sent == []
 
-        clock[0] = T0 + timedelta(seconds=4.9)
+        clock[0] = T0 + timedelta(seconds=1.99)
         assert asyncio.run(worker._tick()) is False
         assert client.sent == []
 
-        clock[0] = T0 + timedelta(seconds=5)
+        clock[0] = T0 + timedelta(seconds=2.0)
         assert asyncio.run(worker._tick()) is True
         assert client.sent == [("c1", "أ\nب\nج")]
         assert db.get_outbox(outbox_id).status == OUTBOX_SENT
@@ -197,7 +198,7 @@ def test_selection_change_during_pending_batch_does_not_regroup_across_targets(t
     assert {item.conversation_id for item in items} == {"A", "B"}
 
 
-def test_refreshed_batch_is_not_claimed_until_new_deadline(tmp_path):
+def test_append_never_moves_the_deadline(tmp_path):
     db = Database(str(tmp_path / "refresh.sqlite3"))
     try:
         outbox_id = db.add_or_group_outbox(
@@ -207,13 +208,19 @@ def test_refreshed_batch_is_not_claimed_until_new_deadline(tmp_path):
             "c1", 99, "second", _iso(T0 + timedelta(seconds=1)),
             telegram_message_id=74,
         ) == outbox_id
-        # Old deadline has passed, but the append refreshed updated_at: the worker
-        # must not claim a partially-windowed batch.
+        # Before the first part's deadline the row is not claimable ...
         assert db.claim_outbox(
             _iso(T0 + timedelta(seconds=1)),
-            mature_before=_iso(T0 + timedelta(seconds=0.5)),
+            mature_before=_iso(T0 - timedelta(seconds=0.5)),
         ) is None
-        assert db.get_outbox(outbox_id).text == "first\nsecond"
+        # ... and the deadline stays anchored on the first part: the append at T0+1
+        # does not push it to T0+3.
+        claimed = db.claim_outbox(
+            _iso(T0 + timedelta(seconds=2)),
+            mature_before=_iso(T0 + timedelta(seconds=2)),
+        )
+        assert claimed is not None and claimed.id == outbox_id
+        assert claimed.text == "first\nsecond"
     finally:
         db.close()
 
