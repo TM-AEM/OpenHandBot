@@ -7822,3 +7822,56 @@ DIFFCHECK:0
 
 ## Next step
 - مراجعة مستقلة (E6) على فرع `agent/*`، ثم CI (E5)، ثم قبول المالك (E7) ورفع حي واحد (E8).
+
+## OHB2-F01-CREATION-WORKER-SQLITE-FAILURE-RECOVERY (2026-12-11) — DONE (محلي، غير منشور)
+
+### Goal
+إصلاح F-01: فشل SQLite عابر كان يترك طلب إنشاء شات في `claimed`/`starting` بلا استرجاع داخل التشغيل.
+
+### Acceptance criteria
+1. فشل قبل POST ⇒ عودة آمنة إلى `pending` مع retry محدود.
+2. فشل بعد POST وقبل حفظ `task_id` ⇒ `unknown` صريح، بلا POST مكرر.
+3. فشل عند `complete_creation_done` ⇒ لا `failed` كاذب، مع الحفاظ على `task_id`.
+4. استرجاع عند إعادة التشغيل، وعدم كسر lifecycle القائم.
+5. لا migration ولا worker جديد ولا تغيير في إعدادات المرفقات.
+
+### Implementation
+- `bot/outbox.py`:
+  - `CREATION_CLAIM_STALE_SECONDS=30` و`CREATION_STARTING_STALE_SECONDS=300`.
+  - `_creation_safe_transition(...)` لـ CAS آمن عند فشل القاعدة.
+  - `_reclaim_stale_creation_jobs(...)` يستدعى فقط عند خمول الـ worker: `claimed` ⇒ `pending`، `starting+task_id` ⇒ `pending` (poll فقط)، `starting` بلا `task_id` ⇒ `unknown`.
+  - معالجة `sqlite3.Error` عند `claim_creation_starting` و`set_creation_starting` و`complete_creation_done`.
+- `tests/test_creation_sqlite_failure_recovery.py` (9 اختبارات): الحقن عند النقاط الثلاث + CAS + restart + stale ownership + عدم سرقة claim حديث.
+
+### Verification (actual)
+```text
+$ python -m pytest -q tests/test_creation_sqlite_failure_recovery.py
+9 passed in 1.33s
+
+$ python -m pytest -q tests/test_creation.py tests/test_wp05_worker_correctness.py tests/test_creation_sqlite_failure_recovery.py
+32 passed in 4.28s
+
+$ python -m pytest -q
+3423 passed, 60 subtests passed in 319.14s
+
+$ python -m pyflakes bot/ automation/ tools/ main.py tests/
+PYFLAKES:0
+$ python -m bandit -q -r bot/ automation/ tools/ main.py -lll -s B613
+BANDIT:0
+$ python -m pip_audit -r requirements-dev.txt
+No known vulnerabilities found
+$ python tools/check_quality_gates.py
+quality gates: OK
+$ git diff --check
+DIFFCHECK:0
+```
+
+### Remaining risks / decisions
+- `unknown` الناتج عن stale recovery لا يرسل إشعارًا تلقائيًا للمستخدم (الحالة ظاهرة في `/outbox_status creation:<id>`).
+- لا سياسة `max attempts` جديدة؛ retry يعتمد على backoff الـ worker + CAS/stale thresholds. لو المالك يريد سقف محاولات صريحًا، فهو قرار منفصل.
+- E5 CI وE6 independent review غير متاحين في هذه الجلسة (لا push/PR/مراجع منفصل).
+- لا commit/push/PR/merge/deploy.
+
+### Git state
+- Branch `main`; HEAD `d2c9972e7e4cd0e3c7364265a2689b0b67947137`.
+- تغييرات محلية غير ملتزمة: `bot/outbox.py` + `tests/test_creation_sqlite_failure_recovery.py` + هذا السجل.

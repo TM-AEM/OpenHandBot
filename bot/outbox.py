@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import sqlite3
 from datetime import datetime, timedelta, timezone
 
 from telegram.error import TelegramError
@@ -1245,6 +1246,87 @@ class OutboxWorker(_BaseWorker):
         return delay if fresh is None else fresh
 
 
+# A claimed creation job is only held between the atomic claim and the
+# claimed->starting CAS; that path has no await. A starting job with task_id may
+# legitimately wait up to the 180s start timeout. These thresholds therefore only
+# reclaim ownership that could not belong to a live worker anymore.
+CREATION_CLAIM_STALE_SECONDS = 30.0
+CREATION_STARTING_STALE_SECONDS = 300.0
+
+
+def _creation_job_is_stale(job, cutoff: datetime) -> bool:
+    updated = db_module._parse_iso(getattr(job, "updated_at", None))
+    return updated is not None and updated <= cutoff
+
+
+def _creation_safe_transition(
+    db, job_id: int, new_status: str, allowed_statuses, reason: str
+) -> bool:
+    """Recover a creation row without masking a persistent database outage."""
+    try:
+        return db.set_creation_status_if_in(
+            job_id, new_status, now_iso(), allowed_statuses, reason
+        )
+    except sqlite3.Error as exc:
+        log.warning(
+            "تعذّر تعافي طلب الشات %s إلى %s بعد فشل قاعدة (%s)",
+            job_id, new_status, type(exc).__name__,
+        )
+        return False
+
+
+def _reclaim_stale_creation_jobs(db) -> int:
+    """Return abandoned pre-POST/started jobs to a safe state.
+
+    Called only while the worker is idle. ``claimed`` means the remote POST has
+    not started, so it is safe to retry. ``starting`` with a persisted task_id is
+    safe to poll again (GET only). ``starting`` without task_id is ambiguous: it
+    must become ``unknown`` and must never be POSTed again.
+    """
+    now = _utcnow()
+    claimed_before = now - timedelta(seconds=CREATION_CLAIM_STALE_SECONDS)
+    starting_before = now - timedelta(seconds=CREATION_STARTING_STALE_SECONDS)
+    recovered = 0
+
+    try:
+        claimed_jobs = db.list_creation_jobs_by_status(CREATION_CLAIMED)
+    except sqlite3.Error as exc:
+        log.warning("تعذّر فحص طلبات الإنشاء المتروكة (%s)", type(exc).__name__)
+        claimed_jobs = []
+    for job in claimed_jobs:
+        if not _creation_job_is_stale(job, claimed_before):
+            continue
+        if _creation_safe_transition(
+            db, job.id, CREATION_PENDING, {CREATION_CLAIMED},
+            "استرجاع ملكية متروكة بعد فشل قاعدة",
+        ):
+            recovered += 1
+            log.warning("استُرجعت ملكية طلب الشات %s إلى pending بعد فشل قاعدة", job.id)
+
+    try:
+        starting_jobs = db.list_creation_jobs_by_status(CREATION_STARTING)
+    except sqlite3.Error as exc:
+        log.warning("تعذّر فحص طلبات الإنشاء العالقة (%s)", type(exc).__name__)
+        starting_jobs = []
+    for job in starting_jobs:
+        if not _creation_job_is_stale(job, starting_before):
+            continue
+        if job.task_id:
+            new_status = CREATION_PENDING
+            reason = "استكمال استطلاع البدء بعد فشل قاعدة"
+        else:
+            new_status = CREATION_UNKNOWN
+            reason = "بدء غامض بعد فشل قاعدة"
+        if _creation_safe_transition(
+            db, job.id, new_status, {CREATION_STARTING}, reason
+        ):
+            recovered += 1
+            log.warning(
+                "استُعيد طلب الشات %s إلى %s بعد فشل قاعدة", job.id, new_status
+            )
+    return recovered
+
+
 async def _start_conversation(client, db, bot, job, base_url: str, on_created=None) -> None:
     """ينشئ شات جديد بأمان at-most-once.
 
@@ -1298,7 +1380,21 @@ async def _start_conversation(client, db, bot, job, base_url: str, on_created=No
     # مفيش task_id معروف ⇒ إحنا (بإذن الله) أول من يعمل POST. نسجّل 'starting' أولاً
     # بـ CAS من 'claimed': لو المستخدم شطب الطلب بين الحجز والـ POST، الـ CAS يفشل
     # وما بنبعتش الـ POST خالص (at-most-once: الشطب قبل الإرسال الفعلي بيوقف الإرسال).
-    if not db.claim_creation_starting(job_id, now_iso()):
+    try:
+        started = db.claim_creation_starting(job_id, now_iso())
+    except sqlite3.Error as exc:
+        # The remote POST has not started. Return ownership to pending so the
+        # normal worker backoff can retry instead of leaving the row claimed.
+        log.warning(
+            "فشل قاعدة قبل POST بدء الشات %s (%s) — إرجاع الطلب pending",
+            job_id, type(exc).__name__,
+        )
+        _creation_safe_transition(
+            db, job_id, CREATION_PENDING, {CREATION_CLAIMED},
+            f"فشل قاعدة قبل POST ({type(exc).__name__})",
+        )
+        return
+    if not started:
         log.info("تخطّي POST البدء: الطلب %s مش مملوك (اتشطب/اتغيّر قبل الـ POST)", job_id)
         return
     try:
@@ -1337,7 +1433,21 @@ async def _start_conversation(client, db, bot, job, base_url: str, on_created=No
 
     # الـ task_id اترجّع فعلاً ⇒ نسجّله (مش مخترع). لو التسجيل فشل (قاعدة مقفولة/انقطاع)،
     # الحالة تفضل 'starting' بلا task_id ⇒ التعافي يتعامل معاها كغامضة (مايعملش POST تاني).
-    db.set_creation_starting(job_id, now_iso(), task_id=task_id)
+    try:
+        db.set_creation_starting(job_id, now_iso(), task_id=task_id)
+    except sqlite3.Error as exc:
+        # The remote POST succeeded but its task_id could not be persisted.
+        # Never retry the POST; preserve an explicit uncertain state instead.
+        log.warning(
+            "فشل قاعدة بعد POST بدء الشات %s (%s) — لا إعادة POST",
+            job_id, type(exc).__name__,
+        )
+        if _creation_safe_transition(
+            db, job_id, CREATION_UNKNOWN, {CREATION_STARTING},
+            f"فشل قاعدة بعد POST ({type(exc).__name__})",
+        ):
+            await safe_send(bot, chat_id, _UNKNOWN_CREATION_NOTICE)
+        return
 
     try:
         conversation_id = await client.wait_for_start(task_id)
@@ -1384,10 +1494,25 @@ async def _finish_creation(
     الإكمال المحلي ما بيعملش أي POST خارجي (الرابط/المعرّف محفوظين، ما فيش إنشاء شات مكرّر).
     """
     notice = _creation_done_notice(base_url, conversation_id)
-    if not db.complete_creation_done(
-        job_id, now_iso(), conversation_id,
-        chat_id=chat_id, title=repo or "", last_state="running", notice_text=notice,
-    ):
+    try:
+        completed = db.complete_creation_done(
+            job_id, now_iso(), conversation_id,
+            chat_id=chat_id, title=repo or "", last_state="running", notice_text=notice,
+        )
+    except sqlite3.Error as exc:
+        # Remote creation succeeded and task_id is already persisted. Return the
+        # job to pending so the worker polls the existing task instead of POSTing
+        # again. If even this CAS fails, stale recovery will do the same later.
+        log.warning(
+            "فشل قاعدة عند إكمال طلب الشات %s (%s) — لا إعادة POST",
+            job_id, type(exc).__name__,
+        )
+        _creation_safe_transition(
+            db, job_id, CREATION_PENDING, {CREATION_STARTING},
+            f"فشل قاعدة عند الإكمال ({type(exc).__name__})",
+        )
+        return
+    if not completed:
         log.info("الطلب %s اتحسم بحالة أحدث قبل تسجيل 'done'", job_id)
         return
     # OHB2-WP-05 (NEW-DEF-02): الشات الجديد بقى موجود فعلًا (commit ناجح) ⇒ نبلّغ كاش
@@ -1443,7 +1568,14 @@ class CreationWorker(_BaseWorker):
     """
 
     def _claim(self):
-        return self._db.claim_creation_job(now_iso())  # حجز ذرّي: pending ⇒ claimed
+        job = self._db.claim_creation_job(now_iso())  # حجز ذرّي: pending ⇒ claimed
+        if job is not None:
+            return job
+        # No pending work: reclaim rows stranded by a transient DB failure. This
+        # is intentionally after the normal claim so active work is never delayed.
+        if _reclaim_stale_creation_jobs(self._db):
+            return self._db.claim_creation_job(now_iso())
+        return None
 
     def __init__(
         self, client, db, bot, base_url: str, poll_interval: float = 2.0,
