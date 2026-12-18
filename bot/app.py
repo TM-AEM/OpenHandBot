@@ -73,6 +73,7 @@ BOT_COMMANDS: tuple[tuple[str, str], ...] = (
     ("outbox_status", "تفاصيل سجل صندوق"),
     ("outbox_discard", "شطب سجل صندوق"),
     ("outbox_mark_sent", "تأكيد إرسال سجل صندوق"),
+    ("outbox_requeue", "إعادة إدخال طلب شات فاشل"),
     ("updates_status", "حالة إقرار التحديثات"),
     ("updates_skip", "تخطّي تحديث فاشل واحد"),
     ("updates_skip_legacy", "حسم صف قديم بلا نتيجة"),
@@ -108,6 +109,7 @@ def _register_handlers(app: Application) -> None:
     app.add_handler(CommandHandler("outbox_status", handlers.outbox_status))
     app.add_handler(CommandHandler("outbox_discard", handlers.outbox_discard))
     app.add_handler(CommandHandler("outbox_mark_sent", handlers.outbox_mark_sent))
+    app.add_handler(CommandHandler("outbox_requeue", handlers.outbox_requeue))
     # OHB2-F01: استرجاع المشغّل لتحديثات فاشلة (أوامر نصّية فقط — مفيش أزرار callback،
     # والتفويض عبر `_guard`/`_allowed` = مالك + محادثة خاصة).
     app.add_handler(CommandHandler("updates_status", handlers.updates_status))

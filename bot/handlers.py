@@ -1192,6 +1192,7 @@ HELP_TEXT = (
     "/outbox_status — تفاصيل سجل واحد\n"
     "/outbox_discard — شطب سجل (يتطلب confirm)\n"
     "/outbox_mark_sent — تأكيد إرسال سجل (يتطلب confirm)\n"
+    "/outbox_requeue — إعادة إدخال طلب شات فاشل بلا task_id (يتطلب confirm)\n"
     "\n"
     "استرجاع التحديثات الفاشلة (للمالك):\n"
     "/updates_status — الحدّ + أول تحديث فاشل + آخر القرارات (قراءة فقط)\n"
@@ -4062,6 +4063,87 @@ async def outbox_mark_sent(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         f"{label} {kind}:{rid} حالته '{record.status}' — الأمر ده لـ 'unknown' بس."
     )
     mark_explicitly_ignored(update, context)
+
+
+async def outbox_requeue(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/outbox_requeue creation:<id> confirm — إعادة إدخال طلب شات `failed` بلا task_id.
+
+    الاسترجاع الوحيد المتاح بعد استنفاد `MAX_CREATION_ATTEMPTS`: الطلب كان `failed`
+    **بلا** `task_id` (أي أن POST البدء لم يبدأ أبدًا) ⇒ يرجع `pending` بمحاولات مصفّرة.
+    الأمر ما بيعملش أي POST بنفسه؛ بيسجّل النية وبيوقّظ الـ worker فقط. أي صف عنده
+    `task_id` (POST ممكن يكون حصل) مرفوض نهائيًا — at-most-once محفوظ.
+    """
+    if not await _guard(update, context):
+        return
+    db = context.bot_data["db"]
+    args = list(context.args or [])
+    ref = _parse_ref(args[0] if args else None)
+    if ref is None:
+        await update.message.reply_text(
+            "استخدام: /outbox_requeue creation:<id> confirm — مثال: /outbox_requeue creation:3"
+        )
+        mark_explicitly_ignored(update, context)
+        return
+    kind, rid = ref
+    if kind != "creation":
+        await update.message.reply_text(
+            "/outbox_requeue لطلبات الشات بس (creation:<id>). "
+            "البرومتات: /outbox_mark_sent أو /outbox_discard."
+        )
+        mark_explicitly_ignored(update, context)
+        return
+    if len(args) < 2 or args[1].strip().lower() != "confirm":
+        await update.message.reply_text(
+            f"تأكيد مطلوب: /outbox_requeue creation:{rid} confirm\n"
+            "ده هيرجّع الطلب 'pending' ويصفّر عدّاد المحاولات — ما بيعملش أي POST بنفسه."
+        )
+        mark_explicitly_ignored(update, context)
+        return
+    record = db.get_creation_job(rid)
+    if record is None:
+        await update.message.reply_text(f"مفيش سجل بالمعرّف creation:{rid}.")
+        mark_explicitly_ignored(update, context)
+        return
+    if record.status != "failed":
+        hint = (
+            " لو الحالة 'unknown' فده معناه إن POST البدء ممكن يكون حصل — راجع "
+            "/outbox_status ثم /outbox_mark_sent."
+            if record.status == "unknown"
+            else ""
+        )
+        await update.message.reply_text(
+            f"طلب الشات creation:{rid} حالته '{record.status}' — الأمر ده لـ 'failed' بس.{hint}"
+        )
+        mark_explicitly_ignored(update, context)
+        return
+    if record.task_id:
+        # دفاع في العمق: صف عنده task_id معناه إن POST البدء حصل ⇒ مستحيل يرجع مؤهّل.
+        await update.message.reply_text(
+            f"طلب الشات creation:{rid} عنده task_id (بدأ فعلاً) — مش هينفع إعادة إدخاله. "
+            "استخدم /outbox_status لمتابعته."
+        )
+        mark_explicitly_ignored(update, context)
+        return
+    changed = db.requeue_failed_creation_job(
+        rid, outbox.now_iso(), "إعادة إدخال يدوية من المالك"
+    )
+    if not changed:
+        current = db.get_creation_job(rid)
+        status_now = current.status if current is not None else "؟"
+        await update.message.reply_text(
+            f"طلب الشات creation:{rid} حالته '{status_now}' — مفيش تغيير (سبقنا كاتب تاني)."
+        )
+        mark_explicitly_ignored(update, context)
+        return
+    log.info("requeue: ref=creation:%s failed->pending", rid)
+    await update.message.reply_text(
+        f"تم إرجاع طلب الشات creation:{rid} إلى 'pending' وتصفير المحاولات. "
+        "الـ worker هيحاول تاني — مفيش POST اتبعت من الأمر ده."
+    )
+    worker = context.bot_data.get("creation_worker")
+    if worker is not None:
+        worker.wake()
+    mark_durable_completed(update, context)
 
 
 # ============================================================================

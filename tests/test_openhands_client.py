@@ -705,3 +705,97 @@ def test_conversation_exists_upstream_error_raises():
     client = make_client(handler)
     with pytest.raises(ApiError):
         asyncio.run(client.conversation_exists("c1"))
+
+
+# ---------------------------------------------------------------------------
+# OHB2-AUTO-AGENT-FINAL-RESPONSE: الرد النهائي لازم يكون أحدث من آخر رسالة
+# مستخدم. رد دور سابق أو رسالة وسيطة مايتحسبوش ردًا نهائيًا.
+# ---------------------------------------------------------------------------
+def test_get_final_reply_returns_agent_message_after_last_user_message():
+    client = _exchange_client(
+        [_msg("user", "البرومت", "2026-01-01T00:00:00Z"),
+         _msg("agent", "الرد النهائي", "2026-01-01T00:01:00Z")],
+        [],
+    )
+    import asyncio
+
+    assert asyncio.run(client.get_final_reply("c")) == "الرد النهائي"
+
+
+def test_get_final_reply_rejects_stale_previous_turn_reply():
+    # رد الدور القديم أقدم من آخر برومت ⇒ مرفوض (مش رد نهائي للدور الحالي).
+    client = _exchange_client(
+        [_msg("agent", "رد الدور القديم", "2026-01-01T00:01:00Z"),
+         _msg("user", "برومت جديد", "2026-01-01T00:02:00Z")],
+        [],
+    )
+    import asyncio
+
+    assert asyncio.run(client.get_final_reply("c")) is None
+
+
+def test_get_final_reply_uses_newer_finish_action():
+    client = _exchange_client(
+        [_msg("user", "البرومت", "2026-01-01T00:00:00Z"),
+         _msg("agent", "رسالة وسيطة", "2026-01-01T00:01:00Z")],
+        [_finish("التقرير النهائي", "2026-01-01T00:02:00Z")],
+    )
+    import asyncio
+
+    assert asyncio.run(client.get_final_reply("c")) == "التقرير النهائي"
+
+
+def test_get_final_reply_ignores_older_agent_message_when_newer_exists():
+    client = _exchange_client(
+        [_msg("user", "البرومت", "2026-01-01T00:00:00Z"),
+         _msg("agent", "أقدم", "2026-01-01T00:01:00Z"),
+         _msg("agent", "الأحدث", "2026-01-01T00:03:00Z")],
+        [],
+    )
+    import asyncio
+
+    assert asyncio.run(client.get_final_reply("c")) == "الأحدث"
+
+
+def test_get_final_reply_fails_closed_without_user_message():
+    client = _exchange_client([_msg("agent", "رد", "2026-01-01T00:01:00Z")], [])
+    import asyncio
+
+    assert asyncio.run(client.get_final_reply("c")) is None
+
+
+def test_get_final_reply_fails_closed_without_reply_timestamp():
+    client = _exchange_client(
+        [_msg("user", "البرومت", "2026-01-01T00:00:00Z"), _msg("agent", "رد بلا وقت")],
+        [],
+    )
+    import asyncio
+
+    assert asyncio.run(client.get_final_reply("c")) is None
+
+
+def test_get_final_reply_rejects_reply_at_exact_user_timestamp():
+    client = _exchange_client(
+        [_msg("user", "البرومت", "2026-01-01T00:00:00Z"),
+         _msg("agent", "نفس اللحظة", "2026-01-01T00:00:00Z")],
+        [],
+    )
+    import asyncio
+
+    assert asyncio.run(client.get_final_reply("c")) is None
+
+
+def test_get_final_reply_request_shape():
+    seen = []
+    client = _exchange_client(
+        [_msg("user", "البرومت", "2026-01-01T00:00:00Z"),
+         _msg("agent", "رد", "2026-01-01T00:01:00Z")],
+        [],
+        recorder=seen,
+    )
+    import asyncio
+
+    asyncio.run(client.get_final_reply("c"))
+    assert {kind for kind, _, _ in seen} == {"MessageEvent", "ActionEvent"}
+    assert all(limit == "100" for _, limit, _ in seen)
+    assert all(order == "TIMESTAMP_DESC" for _, _, order in seen)

@@ -27,6 +27,7 @@ import signal
 from telegram.error import TelegramError
 
 from . import outbox
+from . import response_display
 from . import update_outcomes
 
 log = logging.getLogger(__name__)
@@ -199,8 +200,35 @@ class TelegramPoller:
 
     async def dispatch_and_wait(self, update) -> None:
         """يحطّ التحديث في طابور PTB وينتظر اكتمال معالجته (نجاح أو فشل مُسجَّل)."""
+        await self._invalidate_previous_response(update)
         await self.application.update_queue.put(update)
         await self.application.update_queue.join()
+
+    async def _invalidate_previous_response(self, update) -> None:
+        """R2: حذف عرض رد الـ agent السابق عند أول مدخل مالك جديد.
+
+        نقطة الدخول دي هي **الوحيدة** لكل تحديثات getUpdates (قبل أي routing/handler)،
+        فالحذف بيبدأ قبل معالجة الأمر/البرومت/المرفق. مفيش أي رفع استثناء: فشل الحذف
+        أو القاعدة **مايمنعش** معالجة الرسالة الجديدة.
+        """
+        try:
+            message = getattr(update, "message", None) or getattr(update, "edited_message", None)
+            chat = getattr(update, "effective_chat", None)
+            chat_id = getattr(chat, "id", None)
+            if message is None or not isinstance(chat_id, int):
+                return  # كولباك/نوع مش رسالة ⇒ مش مدخل نصي للمالك
+            await response_display.invalidate_previous_response(
+                self.db,
+                self.application.bot,
+                chat_id,
+                update_id=getattr(update, "update_id", None),
+                now=outbox.now_iso(),
+            )
+        except Exception as exc:  # noqa: BLE001 — الإبطال مايكسرش الاستقبال
+            log.warning(
+                "تعذّر إبطال عرض الرد السابق (%s) — المعالجة مستمرة",
+                type(exc).__name__,
+            )
 
     def collect_outcomes(self, updates) -> list[tuple[int, str]]:
         """يبني نتائج الدفعة **بترتيب الاستقبال** من القاعدة (مصدر الحكم، مش رجوع الدالة).

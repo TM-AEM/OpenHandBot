@@ -81,6 +81,10 @@ def test_reenable_then_delivers_pending_proactive(tmp_path):
 
     db.set_notifications_enabled(True)
     asyncio.run(n.tick())
-    assert bot.sent == ["pmsg"]
+    # OHB2-AUTO-AGENT-FINAL-RESPONSE: الحدث ده انتقال `finished` والعميل ماعندهوش
+    # `get_final_reply` ⇒ التسليم بيتم مع تنبيه صريح بغياب الرد (مفيش ادّعاء رد).
+    assert len(bot.sent) == 1
+    assert bot.sent[0].startswith("pmsg")
+    assert "مفيش رد نهائي متاح" in bot.sent[0]
     assert _status(db, eid) == "delivered"
     db.close()

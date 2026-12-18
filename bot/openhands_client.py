@@ -20,6 +20,10 @@ REPOS_PAGE_SIZE = 8
 # MessageEvent لو الـ agent عمل خطوات أدوات كتير، فبنفلتر بالنوع بدل ما نجرّب نلمّ كل حاجة.
 EXCHANGE_MSG_LIMIT = 20
 EXCHANGE_ACTION_LIMIT = 30
+# OHB2-AUTO-AGENT-FINAL-RESPONSE: نافذة قراءة الرد النهائي. أقصى `limit` موثّق
+# للـ events/search هو 100 (`docs/API_NOTES.md`)، فبنقرأ الحد الأقصى عشان آخر
+# رسالة مستخدم تفضل داخل النافذة حتى في دور طويل.
+FINAL_REPLY_WINDOW = 100
 
 # OHB2-09-01-FIX: حد صلب على بايتات جسم رد قراءة الملف (بثّ تراكمي).
 # مطابق لـ `files.MAX_PREVIEW_BYTES` عشان الاتنين يفضلوا متسقين (مفيش استيراد دائري:
@@ -119,6 +123,58 @@ class OpenHandsClient:
             if text:
                 return text
         return None
+
+    async def get_final_reply(self, conversation_id: str) -> str | None:
+        """رد الـ agent **النهائي** للدور الحالي، أو None لو مش متاح بثقة.
+
+        «نهائي» يعني أحدث رد/تقرير للـ agent **أحدث زمنيًا من آخر رسالة مستخدم**.
+        كده رد دور سابق أو رسالة وسيطة قبل برومت جديد مايتحسبوش ردًا نهائيًا.
+        أي طابع زمني غائب/غير مفهوم ⇒ fail closed (None) بدل تخمين.
+
+        التكلفة: نداءان (MessageEvent + ActionEvent) عند التسليم فقط، وليس كل دورة.
+        """
+        messages, actions = await asyncio.gather(
+            self.search_events(conversation_id, limit=FINAL_REPLY_WINDOW, kind="MessageEvent"),
+            self.search_events(conversation_id, limit=FINAL_REPLY_WINDOW, kind="ActionEvent"),
+        )
+        last_user: datetime | None = None
+        agent_msg: tuple[datetime, str] | None = None
+        for event in messages:
+            ts = parse_timestamp(event.get("timestamp"))
+            if ts is None:
+                continue
+            source = event.get("source")
+            if source == "user":
+                if last_user is None or ts > last_user:
+                    last_user = ts
+                continue
+            if source != "agent":
+                continue
+            if agent_msg is not None and ts <= agent_msg[0]:
+                continue
+            text = _agent_report(event)
+            if text:
+                agent_msg = (ts, text)
+        finish: tuple[datetime, str] | None = None
+        for event in actions:
+            ts = parse_timestamp(event.get("timestamp"))
+            if ts is None:
+                continue
+            if finish is not None and ts <= finish[0]:
+                continue
+            text = _agent_report(event)
+            if text:
+                finish = (ts, text)
+        if last_user is None:
+            # مفيش برومت مستخدم داخل النافذة ⇒ مفيش أساس نثبت بيه الحداثة.
+            return None
+        if finish is not None and (agent_msg is None or finish[0] >= agent_msg[0]):
+            best = finish
+        else:
+            best = agent_msg
+        if best is None or best[0] <= last_user:
+            return None
+        return best[1]
 
     async def get_reply_since(self, conversation_id: str, since: datetime) -> str | None:
         """آخر رد/تقرير للـ agent حدث *بعد* `since` بالظبط، أو None (U01).

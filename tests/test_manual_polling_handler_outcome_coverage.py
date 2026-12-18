@@ -259,6 +259,29 @@ def test_outbox_mark_sent_unknown_to_sent_records_durable_completed(tmp_path):
     assert ctx.bot_data["db"].update_outcome(9506) == uo.DURABLE_COMPLETED
 
 
+def test_outbox_requeue_confirmed_records_durable_completed(tmp_path):
+    update, ctx = _msg_update(tmp_path, "/outbox_requeue creation:1 confirm", 9507)
+    db = ctx.bot_data["db"]
+    jid = db.add_creation_job(99, "o/r", "prompt", "2026-01-01T00:00:00+00:00")
+    assert db.set_creation_status_if_in(jid, "failed", "t", {"pending"}, "استنفد 10 محاولات")
+    ctx.args = [f"creation:{jid}", "confirm"]
+    asyncio.run(h.outbox_requeue(update, ctx))
+    assert db.update_outcome(9507) == uo.DURABLE_COMPLETED
+    assert db.get_creation_job(jid).status == "pending"
+
+
+def test_outbox_requeue_rejected_records_ignored(tmp_path):
+    update, ctx = _msg_update(tmp_path, "/outbox_requeue creation:1 confirm", 9508)
+    db = ctx.bot_data["db"]
+    jid = db.add_creation_job(99, "o/r", "prompt", "2026-01-01T00:00:00+00:00")
+    db.set_creation_starting(jid, "t", task_id="task-1")
+    db.set_creation_status(jid, "failed", "t", "exhausted")
+    ctx.args = [f"creation:{jid}", "confirm"]
+    asyncio.run(h.outbox_requeue(update, ctx))
+    assert db.update_outcome(9508) == uo.EXPLICITLY_IGNORED
+    assert db.get_creation_job(jid).status == "failed"
+
+
 # ============================================================================
 # 5) نص في حالة انتظار **منتهية** ⇒ تجاهل صريح (البرومت ما اتنفّذش عمدًا)
 # ============================================================================

@@ -111,10 +111,10 @@ python -m pytest -q
   - `PRAGMA journal_mode=WAL` — يسمح بالقراءة أثناء الكتابة (الـ handlers والمراقب
     بيكتبوا في وقت واحد).
   - `PRAGMA busy_timeout=5000` — بدل ما يرمي `database is locked`، بيستنى لحد 5 ثواني.
-  - `CREATE TABLE IF NOT EXISTS` للجداول (المصدر: `bot/db.py::_init_schema`؛ **28** جدول):
+  - `CREATE TABLE IF NOT EXISTS` للجداول (المصدر: `bot/db.py::_init_schema`؛ **29** جدول):
     `watched`, `user_state`, `conversation_views`, `outbox`, `creation_jobs`, `completion_pending`,
     `settings`, `notification_state`, `notifier_pending`, `notifier_retry_not_before`,
-    `notification_inbox`, `deleted_conversations`, `processed_updates`,
+    `notification_inbox`, `agent_response_display`, `deleted_conversations`, `processed_updates`,
     `update_failures`, `update_resolutions`, `attachment_batches`, `attachment_items`,
     `attachment_message_identity`,
     `auto_review_provider_snapshots`, `auto_reviews`, `auto_review_memberships`,
@@ -336,8 +336,26 @@ python -m pytest -q tests/test_notifier.py
 | `starting` | بدأ POST البدء (أو استطلاع مهمة معروفة) | بـ `task_id` ⇒ استطلاع GET آمن؛ من غيره ⇒ `unknown` |
 | `done` | اتأكد البدء واتعرف `conversation_id` | نهائي |
 | `unknown` | نتيجة غامضة | نهائي |
-| `failed` | رفض نهائي (4xx **باستثناء 429**) أو فشل مهمة | نهائي |
+| `failed` | رفض نهائي (4xx **باستثناء 429**)، فشل مهمة، أو **استنفاد محاولات ما قبل POST** (`MAX_CREATION_ATTEMPTS=10`) | نهائي (ما يتعاودش تلقائيًا؛ استرجاع يدوي بـ `/outbox_requeue`) |
 | `discarded` | شال المالك السجل يدويًا | نهائي |
+
+- سقف محاولات إنشاء الشات: **`MAX_CREATION_ATTEMPTS = 10`** (`bot/outbox.py`). بيعدّ
+  **محاولات ما قبل POST فقط**: فشل قاعدة أثناء `claim_creation_starting`، استرجاع ملكية
+  `claimed` متروكة (فحص كل `CREATION_STALE_SCAN_INTERVAL_SECONDS = 30`s)، واسترجاع بدء
+  التشغيل لصف `claimed`. العدّاد والتحوّل في **جملة SQL واحدة**: عند المحاولة العاشرة
+  يتحوّل الطلب مباشرة إلى `failed` (مفيش حالة `pending` وسيطة) + **إشعار واحد** للمالك
+  فيه `creation:<id>` (محجوب لو فيه شاهد حذف؛ وفشل تيليجرام مايتكرّرش تلقائيًا).
+- **استثناء صريح:** أي صف عنده `task_id` (POST البدء حصل) خارج السقف تمامًا — بيرجع
+  `pending` للاستطلاع (GET) **بلا** زيادة `attempts`، وعمره ما يبقى مؤهّل لـPOST تاني.
+  صفوف `starting` كذلك خارج السقف: بـ`task_id` ⇒ استطلاع؛ من غيره ⇒ `unknown`.
+- حدود الفحص: `claimed` يُعتبر متروكًا بعد `CREATION_CLAIM_STALE_SECONDS = 30`s،
+  و`starting` بعد `CREATION_STARTING_STALE_SECONDS = 300`s.
+- الطوابع الزمنية التالفة/المفقودة/المستقبلية **مش** دليل حداثة؛ التحوّل بيتحدّد
+  بالحالة: `claimed ⇒ pending` (إعادة POST آمنة لأن POST لم يبدأ)،
+  `starting + task_id ⇒ pending` (GET فقط)، `starting` بلا `task_id ⇒ unknown`
+  (لا POST أبدًا).
+- الاسترجاع اليدوي الوحيد بعد `failed`: `/outbox_requeue creation:<id> confirm`
+  (يشترط `failed` **وبلا** `task_id`؛ بيصفّر `attempts`؛ ما بيعملش POST بنفسه).
 
 ### إشعارات المُبلّل
 
@@ -479,6 +497,7 @@ python -m pytest -q tests/test_notifier.py
 | `/outbox_status <prompt:id \| creation:id>` | تفاصيل سجل واحد (الحالة، المحاولة، آخر خطأ، الطوابع الزمنية) |
 | `/outbox_discard <prompt:id \| creation:id> confirm` | تعليم سجل **غير نهائي** كـ `discarded` (نهائي). idempotent |
 | `/outbox_mark_sent <prompt:id \| creation:id> confirm` | تعليم سجل `unknown` كـ `sent`/`done` — **تأكيد منك** إن العملية نجحت (مش إثبات من OpenHands). ما بيعيدش إرسال |
+| `/outbox_requeue creation:<id> confirm` | إعادة إدخال طلب شات `failed` **بلا** `task_id` إلى `pending` مع تصفير `attempts` (بأثر تدقيق «إعادة إدخال يدوية من المالك»). يرفض `unknown`/`done`/`discarded`/`pending`/`claimed`/`starting` وأي صف عنده `task_id`. ما بيعملش POST — بيوقّظ الـ worker بس |
 | `/updates_status` | **قراءة فقط**: الحدّ المحفوظ + أول تحديث فاشل (المعرّف/الفئة/السبب/الوقت) + عدد المعلّق + آخر 5 قرارات مشغّل |
 | `/updates_skip <update_id> confirm <reason>` | تخطّي صريح **لتحديث فاشل واحد**: `failed_permanent` أو `failed_transient` أو `partial_or_unknown`. يتطلب كلمة `confirm` وسببًا إلزاميًا (≤200 محرف، بلا محارف تحكّم). الدليل الأصلي يبقى محفوظًا. فئة `partial_or_unknown` بتحذير أقوى (ممكن يكون فيه أثر خارجي جزئي/غير معروف). التخطّي بيمنع **إعادة إرسال** التحديث للـ handler في الدورات التالية (فحص قبل التوزيع في `process_updates`) |
 | `/updates_skip_legacy <update_id> confirm-legacy <reason>` | حسم **صف قديم بلا نتيجة** (`processed_updates.outcome IS NULL`) — مصدره غير معروف (نجح/فشل/ضاع). يتطلب `confirm-legacy` (مختلفة عن `confirm` عمدًا) + سبب. بيسجّل قرارًا في `update_resolutions` و**بيسيب العمود NULL**؛ مفيش replay ولا ادّعاء نجاح |
@@ -488,6 +507,8 @@ python -m pytest -q tests/test_notifier.py
 - المرجع لازم يكون **`prompt:<id>` أو `creation:<id>`** بالظبط (النوع إلزامي — رقم
   مجرّد مرفوض عشان ما يختارش جدول بالغلط).
 - `/outbox_discard` و`/outbox_mark_sent` بيسيبوا **الحالات النهائية زي ما هي** (مفيش تغيير).
+- الاستثناء الوحيد: `/outbox_requeue` بيرجّع `failed` **بلا `task_id`** إلى `pending` بأمر
+  صريح منك. أي صف عنده `task_id` نهائي مهما كانت الحالة (POST ممكن يكون حصل).
 - **ممنوع** أي إعادة إرسال تلقائية لسجل `unknown`. القرار الوحيد المتاح: تتأكد بنفسك من
   الموقع، وبعدين إما `mark_sent` (لو وصل فعلًا) أو `discard` (لو مش عايزه). الحالتان
   نهائيتان، فالسجل عمره ما يرجع `pending`.
@@ -618,6 +639,7 @@ python -m pytest -q tests/test_notifier.py
 | البوت مش بيرد على حد | `ALLOWED_TELEGRAM_ID` غلط | اتأكد إنه معرّفك الرقمي الصح |
 | «الـ sandbox مش قادر يشتغل» | sandbox الشات مش `RUNNING` | البوت بيحاول يوقّظه؛ لو فشل، افتح الشات من الموقع |
 | «تعذّر إرسال البرومت بعد عدة محاولات» | استُنفد `MAX_OUTBOX_ATTEMPTS=5` | راجع `/outbox`؛ ابعت من الموقع |
+| «تعذّر بدء الشات بعد 10 محاولات» (`creation_jobs.status='failed'`) | استُنفد `MAX_CREATION_ATTEMPTS=10` **قبل** POST | راجع `/outbox_status creation:<id>`؛ للإعادة اليدوية: `/outbox_requeue creation:<id> confirm` (مرفوض لو فيه `task_id`) |
 | «مش قادرين نتأكد إن البرومت وصل» (`unknown`) | انقطاع/مهلة أثناء الإرسال | §8: تأكّد من الموقع ثم `mark_sent`/`discard` |
 | «مفتاح OpenHands غير صحيح أو منتهي» (401) | مفتاح غلط/منتهي | جدّد `OPENHANDS_API_KEY` |
 | «طلبات كتير على OpenHands» (429) | rate limit (فشل عابر) | قبل بدء الـ POST: السجل يفضل `pending` ويتعاود تلقائيًا بحد `MAX_OUTBOX_ATTEMPTS=5`؛ بعد بدء الـ POST: غامض ⇒ `unknown` ⇒ §8 |
@@ -641,6 +663,12 @@ python -m pytest -q tests/test_notifier.py
   `notification_inbox` عبر `sqlite3` (راجع §4 للنسخ الآمن) — الصفوف المعلّقة بتظهر كـ
   `pending`. مفيش إصلاح تلقائي لصفوف عالقة: راجع الشات/الصلاحيات ثم أعد التشغيل (التعافي
   في `post_init` بيعالجها)، وما تعدّلش القاعدة أثناء تشغيل البوت.
+- **عرض رد الـ agent (`agent_response_display`, OHB2-R2):** صف واحد لكل شات فيه `generation`
+  (بيزيد مع كل مدخل مالك جديد) و`message_ids` (رسائل تيليجرام اللي اتبعتت لعرض الرد النهائي،
+  بما فيها ملف `report.md`). أول رسالة/أمر من المالك — في `bot/polling.py::dispatch_and_wait`
+  قبل أي handler — بتحذف كل رسائل العرض القديمة. حدود تيليجرام: الحذف مرفوض بعد **48 ساعة**
+  أو بدون صلاحية؛ الحالة دي بتتسجّل في `last_delete_error` واللوج **بلا إعادة محاولة**،
+  ومفيش ادّعاء نجاح. لو `message_ids` فاضية مفيش أي حذف. للفحص: استعلم الجدول للقراءة فقط.
 - أي `500`/`429` عابر من OpenHands وارد؛ السجلات بتفضل متّسقة والـ worker بيتعافى
   في الدورة الجاية. **ملاحظة (OHB2-N10-05):** `429` تصنيفه فشل **عابر** مش دائم — قبل
   بدء الـ POST بيتعاود تلقائيًا، وبعد بدء الـ POST يبقى `unknown` (غامض، مايتعادش

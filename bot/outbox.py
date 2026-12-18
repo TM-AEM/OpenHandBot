@@ -55,10 +55,26 @@ RETRYABLE_STATUSES = frozenset({429})
 # تتاخد تلقائيًا تاني (at-most-once). الحد ده مابيغيّرش أي حاجة في مسار النجاح.
 MAX_OUTBOX_ATTEMPTS = 5
 
+# سقف محاولات إنشاء الشات: بيعدّ **محاولات ما قبل POST فقط** لصفوف `claimed` بلا
+# `task_id`. أي صف عنده `task_id` (POST البدء حصل) عمره ما بيدخل السقف ولا بيرجع مؤهّل
+# لـPOST — بيفضل استطلاع GET. عند بلوغ السقف ⇒ `failed` نهائي في نفس الـUPDATE + إشعار
+# واحد للمالك. الاسترجاع اليدوي الوحيد: `/outbox_requeue creation:<id> confirm`.
+MAX_CREATION_ATTEMPTS = 10
+
 # إشعار موحّد للعمليات الغامضة (مايتعادش تلقائياً — محتاجة مراجعة يدوية).
 _UNKNOWN_CREATION_NOTICE = (
     "مش قادرين نتأكد إن الشات الجديد بدأ. راجعه من الموقع قبل ما تعيد المحاولة."
 )
+
+
+def _creation_exhausted_notice(job_id: int) -> str:
+    """إشعار واحد عند استنفاد محاولات ما قبل POST (مفيش شات اتعمل)."""
+    return (
+        f"تعذّر بدء الشات بعد {MAX_CREATION_ATTEMPTS} محاولات (creation:{job_id}). "
+        f"مفيش شات اتعمل. راجع /outbox_status creation:{job_id}، ولو عايز تعيد المحاولة: "
+        f"/outbox_requeue creation:{job_id} confirm."
+    )
+
 
 # إشعارات مسار الإرسال: إشعار واحد عند أول محاولة آمنة فاشلة (مؤقّت)، وإشعار واحد
 # عند استنفاد الحد (نهائي). ما بنكرّرش نفس الرسالة كل دورة.
@@ -1281,14 +1297,12 @@ def _creation_job_is_stale(job, cutoff: datetime, now: datetime | None = None) -
 
 
 def _creation_safe_transition(
-    db, job_id: int, new_status: str, allowed_statuses, reason: str,
-    *, bump_attempts: bool = False,
+    db, job_id: int, new_status: str, allowed_statuses, reason: str
 ) -> bool:
     """Recover a creation row without masking a persistent database outage."""
     try:
         return db.set_creation_status_if_in(
-            job_id, new_status, now_iso(), allowed_statuses, reason,
-            bump_attempts=bump_attempts,
+            job_id, new_status, now_iso(), allowed_statuses, reason
         )
     except sqlite3.Error as exc:
         log.warning(
@@ -1298,15 +1312,37 @@ def _creation_safe_transition(
         return False
 
 
-def _reclaim_stale_creation_jobs(db, *, on_unknown=None) -> int:
+def _creation_pre_post_retry(db, job_id: int, reason: str) -> str:
+    """Count one pre-POST recovery attempt and fail the job once the cap is reached.
+
+    Returns ``"pending"``, ``"failed"`` or ``"skipped"`` from the atomic database
+    transition. A database error here is logged and reported as ``"skipped"`` so a
+    persistent outage cannot masquerade as a successful retry or as exhaustion.
+    """
+    try:
+        return db.retry_or_fail_creation_pre_post(
+            job_id, now_iso(), MAX_CREATION_ATTEMPTS, reason
+        )
+    except sqlite3.Error as exc:
+        log.warning(
+            "تعذّر تسجيل محاولة ما قبل POST للطلب %s (%s)",
+            job_id, type(exc).__name__,
+        )
+        return "skipped"
+
+
+def _reclaim_stale_creation_jobs(db, *, on_notify=None) -> int:
     """Return abandoned pre-POST/started jobs to a safe state.
 
-    ``claimed`` means the remote POST has not started, so it is safe to retry.
+    ``claimed`` without ``task_id`` means the remote POST has not started, so it is
+    counted as one pre-POST attempt and may exhaust the cap. ``claimed`` **with** a
+    ``task_id`` is only a stranded poll: it returns to ``pending`` without touching
+    the attempt counter (the POST already happened, so it must stay GET-only).
     ``starting`` with a persisted task_id is safe to poll again (GET only).
-    ``starting`` without task_id is ambiguous: it must become ``unknown`` and
-    must never be POSTed again. Invalid/missing/future timestamps follow the same
-    status-based rules; only the ambiguous starting-without-task_id case needs
-    manual reconciliation.
+    ``starting`` without task_id is ambiguous: it must become ``unknown`` and must
+    never be POSTed again — starting rows are never subject to the attempt cap.
+    Invalid/missing/future timestamps follow the same status-based rules; only the
+    ambiguous starting-without-task_id case needs manual reconciliation.
     """
     now = _utcnow()
     claimed_before = now - timedelta(seconds=CREATION_CLAIM_STALE_SECONDS)
@@ -1321,13 +1357,26 @@ def _reclaim_stale_creation_jobs(db, *, on_unknown=None) -> int:
     for job in claimed_jobs:
         if not _creation_job_is_stale(job, claimed_before, now):
             continue
-        if _creation_safe_transition(
-            db, job.id, CREATION_PENDING, {CREATION_CLAIMED},
-            "استرجاع ملكية متروكة بعد فشل قاعدة",
-            bump_attempts=True,
-        ):
-            recovered += 1
-            log.warning("استُرجعت ملكية طلب الشات %s إلى pending بعد فشل قاعدة", job.id)
+        if job.task_id:
+            if _creation_safe_transition(
+                db, job.id, CREATION_PENDING, {CREATION_CLAIMED},
+                "استكمال استطلاع ملكية متروكة بعد فشل قاعدة",
+            ):
+                recovered += 1
+                log.warning(
+                    "استُرجعت ملكية طلب الشات %s إلى pending (استطلاع فقط — فيه task_id)",
+                    job.id,
+                )
+            continue
+        outcome = _creation_pre_post_retry(
+            db, job.id, "استرجاع ملكية متروكة بعد فشل قاعدة"
+        )
+        if outcome == "skipped":
+            continue
+        recovered += 1
+        log.warning("استُعيد طلب الشات %s إلى %s بعد فشل قاعدة", job.id, outcome)
+        if outcome == "failed" and on_notify is not None:
+            on_notify(job, _creation_exhausted_notice(job.id))
 
     try:
         starting_jobs = db.list_creation_jobs_by_status(CREATION_STARTING)
@@ -1350,8 +1399,8 @@ def _reclaim_stale_creation_jobs(db, *, on_unknown=None) -> int:
             log.warning(
                 "استُعيد طلب الشات %s إلى %s بعد فشل قاعدة", job.id, new_status
             )
-            if new_status == CREATION_UNKNOWN and on_unknown is not None:
-                on_unknown(job)
+            if new_status == CREATION_UNKNOWN and on_notify is not None:
+                on_notify(job, _UNKNOWN_CREATION_NOTICE)
     return recovered
 
 
@@ -1411,17 +1460,17 @@ async def _start_conversation(client, db, bot, job, base_url: str, on_created=No
     try:
         started = db.claim_creation_starting(job_id, now_iso())
     except sqlite3.Error as exc:
-        # The remote POST has not started. Return ownership to pending so the
-        # normal worker backoff can retry instead of leaving the row claimed.
+        # The remote POST has not started. Count one pre-POST attempt and let the
+        # atomic transition decide between retrying and terminal exhaustion.
         log.warning(
-            "فشل قاعدة قبل POST بدء الشات %s (%s) — إرجاع الطلب pending",
+            "فشل قاعدة قبل POST بدء الشات %s (%s) — تسجيل محاولة ما قبل POST",
             job_id, type(exc).__name__,
         )
-        _creation_safe_transition(
-            db, job_id, CREATION_PENDING, {CREATION_CLAIMED},
-            f"فشل قاعدة قبل POST ({type(exc).__name__})",
-            bump_attempts=True,
+        outcome = _creation_pre_post_retry(
+            db, job_id, f"فشل قاعدة قبل POST ({type(exc).__name__})"
         )
+        if outcome == "failed" and not _tombstoned(db, job.conversation_id):
+            await safe_send(bot, chat_id, _creation_exhausted_notice(job_id))
         return
     if not started:
         log.info("تخطّي POST البدء: الطلب %s مش مملوك (اتشطب/اتغيّر قبل الـ POST)", job_id)
@@ -1587,20 +1636,34 @@ async def creation_recover(app) -> None:
     """تعافي طلبات الشات الجديد عند بدء التشغيل (idempotent).
 
     - 'pending' : مالمستش خالص ⇒ آمن يتعاود (الـ worker بياخده بعد كده).
-    - 'claimed' : ملكية متروكة من restart، والـ POST مابدأش ⇒ نرجّعه 'pending' (آمن).
+    - 'claimed' بلا task_id: ملكية متروكة من restart والـ POST مابدأش ⇒ محاولة ما قبل POST
+      واحدة؛ عند بلوغ `MAX_CREATION_ATTEMPTS` ⇒ `failed` نهائي + إشعار واحد.
+    - 'claimed' بـ task_id: POST البدء اتعمل ⇒ استطلاع GET فقط، **بلا** زيادة عدّاد.
     - 'starting' + task_id: الـ POST اتعمل ⇒ استطلاع GET آمن فقط ⇒ نرجّعه 'pending'
       عشان الـ worker يستطلع (ما بيعملش POST تاني).
     - 'starting' بدون task_id: POST ممكن يكون بدأ ومش معروف ⇒ 'unknown' (غامض)،
-      مايتعادش تلقائياً + إشعار للمستخدم.
-    - 'done'/'unknown'/'failed': تتسيب زي ما هي، مايتعادش.
+      مايتعادش تلقائياً + إشعار للمستخدم. صفوف 'starting' عمرها ما بتدخل سقف المحاولات.
+    - 'done'/'unknown'/'failed'/'discarded': تتسيب زي ما هي، مايتعادش.
     """
     db = app.bot_data["db"]
     bot = app.bot
     for job in db.list_creation_jobs_by_status(CREATION_CLAIMED):
-        db.set_creation_status_if_in(
-            job.id, CREATION_PENDING, now_iso(), {CREATION_CLAIMED},
-            "ملكية متروكة من restart",
-        )
+        if job.task_id:
+            # POST البدء اتعمل ⇒ استكمال استطلاع فقط، وما بنعدّش محاولة (الصف مش مؤهّل
+            # للسقف: `task_id` محفوظ ⇒ GET فقط).
+            db.set_creation_status_if_in(
+                job.id, CREATION_PENDING, now_iso(), {CREATION_CLAIMED},
+                "ملكية متروكة من restart (استكمال استطلاع)",
+            )
+            continue
+        # ملكية متروكة قبل POST ⇒ محاولة ما قبل POST (بتتحسب في نفس عدّاد التشغيل)،
+        # والسقف ممكن يوصلها لـ`failed` نهائي هنا كمان.
+        outcome = _creation_pre_post_retry(db, job.id, "ملكية متروكة من restart")
+        if outcome != "failed":
+            continue
+        if db.is_deleted(job.conversation_id):
+            continue
+        await safe_send(bot, job.chat_id, _creation_exhausted_notice(job.id))
     for job in db.list_creation_jobs_by_status(CREATION_STARTING):
         if job.task_id:
             # POST البدء اتعمل؛ الاستطلاع (GET) آمن ⇒ نرجّعه مؤهّل للاستطلاع بس.
@@ -1643,7 +1706,7 @@ class CreationWorker(_BaseWorker):
         ):
             self._last_stale_scan = now_mono
             _reclaim_stale_creation_jobs(
-                self._db, on_unknown=self._recovery_unknown_notices.append
+                self._db, on_notify=self._enqueue_notice
             )
         return self._db.claim_creation_job(now_iso())  # حجز ذرّي: pending ⇒ claimed
 
@@ -1656,16 +1719,21 @@ class CreationWorker(_BaseWorker):
         # OHB2-WP-05 (NEW-DEF-02): اختياري — إبطال كاش قايمة الشات بعد اكتمال إنشاء شات.
         self._on_created = on_created
         self._last_stale_scan: float | None = None
-        self._recovery_unknown_notices: list = []
+        # إشعارات التعافي (unknown/failed) المكتوبة أثناء `_claim`؛ بتتبعت مرة واحدة
+        # في `_after_claim` عشان الفحص الدوري مايبعتش إشعارات من داخل مسار الحجز.
+        self._recovery_notices: list = []
+
+    def _enqueue_notice(self, job, text: str) -> None:
+        self._recovery_notices.append((job, text))
 
     async def _after_claim(self) -> None:
-        notices = self._recovery_unknown_notices
-        self._recovery_unknown_notices = []
-        for job in notices:
+        notices = self._recovery_notices
+        self._recovery_notices = []
+        for job, text in notices:
             # Fail-closed suppression: never notify a deleted conversation.
             if _tombstoned(self._db, job.conversation_id):
                 continue
-            await safe_send(self._bot, job.chat_id, _UNKNOWN_CREATION_NOTICE)
+            await safe_send(self._bot, job.chat_id, text)
 
     async def _process(self, item) -> None:
         await _start_conversation(

@@ -433,7 +433,7 @@ def test_no_schema_migration_or_reservation_ledger():
 
     db_source = pathlib.Path(db_module.__file__).read_text(encoding="utf-8")
     tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS ([a-z_]+)", db_source))
-    assert len(tables) == 28, f"عدد الجداول اتغيّر: {sorted(tables)}"
+    assert len(tables) == 29  # +agent_response_display (OHB2-R2), f"عدد الجداول اتغيّر: {sorted(tables)}"
     assert "callback_refs" in tables
     assert {
         "auto_reviews",

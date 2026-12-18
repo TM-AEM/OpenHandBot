@@ -467,3 +467,140 @@ def test_discard_never_resubmits(tmp_path):
     asyncio.run(worker._tick())
     assert client.sent == []
     assert db.get_outbox(oid).status == "discarded"
+
+
+# ------------------------------------------------------- /outbox_requeue (F-01)
+class FakeWorker:
+    def __init__(self):
+        self.wakes = 0
+
+    def wake(self):
+        self.wakes += 1
+
+
+def _failed_job(db, task_id=None):
+    jid = db.add_creation_job(99, "o/r", "prompt", "t")
+    if task_id:
+        db.set_creation_starting(jid, "t", task_id=task_id)
+        db.set_creation_status(jid, "failed", "t", "exhausted")
+    else:
+        assert db.set_creation_status_if_in(jid, "failed", "t", {"pending"}, "exhausted")
+    return jid
+
+
+def test_requeue_non_owner_has_no_effect(tmp_path):
+    ctx = make_ctx(tmp_path)
+    jid = _failed_job(ctx.bot_data["db"])
+    ctx.args = [f"creation:{jid}", "confirm"]
+    update = make_update(999)
+    run(h.outbox_requeue(update, ctx))
+    assert update.message.replies == []
+    assert ctx.bot_data["db"].get_creation_job(jid).status == "failed"
+
+
+def test_requeue_requires_confirmation(tmp_path):
+    ctx = make_ctx(tmp_path)
+    jid = _failed_job(ctx.bot_data["db"])
+    ctx.args = [f"creation:{jid}"]
+    update = make_update(1)
+    run(h.outbox_requeue(update, ctx))
+    assert "تأكيد مطلوب" in update.message.replies[0]
+    assert ctx.bot_data["db"].get_creation_job(jid).status == "failed"
+
+
+def test_requeue_rejects_prompt_reference(tmp_path):
+    ctx = make_ctx(tmp_path)
+    ctx.bot_data["db"].add_outbox("c1", 99, "نص", "t")
+    ctx.args = ["prompt:1", "confirm"]
+    update = make_update(1)
+    run(h.outbox_requeue(update, ctx))
+    assert "creation:<id>" in update.message.replies[0]
+    assert ctx.bot_data["db"].get_outbox(1).status == "pending"
+
+
+def test_requeue_rejects_missing_and_unknown_records(tmp_path):
+    ctx = make_ctx(tmp_path)
+    ctx.args = ["creation:4242", "confirm"]
+    update = make_update(1)
+    run(h.outbox_requeue(update, ctx))
+    assert "مفيش سجل" in update.message.replies[0]
+
+
+def test_requeue_failed_without_task_id_resumes_without_post(tmp_path):
+    ctx = make_ctx(tmp_path)
+    db = ctx.bot_data["db"]
+    jid = _failed_job(db)
+    worker = FakeWorker()
+    ctx.bot_data["creation_worker"] = worker
+    ctx.args = [f"creation:{jid}", "confirm"]
+    update = make_update(1)
+
+    run(h.outbox_requeue(update, ctx))
+
+    job = db.get_creation_job(jid)
+    assert job.status == "pending"
+    assert job.attempts == 0
+    assert job.task_id is None
+    assert job.error == "إعادة إدخال يدوية من المالك"
+    assert worker.wakes == 1
+    assert "pending" in update.message.replies[0]
+
+    # idempotent: a second call is rejected and changes nothing
+    update2 = make_update(1)
+    ctx.args = [f"creation:{jid}", "confirm"]
+    run(h.outbox_requeue(update2, ctx))
+    assert "failed" in update2.message.replies[0]
+    assert db.get_creation_job(jid).status == "pending"
+    assert worker.wakes == 1
+
+
+def test_requeue_rejects_failed_row_with_task_id(tmp_path):
+    ctx = make_ctx(tmp_path)
+    db = ctx.bot_data["db"]
+    jid = _failed_job(db, task_id="task-1")
+    worker = FakeWorker()
+    ctx.bot_data["creation_worker"] = worker
+    ctx.args = [f"creation:{jid}", "confirm"]
+    update = make_update(1)
+
+    run(h.outbox_requeue(update, ctx))
+
+    job = db.get_creation_job(jid)
+    assert job.status == "failed" and job.task_id == "task-1"
+    assert "task_id" in update.message.replies[0]
+    assert worker.wakes == 0
+
+
+def test_requeue_rejects_every_non_failed_state(tmp_path):
+    ctx = make_ctx(tmp_path)
+    db = ctx.bot_data["db"]
+    worker = FakeWorker()
+    ctx.bot_data["creation_worker"] = worker
+
+    unknown = db.add_creation_job(99, "o/r", "p", "t")
+    db.set_creation_status(unknown, "unknown", "t", "ambiguous")
+    done = db.add_creation_job(99, "o/r", "p", "t")
+    db.set_creation_status(done, "done", "t", "ok")
+    discarded = db.add_creation_job(99, "o/r", "p", "t")
+    db.set_creation_status(discarded, "discarded", "t", "manual")
+    pending = db.add_creation_job(99, "o/r", "p", "t")
+    claimed = db.add_creation_job(99, "o/r", "p", "t")
+    db.set_creation_status(claimed, "claimed", "t", None)
+    starting = db.add_creation_job(99, "o/r", "p", "t")
+    db.set_creation_starting(starting, "t")
+
+    for jid, expected in (
+        (unknown, "unknown"),
+        (done, "done"),
+        (discarded, "discarded"),
+        (pending, "pending"),
+        (claimed, "claimed"),
+        (starting, "starting"),
+    ):
+        update = make_update(1)
+        ctx.args = [f"creation:{jid}", "confirm"]
+        run(h.outbox_requeue(update, ctx))
+        assert f"'{expected}'" in update.message.replies[0]
+        assert db.get_creation_job(jid).status == expected
+
+    assert worker.wakes == 0

@@ -16,6 +16,7 @@ from bot.db import Database
 from bot.outbox import (
     CREATION_CLAIM_STALE_SECONDS,
     CREATION_STARTING_STALE_SECONDS,
+    MAX_CREATION_ATTEMPTS,
     CreationWorker,
     _creation_job_is_stale,
     creation_recover,
@@ -661,3 +662,394 @@ def test_set_creation_starting_conditional_only_updates_matching_status(tmp_path
     job = db.get_creation_job(jid)
     assert job.status == "unknown"
     assert job.task_id == "task-9"
+
+
+# ===========================================================================
+# OHB2-F01-RETRY-CAP: MAX_CREATION_ATTEMPTS counts pre-POST recovery only.
+# ===========================================================================
+def _set_attempts(db, jid, value):
+    db._conn.execute("UPDATE creation_jobs SET attempts=? WHERE id=?", (value, jid))
+    db._conn.commit()
+
+
+def _lock_claim_starting(monkeypatch, db):
+    def always_locked(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(db, "claim_creation_starting", always_locked)
+
+
+def _claimed_with_task_id(db, jid, task_id="task-A"):
+    """Build the real poll-resume shape: starting(+task_id) -> pending -> claimed."""
+    db.set_creation_starting(jid, "t", task_id=task_id)
+    assert db.set_creation_status_if_in(jid, "pending", "t", {"starting"}, "resume poll")
+    claimed = db.claim_creation_job("t")
+    assert claimed is not None and claimed.id == jid
+    return claimed
+
+
+# ------------------------------------------------------------------ T1 / T2
+def test_t1_ten_pre_post_failures_fail_job_with_one_notice_and_no_post(tmp_path, monkeypatch):
+    db = make_db(tmp_path)
+    jid = add_job(db)
+    client = CreationClient()
+    bot = Bot()
+    worker = make_worker(db, client, bot)
+    _lock_claim_starting(monkeypatch, db)
+
+    for attempt in range(1, MAX_CREATION_ATTEMPTS):
+        asyncio.run(worker._tick())
+        job = db.get_creation_job(jid)
+        assert job.status == "pending"
+        assert job.attempts == attempt
+        assert bot.sent == []
+
+    asyncio.run(worker._tick())  # the tenth attempt reaches the cap
+
+    job = db.get_creation_job(jid)
+    assert job.status == "failed"
+    assert job.attempts == MAX_CREATION_ATTEMPTS
+    assert client.start_calls == 0
+    assert len(bot.sent) == 1
+    assert f"creation:{jid}" in bot.sent[0]
+    assert "استنفد" in (job.error or "")
+
+
+def test_t2_failed_row_is_stable_and_never_reposts_or_renotifies(tmp_path, monkeypatch):
+    db = make_db(tmp_path)
+    jid = add_job(db)
+    client = CreationClient()
+    bot = Bot()
+    worker = make_worker(db, client, bot)
+    _lock_claim_starting(monkeypatch, db)
+    for _ in range(MAX_CREATION_ATTEMPTS):
+        asyncio.run(worker._tick())
+    assert db.get_creation_job(jid).status == "failed"
+    assert len(bot.sent) == 1
+
+    for _ in range(3):
+        asyncio.run(worker._tick())
+    asyncio.run(creation_recover(app_for(db, bot)))
+
+    job = db.get_creation_job(jid)
+    assert job.status == "failed"
+    assert job.attempts == MAX_CREATION_ATTEMPTS
+    assert client.start_calls == 0
+    assert len(bot.sent) == 1  # no duplicate notification
+
+
+# ------------------------------------------------------------------------ T3
+def test_t3_runtime_stale_recovery_enforces_the_cap(tmp_path):
+    db = make_db(tmp_path)
+    jid = add_job(db)
+    db.claim_creation_job("t")
+    _set_attempts(db, jid, MAX_CREATION_ATTEMPTS - 1)
+    db._conn.execute(
+        "UPDATE creation_jobs SET updated_at=? WHERE id=?",
+        ("2000-01-01T00:00:00+00:00", jid),
+    )
+    db._conn.commit()
+    client = CreationClient()
+    bot = Bot()
+    worker = make_worker(db, client, bot)
+
+    asyncio.run(worker._tick())
+
+    job = db.get_creation_job(jid)
+    assert job.status == "failed"
+    assert job.attempts == MAX_CREATION_ATTEMPTS
+    assert client.start_calls == 0
+    assert len(bot.sent) == 1
+    assert f"creation:{jid}" in bot.sent[0]
+
+
+def test_t3b_runtime_stale_recovery_below_cap_returns_pending(tmp_path):
+    db = make_db(tmp_path)
+    jid = add_job(db)
+    db.claim_creation_job("t")
+    _set_attempts(db, jid, MAX_CREATION_ATTEMPTS - 2)
+    db._conn.execute(
+        "UPDATE creation_jobs SET updated_at=? WHERE id=?",
+        ("2000-01-01T00:00:00+00:00", jid),
+    )
+    db._conn.commit()
+    bot = Bot()
+    client = CreationClient()
+    worker = make_worker(db, client, bot)
+
+    asyncio.run(worker._tick())
+
+    job = db.get_creation_job(jid)
+    assert job.attempts == MAX_CREATION_ATTEMPTS - 1
+    assert job.status in {"pending", "claimed", "done"}
+    assert client.start_calls <= 1
+    assert bot.sent == [] or all("استنفد" not in text for text in bot.sent)
+
+
+# ------------------------------------------------------------------------ T4
+def test_t4_startup_recovery_enforces_the_cap_and_notifies_once(tmp_path):
+    db = make_db(tmp_path)
+    jid = add_job(db)
+    db.claim_creation_job("t")
+    _set_attempts(db, jid, MAX_CREATION_ATTEMPTS - 1)
+    bot = Bot()
+
+    asyncio.run(creation_recover(app_for(db, bot)))
+
+    job = db.get_creation_job(jid)
+    assert job.status == "failed"
+    assert job.attempts == MAX_CREATION_ATTEMPTS
+    assert len(bot.sent) == 1
+    assert f"creation:{jid}" in bot.sent[0]
+
+    # idempotent: a second startup pass neither re-notifies nor changes the row
+    asyncio.run(creation_recover(app_for(db, bot)))
+    assert len(bot.sent) == 1
+    assert db.get_creation_job(jid).attempts == MAX_CREATION_ATTEMPTS
+
+
+def test_t4b_startup_recovery_increments_attempts_below_cap(tmp_path):
+    db = make_db(tmp_path)
+    jid = add_job(db)
+    db.claim_creation_job("t")
+    bot = Bot()
+
+    asyncio.run(creation_recover(app_for(db, bot)))
+
+    job = db.get_creation_job(jid)
+    assert job.status == "pending"
+    assert job.attempts == 1  # startup recovery counts as one pre-POST attempt
+    assert bot.sent == []
+
+
+# ------------------------------------------------------------------------ T5
+def test_t5_starting_rows_are_never_subject_to_the_cap(tmp_path):
+    db = make_db(tmp_path)
+    jid = add_job(db)
+    db.set_creation_starting(jid, "t")
+    _set_attempts(db, jid, 99)
+    db._conn.execute(
+        "UPDATE creation_jobs SET updated_at=? WHERE id=?",
+        ("2000-01-01T00:00:00+00:00", jid),
+    )
+    db._conn.commit()
+    client = CreationClient()
+    bot = Bot()
+    worker = make_worker(db, client, bot)
+
+    asyncio.run(worker._tick())
+    asyncio.run(creation_recover(app_for(db, bot)))
+
+    job = db.get_creation_job(jid)
+    assert job.status == "unknown"  # ambiguous, not exhausted
+    assert job.attempts == 99  # the cap never touches starting rows
+    assert client.start_calls == 0
+
+
+# ------------------------------------------------------------------------ T6
+def test_t6_claimed_with_task_id_resumes_polling_without_counting(tmp_path):
+    db = make_db(tmp_path)
+    jid = add_job(db)
+    _claimed_with_task_id(db, jid)
+    db._conn.execute(
+        "UPDATE creation_jobs SET updated_at=? WHERE id=?",
+        ("2000-01-01T00:00:00+00:00", jid),
+    )
+    db._conn.commit()
+    client = CreationClient(conv="conv-77")
+    bot = Bot()
+    worker = make_worker(db, client, bot)
+
+    asyncio.run(worker._tick())
+
+    job = db.get_creation_job(jid)
+    assert job.status == "done"
+    assert job.conversation_id == "conv-77"
+    assert job.attempts == 0  # a persisted task_id never counts as an attempt
+    assert client.start_calls == 0  # GET only, never a second POST
+    assert client.poll_calls == 1
+    assert not any("تعذّر بدء الشات" in text for text in bot.sent)
+
+
+# ------------------------------------------------------------------------ T7
+def test_t7_unknown_with_task_id_never_becomes_post_eligible(tmp_path):
+    db = make_db(tmp_path)
+    jid = add_job(db)
+    db.set_creation_starting(jid, "t", task_id="task-9")
+    db.set_creation_status(jid, "unknown", "t", "ambiguous outcome")
+    client = CreationClient()
+    bot = Bot()
+    worker = make_worker(db, client, bot)
+
+    for _ in range(3):
+        asyncio.run(worker._tick())
+    asyncio.run(creation_recover(app_for(db, bot)))
+    asyncio.run(worker._tick())
+
+    job = db.get_creation_job(jid)
+    assert job.status == "unknown"
+    assert job.attempts == 0
+    assert client.start_calls == 0
+    assert db.requeue_failed_creation_job(jid, "t", "manual") is False
+
+
+# ----------------------------------------------------------------------- T10
+def test_t10_telegram_failure_at_exhaustion_does_not_escape_or_repeat(tmp_path, monkeypatch):
+    db = make_db(tmp_path)
+    jid = add_job(db)
+    client = CreationClient()
+    bot = FailingBot()
+    worker = make_worker(db, client, bot)
+    _lock_claim_starting(monkeypatch, db)
+
+    for _ in range(MAX_CREATION_ATTEMPTS):
+        asyncio.run(worker._tick())  # must not raise
+
+    assert db.get_creation_job(jid).status == "failed"
+    assert bot.calls == 1
+
+    for _ in range(2):
+        asyncio.run(worker._tick())
+    assert bot.calls == 1  # no retry loop on a terminal row
+
+
+# ----------------------------------------------------------------------- T11
+def test_t11_deletion_tombstone_suppresses_exhaustion_notice(tmp_path, monkeypatch):
+    db = make_db(tmp_path)
+    jid = add_job(db)
+    monkeypatch.setattr(db, "is_deleted", lambda _cid: True)
+    bot = Bot()
+    worker = make_worker(db, CreationClient(), bot)
+    _lock_claim_starting(monkeypatch, db)
+
+    for _ in range(MAX_CREATION_ATTEMPTS):
+        asyncio.run(worker._tick())
+
+    assert db.get_creation_job(jid).status == "failed"
+    assert bot.sent == []
+
+
+def test_t11b_deletion_tombstone_suppresses_startup_exhaustion_notice(tmp_path, monkeypatch):
+    db = make_db(tmp_path)
+    jid = add_job(db)
+    db.claim_creation_job("t")
+    _set_attempts(db, jid, MAX_CREATION_ATTEMPTS - 1)
+    monkeypatch.setattr(db, "is_deleted", lambda _cid: True)
+    bot = Bot()
+
+    asyncio.run(creation_recover(app_for(db, bot)))
+
+    assert db.get_creation_job(jid).status == "failed"
+    assert bot.sent == []
+
+
+# ----------------------------------------------------------------------- T12
+def test_t12_concurrent_workers_emit_exactly_one_exhaustion_notice(tmp_path):
+    db = make_db(tmp_path)
+    jid = add_job(db)
+    db.claim_creation_job("t")
+    _set_attempts(db, jid, MAX_CREATION_ATTEMPTS - 1)
+    db._conn.execute(
+        "UPDATE creation_jobs SET updated_at=? WHERE id=?",
+        ("2000-01-01T00:00:00+00:00", jid),
+    )
+    db._conn.commit()
+    bot1, bot2 = Bot(), Bot()
+    w1 = make_worker(db, CreationClient(), bot1)
+    w2 = make_worker(db, CreationClient(), bot2)
+
+    async def run_both():
+        await asyncio.gather(w1._tick(), w2._tick())
+
+    asyncio.run(run_both())
+
+    job = db.get_creation_job(jid)
+    assert job.status == "failed"
+    assert job.attempts == MAX_CREATION_ATTEMPTS  # counted exactly once
+    assert len(bot1.sent) + len(bot2.sent) == 1
+
+
+# ----------------------------------------------------------------------- T13
+def test_t13_failed_is_not_retry_pending_and_resets_backoff(tmp_path, monkeypatch):
+    db = make_db(tmp_path)
+    jid = add_job(db)
+    client = CreationClient()
+    worker = make_worker(db, client, Bot())
+    _lock_claim_starting(monkeypatch, db)
+
+    for _ in range(MAX_CREATION_ATTEMPTS - 1):
+        asyncio.run(worker._tick())
+    assert worker._consecutive_failures == MAX_CREATION_ATTEMPTS - 1
+
+    asyncio.run(worker._tick())  # exhaustion tick
+
+    job = db.get_creation_job(jid)
+    assert job.status == "failed"
+    assert worker._is_retry_pending(job) is False
+    assert worker._consecutive_failures == 0
+    assert worker._next_delay() == worker._poll_interval
+
+
+# ------------------------------------------------- db-level transition unit tests
+def test_retry_transition_requires_claimed_and_no_task_id(tmp_path):
+    db = make_db(tmp_path)
+    jid = add_job(db)
+    # pending is not eligible
+    assert db.retry_or_fail_creation_pre_post(jid, "t", 10, "x") == "skipped"
+    assert db.get_creation_job(jid).attempts == 0
+    # claimed with a task_id is not eligible (POST already happened)
+    db.set_creation_starting(jid, "t", task_id="task-A")
+    db.set_creation_status_if_in(jid, "pending", "t", {"starting"}, "resume")
+    db.claim_creation_job("t")
+    assert db.retry_or_fail_creation_pre_post(jid, "t", 10, "x") == "skipped"
+    job = db.get_creation_job(jid)
+    assert job.attempts == 0 and job.status == "claimed" and job.task_id == "task-A"
+    # a non-positive cap is never applied
+    assert db.retry_or_fail_creation_pre_post(jid, "t", 0, "x") == "skipped"
+
+
+def test_retry_transition_is_atomic_and_never_exposes_intermediate_pending(tmp_path):
+    db = make_db(tmp_path)
+    jid = add_job(db)
+    db.claim_creation_job("t")
+    _set_attempts(db, jid, MAX_CREATION_ATTEMPTS - 1)
+
+    assert db.retry_or_fail_creation_pre_post(
+        jid, "t2", MAX_CREATION_ATTEMPTS, "locked"
+    ) == "failed"
+
+    job = db.get_creation_job(jid)
+    assert job.status == "failed"
+    assert job.attempts == MAX_CREATION_ATTEMPTS
+    assert "استنفد" in (job.error or "")
+    # the cap is reached once: the row is no longer eligible for a retry
+    assert db.retry_or_fail_creation_pre_post(
+        jid, "t3", MAX_CREATION_ATTEMPTS, "locked"
+    ) == "skipped"
+    assert db.get_creation_job(jid).attempts == MAX_CREATION_ATTEMPTS
+
+
+def test_requeue_failed_creation_job_db_guards(tmp_path):
+    db = make_db(tmp_path)
+    jid = add_job(db)
+    db.set_creation_status_if_in(jid, "failed", "t", {"pending"}, "exhausted")
+
+    assert db.requeue_failed_creation_job(jid, "t2", "manual") is True
+    job = db.get_creation_job(jid)
+    assert job.status == "pending" and job.attempts == 0 and job.error == "manual"
+
+    # not failed any more -> refused
+    assert db.requeue_failed_creation_job(jid, "t3", "manual") is False
+
+    # failed but with a task_id -> refused
+    jid2 = add_job(db)
+    db.set_creation_starting(jid2, "t", task_id="task-Z")
+    db.set_creation_status(jid2, "failed", "t", "exhausted")
+    assert db.requeue_failed_creation_job(jid2, "t4", "manual") is False
+    assert db.get_creation_job(jid2).status == "failed"
+
+    # unknown -> refused (never POST-eligible again)
+    jid3 = add_job(db)
+    db.set_creation_status(jid3, "unknown", "t", "ambiguous")
+    assert db.requeue_failed_creation_job(jid3, "t5", "manual") is False
+    assert db.get_creation_job(jid3).status == "unknown"

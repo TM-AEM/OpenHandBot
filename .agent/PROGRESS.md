@@ -7885,7 +7885,10 @@ DIFFCHECK:0
 1. عدّاد `attempts` يعكس محاولات إعادة ما قبل POST، ولا توجد إعادة محاولة نهائية بلا سقف معتمد من المالك.
 2. إشعار المالك عند تحويل stale runtime إلى `unknown` مع احترام الحذف ومنع التكرار.
 3. استرجاع بدء التشغيل يستخدم CAS ولا يطمس حالة أحدث.
-4. الطوابع الزمنية التالفة/المستقبلية لا تجعل الطلب مؤهّلًا لـ POST؛ الغامض يبقى `unknown`.
+4. الطوابع الزمنية التالفة/المفقودة/المستقبلية تُعامَل كـ«غير قابلة لإثبات الحداثة»، والتحوّل
+   يُحدَّد **بالحالة** لا بالطابع: `claimed ⇒ pending` (إعادة POST آمنة لأن POST لم يبدأ)،
+   `starting + task_id ⇒ pending` (GET فقط)، `starting` بلا `task_id ⇒ unknown` (لا POST
+   أبدًا)؛ ولا يصبح أي صف `unknown` مؤهّلًا لـPOST.
 5. إكمال ناجح يمسح الخطأ القديم.
 6. فحص stale يعمل دوريًا حتى مع وجود طوابير pending مستمرة.
 7. نتيجة POST المتأخرة لا تطمس حالة أحدث، مع حفظ `task_id` كدليل.
@@ -7900,9 +7903,194 @@ DIFFCHECK:0
 - Full suite and static checks recorded in the task final report.
 
 ### Remaining owner decision
-- سياسة سقف محاولات الإنشاء (إن وجدت) تحتاج قرار مالك. لم يُضف سقف جديد. الافتراضي المقترح `MAX_CREATION_ATTEMPTS=5` منسجمًا مع `MAX_OUTBOX_ATTEMPTS` مع تحويل الطلب إلى `failed`/`unknown` وفقًا لآخر نتيجة مؤكدة؛ الأثر: منع إعادة المحاولة اللانهائية لكن قد يحتاج تدخّلًا يدويًا بعد الفشل.
+- **اتحلّت**: المالك اعتمد `MAX_CREATION_ATTEMPTS = 10` (بدل المقترح 5) ونُفّذت السياسة كاملة
+  في مهمة `OHB2-F01-RETRY-CAP` — التفاصيل في القسم الأخير من الملف.
 
 ### Git state
-- Branch: `freebuff/8045f587dfaebfed72f2459c`
-- Baseline HEAD: `c43141845c6dcdc49761bb7b83a0772f584f12c3`
-- Changes are uncommitted local edits only.
+- وقت تنفيذ المهمة (تاريخي): فرع `freebuff/8045f587dfaebfed72f2459c`، أساس
+  `c43141845c6dcdc49761bb7b83a0772f584f12c3`، تعديلات غير ملتزَمة. **ده مش الحالة الحالية.**
+- الحالة الحالية الموثّقة: فرع `openhands-workspace-6sAeojDtRv3cAZTXiUmmed`، HEAD
+  `11686190a2d47ec84e15ebf5af9d1a9bdaa47983` (= `origin/main`)، شجرة نظيفة عند بداية مهمة
+  `OHB2-F01-RETRY-CAP`. التفاصيل والتحقق في القسم الأخير من الملف.
+
+## OHB2-F01-RETRY-CAP-IMPLEMENTATION-AND-VERIFICATION (2026-12-18) — DONE (محلي، غير ملتزَم)
+
+### Goal
+تنفيذ سياسة إعادة المحاولة المعتمدة من المالك لـF-01: سقف `MAX_CREATION_ATTEMPTS = 10`
+على محاولات **ما قبل POST** فقط، تحوّل ذرّي إلى `failed`، إشعار مالك واحد، وأمر استرجاع
+يدوي صريح — مع الحفاظ على at-most-once (مفيش POST تاني لأي صف عنده `task_id`).
+
+### القرارات المعتمدة من المالك (منفّذة)
+1. `MAX_CREATION_ATTEMPTS = 10` (بدل المقترح 5).
+2. العدّاد لمحاولات ما قبل POST فقط، ولصفوف **بلا** `task_id`.
+3. استرجاع بدء التشغيل بيعدّ المحاولة (نفس العدّاد).
+4. **لا** زيادة عند استئناف الاستطلاع لصف عنده `task_id` (تصحيح NF-09: كان بيعدّ خطأً).
+5. تحوّل ذرّي إلى `failed` نهائي عند بلوغ السقف (مفيش `pending` وسيطة).
+6. إشعار واحد بعد نجاح CAS، محجوب عند شاهد الحذف، وفشل تيليجرام مايتسرّبش ولا يتكرّر.
+7. `/outbox_requeue creation:<id> confirm` للاسترجاع اليدوي (`failed` بلا `task_id` فقط).
+8. تحديث الـrunbook وPROGRESS وتصحيح صياغة معيار القبول 4 (NF-06).
+
+### Implementation
+- `bot/db.py`: `retry_or_fail_creation_pre_post` — جملة UPDATE واحدة بـ`CASE` + `RETURNING`،
+  الأهلية `status='claimed' AND (task_id IS NULL OR task_id='')`؛ `requeue_failed_creation_job`
+  (CAS `failed` بلا `task_id` ⇒ `pending`، `attempts=0`، ملاحظة تدقيق)؛ إزالة `bump_attempts`
+  الميت من `set_creation_status_if_in`.
+- `bot/outbox.py`: `MAX_CREATION_ATTEMPTS=10`، `_creation_exhausted_notice` (فيه `creation:<id>`)،
+  `_creation_pre_post_retry`، تقسيم استرجاع stale حسب `task_id`، إشعارات التعافي الموحّدة في
+  `_after_claim`، وبدء التشغيل بيعدّ المحاولة ويتحقق من السقف.
+- `bot/handlers.py`: `outbox_requeue` (تفويض مالك + `confirm` + رفض كل الحالات غير المسموحة
+  وأي صف بـ`task_id`، بلا POST، `wake()` بس) + سطر في `HELP_TEXT`.
+- `bot/app.py`: `BOT_COMMANDS` + `CommandHandler("outbox_requeue", ...)`.
+- `docs/OPERATIONS_RUNBOOK.md`: السقف ودلالة `attempts`، أهلية ما قبل POST، الاستثناءات،
+  حدود الفحص (30s/300s)، `failed` + الإشعار، `/outbox_requeue`، وصف استكشاف عطل.
+- `tests/`: T1–T13 + اختبارات وحدة للتحوّل الذرّي وحواجز الاسترجاع + 8 اختبارات للأمر.
+
+### Verification (actual, 2026-12-18)
+- Focused: `pytest -q tests/test_creation_sqlite_failure_recovery.py` → **43 passed**.
+- Command: `pytest -q tests/test_outbox_commands.py` → **39 passed**.
+- Outcome coverage: `pytest -q tests/test_manual_polling_handler_outcome_coverage.py` → **22 passed**.
+- Related (9 ملفات: creation/outbox/app/db/resurrection/concurrency) → **247 passed**.
+- Full: `python -m pytest -q` → **3466 passed, 60 subtests passed** (exit 0).
+- `py_compile` للملفات المعدّلة → exit 0؛ `compileall` للشجرة → exit 0.
+- `pyflakes bot/ automation/ tools/ main.py tests/` → exit 0.
+- `bandit -r bot/ automation/ tools/ main.py -lll -s B613` → exit 0 (High=0).
+- `python3 tools/check_quality_gates.py` → **OK** (G1–G7 PASS، exit 0).
+- `git diff --check` → exit 0.
+- T12 (تزامن) أُعيد 20 مرة → إشعار واحد وتحوّل واحد في كل مرة.
+
+### Not verified / limitations
+- CI (E5) لم يُشغَّل: ممنوع في هذه المهمة. مفيش نداءات Telegram/Agent Server/إنتاج.
+- مفيش ادّعاء exactly-once؛ الضمان **at-most-once** فقط.
+- تزامن **متعدد المضيفين** على نفس ملف SQLite غير مُختبَر (نفس قيد المراجعة السابقة).
+- فشل إشعار الاستنفاد (تيليجرام) بيتسجّل WARNING ومايتكرّرش؛ السجل يفضل `failed` ومرئي
+  بـ`/outbox_status` (مش في `/outbox` لأنه بيعرض غير المنتهي فقط).
+
+### Git state (verified at end of task)
+- Branch: `openhands-workspace-6sAeojDtRv3cAZTXiUmmed` (بلا upstream؛ `main` ← `origin/main`).
+- HEAD: `11686190a2d47ec84e15ebf5af9d1a9bdaa47983` (لم يتغيّر؛ الـcommit المراجَع).
+- التعديلات محلية غير ملتزَمة: 9 ملفات (لا commit/push/PR/CI/deploy).
+
+---
+
+# OHB2-AUTO-AGENT-FINAL-RESPONSE-DELIVERY-R1 (2026-12-18)
+
+## الهدف
+تسليم **الرد النهائي الفعلي** للـ agent للمالك عبر تيليجرام تلقائيًا عند اكتمال المهمة،
+عبر `Notifier`/`inbox`/`outbox` الموجودة — بدون مراجعة مستقلة ولا مزوّد LLM ولا توكن GitHub.
+
+## خط الأساس (قبل التعديل)
+- Branch `openhands-workspace-6sAeojDtRv3cAZTXiUmmed` (بلا upstream) · HEAD `11686190…`
+- 9 ملفات معدّلة (عمل F-01 retry-cap) + 887/-48 · لا untracked · لا stash.
+
+## نتيجة التدقيق (Phase 1)
+- الاكتشاف: `Notifier.tick` يستطلع `execution_status` كل `NOTIFIER_INTERVAL` (25s) ويقارن
+  بـ`notification_state`؛ الانتقال النهائي يُسجَّل حدثًا دائمًا في `notification_inbox`.
+- الرسالة الحالية عند الاكتمال: `format_notification` + `"\n\nرد الـ agent:\n"` + الرد
+  (كان `get_last_reply`). الرد **مش** مخزّن في الـinbox (سقف صغير) — بيتجلب وقت التسليم.
+- إعادة الاستخدام عند إعادة التشغيل: `_recover_pending_events` + lease + `notifier_pending`.
+- **فجوتان اكتُشفتا:** (1) `finished` بدون رد كان يُبعت كأنه اكتمال عادي بلا تنبيه؛
+  (2) `get_last_reply` كان يرجّع أحدث رسالة agent **بلا شرط** إنها بعد آخر برومت ⇒
+  احتمال تسليم رد دور سابق/وسيط كرد نهائي.
+
+## التنفيذ (Phase 2)
+- `bot/openhands_client.py`: `get_final_reply()` — أحدث MessageEvent(agent) أو FinishAction
+  **أحدث زمنيًا من آخر رسالة مستخدم**؛ أي طابع غائب/غير مفهوم أو غياب برومت ⇒ `None`
+  (fail closed). نافذة `FINAL_REPLY_WINDOW = 100` (أقصى limit موثّق).
+- `bot/notifier.py`: `_compose_message(message, status, reply)` بدل `_append_final_reply`؛
+  عند `finished` بلا رد ⇒ تنبيه صريح `⚠️ مفيش رد نهائي متاح…`؛ `_final_reply` يستخدم
+  `get_final_reply` ويسجّل `log.info` عند الغياب (بلا محتوى حسّاس).
+- بلا تغيير في: ضمانات at-most-once، الـlease، `notifier_pending`، `outbox`، `db`، الـhandlers.
+
+## الاختبارات (Phase 3)
+- `tests/test_openhands_client.py` +8: رد صحيح، رد دور سابق مرفوض، FinishAction أحدث،
+  تجاهل الأقدم، بلا رسالة مستخدم، بلا طابع، تساوي الطابع، شكل الطلب (kind/limit/sort).
+- `tests/test_notifier_final_response.py` +5: إعادة تشغيل بتسليم معلّق (مرة واحدة)،
+  إشعارات معطّلة، HTML escaping، عدم تسريب سر في اللوج، رد قديم لا يُسلَّم كنهائي.
+- `tests/test_n1002_notifier_disabled_recovery.py`: تحديث توقّع واحد ليضم التنبيه الصريح
+  (سلوك مقصود جديد، مش إضعاف فحص).
+
+## التحقق (Phase 4) — نتائج فعلية
+- Focused (10 ملفات notifier/client/messages/4b): **289 passed** (exit 0).
+- Full suite: **3479 passed, 60 subtests passed** (316.80s، exit 0) — كان 3466 ⇒ +13.
+- `py_compile` للملفات المعدّلة → exit 0 · `pyflakes bot/ automation/ tools/ main.py tests/` → exit 0
+- `bandit -r bot/ main.py -lll -s B613` → exit 0 · `tools/check_quality_gates.py` → OK (exit 0).
+
+## قيود معروفة
+- الرد يُقرأ **وقت التسليم**؛ لو المستخدم بعت رسالة جديدة بعد الاكتمال قبل التسليم،
+  الشرط (أحدث من آخر برومت) قد يرفض الرد ⇒ يُقال «غير متاح» صريح (لا رد خاطئ).
+- ضمان **at-most-once** لا exactly-once (نافذة غموض تيليجرام الموثّقة قائمة).
+- الردود > 3 أجزاء تُرسل كملف `report.md` (مسار `send_long` القائم) — النص كامل ومرتّب.
+
+## Notion (Phase 5) — BLOCKED
+- لا يوجد `NOTION_API_KEY` ولا أداة Notion في هذه البيئة (فحص أسماء متغيّرات البيئة فقط،
+  بلا طباعة قيم). لم يتم إنشاء/تعديل أي صفحة. المحتوى الجاهز للّصق مرفق في تقرير المهمة.
+
+## حالة Git
+- HEAD لم يتغيّر `11686190a2d47ec84e15ebf5af9d1a9bdaa47983`؛ لا commit/push/PR/CI/deploy.
+- الملفات المعدّلة الآن 14 = 9 (F-01) + 5 (هذه المهمة): `bot/notifier.py`,
+  `bot/openhands_client.py`, `tests/test_notifier_final_response.py`,
+  `tests/test_openhands_client.py`, `tests/test_n1002_notifier_disabled_recovery.py`.
+
+---
+
+# OHB2-AUTO-AGENT-REPLY-INVALIDATION-ON-OWNER-INPUT-R2 (2026-12-18)
+
+## الهدف
+عرض رد الـ agent يبقى **مؤقتًا**: أول مدخل مالك جديد (برومت/أمر/نص/مرفق) يحذف كل رسائل
+العرض السابق فورًا **قبل** أي معالجة، ويمنع تسليم أي جزء قديم بعد كده.
+
+## خط الأساس
+- Branch `openhands-workspace-6sAeojDtRv3cAZTXiUmmed` (بلا upstream) · HEAD `11686190…`
+- 14 ملفًا معدّلًا (F-01 + R1) · لا untracked · لا stash.
+
+## التدقيق (Phase 1)
+- نقطة الدخول الوحيدة لكل تحديثات getUpdates: `TelegramPoller.process_updates` →
+  `dispatch_and_wait` (polling.py). مفيش webhook (بيتحذف عند الإقلاع) ومفيش Updater.
+- `send_long` كان بيرجّع آخر رسالة فقط، و`_send_report_file` ماكانش بيرجّع الرسالة ⇒
+  معرّفات الأجزاء/الملف ماكانتش متاحة.
+- حذف تيليجرام القائم: `outbox._safe_delete_message` (not-found = سليم) و`refresh.py`
+  (BadRequest/Forbidden). 48 ساعة: `BadRequest` دائم.
+
+## التنفيذ (Phase 2/3)
+- `bot/db.py`: جدول `agent_response_display` (chat_id PK، generation، message_ids JSON،
+  last_input_update_id، last_delete_error) + `response_generation` / `get_response_display`
+  / `response_input_seen` / `begin_response_input` (ذرّي) / `record_response_message`
+  (CAS على الجيل، بينشئ الصف أول مرة) / `note_response_delete_error`. إضافي `IF NOT EXISTS`.
+- `bot/response_display.py` (جديد): `invalidate_previous_response` (جيل جديد + حذف القديم)،
+  `delete_response_messages` (تصنيف already_gone/permanent/transient، محاولة واحدة)،
+  `track_response_part` (الجزء القديم بيتشال فورًا)، `classify_delete_error`.
+- `bot/sender.py`: `send_long(..., on_part=None)` — كل جزء/ملف بيتنادى عليه بعد الإرسال؛
+  `False` ⇒ توقّف فوري. الملف بيرجّع الرسالة عشان يتسجّل معرّفها.
+- `bot/polling.py`: `dispatch_and_wait` → `_invalidate_previous_response` **قبل** الطابور،
+  معزول الأخطاء (فشل الحذف/القاعدة مايمنعش المعالجة). الرسائل فقط (كولباك مستثنى بقرار موثّق).
+- `bot/notifier.py`: `_deliver_display` — عرض `finished` بيتسجّل بجيل الشات، والباقي
+  (إشعارات حالة) مش بيتتبّع ⇒ مش بيتحذف.
+
+## الاختبارات (Phase 4)
+`tests/test_response_display_invalidation.py` — 19 اختبارًا يغطّي الـ15 سيناريو المطلوبة:
+برومت/نص عادي/أمر (قبل المعالجة)/مرفق، أجزاء متعددة، ملف report.md، عدم حذف إشعارات
+غير متعلقة، تكرار تحديث، سباق أثناء التسليم، جزء قديم مرفوض، إعادة تشغيل، فشل حذف لا
+يعطّل الرسالة، بلا معرّفات، محادثات متعددة، 48 ساعة (محاولة واحدة + تسجيل)، not-found
+= نجاح، تصنيف الأخطاء، وفشل القاعدة لا يرفع استثناء.
+
+## التحقق (Phase 5) — نتائج فعلية
+- R2: **19 passed** · R1+notifier+polling: **255 passed** · handlers/attachments: **265 passed**
+- Full suite: **3498 passed, 60 subtests** (359.63s، exit 0) — كان 3479 ⇒ +19.
+- `py_compile` → 0 · `pyflakes` → 0 · `bandit` → 0 · `check_quality_gates` → OK · `git diff --check` → 0.
+- تحديث مقصود: عدّاد الجداول 28→29 في `test_def011_a_option_b_limits` و`test_def011_fs_offload`
+  + توثيق الجدول في `docs/OPERATIONS_RUNBOOK.md §4` (اختبارات حماية المخطط).
+
+## حدود معروفة
+- بعد **48 ساعة** أو بدون صلاحية: الحذف مرفوض نهائيًّا ⇒ يتسجّل `last_delete_error` +
+  WARNING، **بلا إعادة محاولة**، ومفيش ادّعاء نجاح.
+- كولباك (أزرار) مش «رسالة» ⇒ مايبطّلش العرض (القرار موثّق).
+- إعادة تسليم نفس `update_id` ما بتعيدش الإبطال (حماية عرض أحدث)، والمقارنة بآخر مدخل فقط.
+- فشل حذف عابر واحد مايتعاودش (تفاديًا لحلقة لا نهائية) — العرض القديم قد يفضل ظاهرًا.
+
+## Notion (Phase 6) — BLOCKED
+- لا `NOTION_API_KEY` ولا أداة Notion (0 متغيّرات). لم تُنشأ/تُعدَّل أي صفحة؛ المحتوى
+  الجاهز للّصق في تقرير المهمة.
+
+## حالة Git
+- HEAD `11686190a2d47ec84e15ebf5af9d1a9bdaa47983` بلا تغيير؛ لا commit/push/PR/CI/deploy.
+- 18 ملفًا معدّلًا + ملفان جديدان (`bot/response_display.py`, `tests/test_response_display_invalidation.py`).

@@ -1331,6 +1331,19 @@ class Database:
                 conversation_id TEXT PRIMARY KEY,
                 not_before      TEXT NOT NULL
             );
+            -- OHB2-AUTO-AGENT-REPLY-INVALIDATION-ON-OWNER-INPUT-R2: أحدث عرض لرد الـ agent
+            -- في كل شات (رد نهائي + معرّفات رسائل تيليجرام بتاعته). `generation` بيزيد مع
+            -- كل مدخل مالك جديد ⇒ أي تسليم بجيل قديم بيتمنع/يتشال، والرسائل المسجّلة
+            -- بتتحذف. الجدول إضافي (`IF NOT EXISTS`) فالقواعد القديمة بتاخده تلقائيًا.
+            CREATE TABLE IF NOT EXISTS agent_response_display (
+                chat_id              INTEGER PRIMARY KEY,
+                conversation_id      TEXT,
+                generation           INTEGER NOT NULL DEFAULT 0,
+                message_ids          TEXT NOT NULL DEFAULT '[]',
+                last_input_update_id INTEGER,
+                last_delete_error    TEXT,
+                updated_at           TEXT NOT NULL
+            );
             -- OHB2-08-05: صندوق الإشعارات — سجل **دائم للأحداث المُكتشَفة** (مش للتسليمات
             -- الناجحة بس). الحدث بيتسجّل عند اكتشافه قبل أي إرسال؛ وحالة التسليم
             -- (`delivery_status`) بتتحدّث بشكل مستقل. بيتعمل هنا بـ IF NOT EXISTS
@@ -6432,7 +6445,6 @@ class Database:
         allowed_statuses,
         error: str | None = None,
         chat_id: int | None = None,
-        bump_attempts: bool = False,
     ) -> bool:
         """تحويل حالة طلب شات **ذرّي مشروط** (CAS) — نظير `set_outbox_status_if_in`.
 
@@ -6447,8 +6459,6 @@ class Database:
             return False
         placeholders = ", ".join("?" for _ in allowed)
         assignments = "status=?, error=?, updated_at=?"
-        if bump_attempts:
-            assignments += ", attempts=attempts+1"
         if chat_id is None:
             cur = self._conn.execute(
                 f"UPDATE creation_jobs SET {assignments} "
@@ -6477,6 +6487,59 @@ class Database:
             "UPDATE creation_jobs SET task_id=? "
             "WHERE id=? AND (task_id IS NULL OR task_id='')",
             (task_id, job_id),
+        )
+        changed = cur.rowcount == 1
+        self._conn.commit()
+        return changed
+
+    def retry_or_fail_creation_pre_post(
+        self, job_id: int, now: str, max_attempts: int, reason: str | None = None
+    ) -> str:
+        """إعادة محاولة ما قبل POST أو إنهاء الطلب عند استنفاد السقف — في جملة واحدة.
+
+        الأهلية والكتابة في نفس الجملة: `claimed` فقط، وبشرط غياب `task_id`
+        (`task_id` محفوظ معناه إن POST البدء حصل ⇒ استطلاع GET فقط، مايدخلش المسار ده).
+        بترجّع `"failed"` لو التحوّل النهائي حصل، `"pending"` لو الطلب رجع للمحاولة،
+        و`"skipped"` لو الصف مش مؤهّل (حالة أحدث/مملوك لحد تاني/عنده task_id).
+
+        مفيش حالة `pending` وسيطة عند بلوغ السقف: `CASE` بيحسب الحالة النهائية في نفس
+        الـUPDATE، فمستحيل حد يشوف الصف `pending` بعد ما السقف اتعدّى.
+        """
+        if max_attempts <= 0:
+            return "skipped"
+        exhausted = f"استنفد {max_attempts} محاولات"
+        if reason:
+            exhausted = f"{exhausted} ({reason})"
+        row = self._conn.execute(
+            "UPDATE creation_jobs SET "
+            "status=CASE WHEN attempts+1>=? THEN ? ELSE ? END, "
+            "error=CASE WHEN attempts+1>=? THEN ? ELSE ? END, "
+            "attempts=attempts+1, updated_at=? "
+            "WHERE id=? AND status=? AND (task_id IS NULL OR task_id='') "
+            "RETURNING status",
+            (
+                max_attempts, CREATION_FAILED, CREATION_PENDING,
+                max_attempts, exhausted, reason,
+                now, job_id, CREATION_CLAIMED,
+            ),
+        ).fetchone()
+        self._conn.commit()
+        if row is None:
+            return "skipped"
+        return "failed" if row["status"] == CREATION_FAILED else "pending"
+
+    def requeue_failed_creation_job(
+        self, job_id: int, now: str, reason: str | None = None
+    ) -> bool:
+        """CAS: طلب شات `failed` **بلا** `task_id` ⇒ `pending` مع تصفير المحاولات.
+
+        للمالك فقط (أمر `/outbox_requeue`). الشرط في نفس الجملة: `failed` وبلا `task_id`؛
+        أي صف عنده `task_id` (POST ممكن يكون حصل) مستحيل يرجع مؤهّل لإعادة POST.
+        """
+        cur = self._conn.execute(
+            "UPDATE creation_jobs SET status=?, attempts=0, error=?, updated_at=? "
+            "WHERE id=? AND status=? AND (task_id IS NULL OR task_id='')",
+            (CREATION_PENDING, reason, now, job_id, CREATION_FAILED),
         )
         changed = cur.rowcount == 1
         self._conn.commit()
@@ -7361,6 +7424,104 @@ class Database:
         except Exception:
             conn.rollback()
             raise
+
+    # ------------------------------------- agent response display (OHB2-R2)
+    def response_generation(self, chat_id: int) -> int:
+        """الجيل الحالي لعرض رد الـ agent في الشات (0 = مفيش أي عرض بعد)."""
+        row = self._conn.execute(
+            "SELECT generation FROM agent_response_display WHERE chat_id=?", (chat_id,)
+        ).fetchone()
+        return int(row["generation"]) if row else 0
+
+    def get_response_display(
+        self, chat_id: int
+    ) -> tuple[int, tuple[int, ...], str | None] | None:
+        """(الجيل، معرّفات رسائل العرض، آخر خطأ حذف) أو None لو مفيش سجل."""
+        row = self._conn.execute(
+            "SELECT generation, message_ids, last_delete_error "
+            "FROM agent_response_display WHERE chat_id=?",
+            (chat_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return (
+            int(row["generation"]),
+            _decode_telegram_message_ids(row["message_ids"]),
+            row["last_delete_error"],
+        )
+
+    def response_input_seen(self, chat_id: int, update_id: int | None) -> bool:
+        """هل آخر مدخل مالك مسجَّل هو نفس التحديث؟ (إعادة تسليم ⇒ مفيش إبطال جديد)."""
+        if not isinstance(update_id, int):
+            return False
+        row = self._conn.execute(
+            "SELECT last_input_update_id FROM agent_response_display WHERE chat_id=?",
+            (chat_id,),
+        ).fetchone()
+        return bool(row) and row["last_input_update_id"] == update_id
+
+    def begin_response_input(
+        self, chat_id: int, update_id: int | None, now: str
+    ) -> tuple[int, tuple[int, ...]]:
+        """جيل جديد لمدخل مالك جديد: يرجّع (الجيل الجديد، معرّفات الرسائل القديمة).
+
+        ذرّي (قراءة + زيادة + تفريغ في معاملة واحدة): مفيش حذف مزدوج، وأي تسليم قديم
+        بيسجّل جزءًا بعد كده هيلاقي الجيل اتغيّر ⇒ مايتسجّلش.
+        """
+        with self._conn:
+            row = self._conn.execute(
+                "SELECT generation, message_ids FROM agent_response_display WHERE chat_id=?",
+                (chat_id,),
+            ).fetchone()
+            generation = (int(row["generation"]) if row else 0) + 1
+            old_ids = _decode_telegram_message_ids(row["message_ids"]) if row else ()
+            self._conn.execute(
+                "INSERT INTO agent_response_display"
+                "(chat_id, generation, message_ids, last_input_update_id, updated_at) "
+                "VALUES(?,?, '[]', ?, ?) "
+                "ON CONFLICT(chat_id) DO UPDATE SET "
+                "generation=excluded.generation, message_ids='[]', "
+                "last_input_update_id=excluded.last_input_update_id, "
+                "updated_at=excluded.updated_at",
+                (chat_id, generation, update_id, now),
+            )
+        return generation, old_ids
+
+    def record_response_message(
+        self, chat_id: int, generation: int, message_id: int, now: str
+    ) -> bool:
+        """يسجّل رسالة من عرض الرد **لو** الجيل لسه الحالي. `False` ⇒ الجزء قديم.
+
+        أول عرض في شات مالهوش صف ⇒ الجيل الحالي = 0، والصف بيتعمل هنا.
+        """
+        with self._conn:
+            row = self._conn.execute(
+                "SELECT generation, message_ids FROM agent_response_display WHERE chat_id=?",
+                (chat_id,),
+            ).fetchone()
+            current = int(row["generation"]) if row else 0
+            if current != generation:
+                return False
+            ids = list(_decode_telegram_message_ids(row["message_ids"])) if row else []
+            if message_id not in ids:
+                ids.append(message_id)
+            self._conn.execute(
+                "INSERT INTO agent_response_display(chat_id, generation, message_ids, updated_at) "
+                "VALUES(?,?,?,?) "
+                "ON CONFLICT(chat_id) DO UPDATE SET "
+                "message_ids=excluded.message_ids, updated_at=excluded.updated_at",
+                (chat_id, current, _encode_telegram_message_ids(tuple(ids)), now),
+            )
+        return True
+
+    def note_response_delete_error(self, chat_id: int, note: str, now: str) -> None:
+        """يسجّل فشل حذف (بلا ادّعاء نجاح). ملاحظة قصيرة، بلا أي محتوى حسّاس."""
+        with self._conn:
+            self._conn.execute(
+                "UPDATE agent_response_display SET last_delete_error=?, updated_at=? "
+                "WHERE chat_id=?",
+                (str(note)[:200], now, chat_id),
+            )
 
     # --------------------------------------------- notifier durable pending (OHB2-08-01)
     def set_notifier_pending(

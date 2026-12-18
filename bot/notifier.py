@@ -34,6 +34,7 @@ from .db import (
 from .errors import ApiError
 from .messages import SANDBOX_ERROR, get_status, is_terminal
 from .sender import send_long
+from . import response_display
 
 log = logging.getLogger(__name__)
 
@@ -59,17 +60,25 @@ STATUS_MESSAGES = {
 }
 _DEFAULT_MESSAGE = "⚠️ تغيّرت حالة المحادثة."
 _FINAL_REPLY_LABEL = "\n\nرد الـ agent:\n"
+# OHB2-AUTO-AGENT-FINAL-RESPONSE: `finished` بدون رد متاح مش نجاح كامل. لازم نقول
+# للمالك صريح إن الرد مش متاح بدل ما نبعته كأنه إشعار اكتمال عادي.
+_NO_FINAL_REPLY_NOTICE = (
+    "\n\n⚠️ مفيش رد نهائي متاح من الـ agent (تعذّر استرجاعه من OpenHands)."
+)
 
 
-def _append_final_reply(message: str, reply: str | None) -> str:
-    """Append the final agent response to the notification text.
+def _compose_message(message: str, status: str | None, reply: str | None) -> str:
+    """يبني نص التسليم: الحالة + الرد النهائي (أو تنبيه صريح بغيابه).
 
-    The response is intentionally not stored in ``notification_inbox`` because that
-    table has a small display cap; it is fetched when the durable event is delivered.
+    الرد نفسه **مش** بيتخزّن في `notification_inbox` (الجدول ده سقفه صغير)؛ بيتقرأ
+    وقت التسليم عشان يفضل مربوطًا بالـ SHA/الحالة اللحظية. غياب الرد عند `finished`
+    بيتقال صريح — مفيش رد وهمي ومفيش ادّعاء نجاح كامل.
     """
-    if not reply:
-        return message
-    return f"{message}{_FINAL_REPLY_LABEL}{reply}"
+    if reply:
+        return f"{message}{_FINAL_REPLY_LABEL}{reply}"
+    if status == "finished":
+        return f"{message}{_NO_FINAL_REPLY_NOTICE}"
+    return message
 
 
 def _retry_after_seconds(exc: RetryAfter) -> float:
@@ -394,16 +403,44 @@ class Notifier:
         ``finished`` is the authoritative completion status. Other terminal states
         (error/stuck/waiting_for_confirmation) still get their status notification,
         but must not be treated as a completed final response.
+
+        The getter is ``get_final_reply``: it only accepts an agent reply that is
+        newer than the last user message, so a previous turn's reply or an
+        intermediate message is never delivered as the final answer.
         """
         if status != "finished":
             return None
-        getter = getattr(self._client, "get_last_reply", None)
+        getter = getattr(self._client, "get_final_reply", None)
         if not callable(getter):
             return None
         reply = await getter(conversation_id)
         if not isinstance(reply, str) or not reply.strip():
+            log.info(
+                "الشات %s: اكتمل بدون رد نهائي متاح (هيتقال صريح في الإشعار)",
+                conversation_id,
+            )
             return None
         return reply
+
+    async def _deliver_display(self, chat_id: int, message: str, status: str | None) -> None:
+        """يبعت الإشعار؛ ولو ده عرض اكتمال بيتتبّع كعنصر مؤقت (OHB2-R2).
+
+        العرض بيتسجّل بجيل الشات الحالي. لو الجيل اتغيّر أثناء الإرسال (مدخل مالك
+        جديد) بنوقف باقي الأجزاء وبنشيل اللي اتبعت. الحالات غير `finished` مش عرض
+        رد ⇒ مش بتتتبّع، فمش بتتحذف مع المدخل الجديد (إشعارات حالة مستقلة).
+        """
+        if status != "finished":
+            await send_long(chat_id, message, self._bot)
+            return
+        generation = self._db.response_generation(chat_id)
+        now = self._clock().isoformat()
+
+        async def on_part(message_id: int) -> bool:
+            return await response_display.track_response_part(
+                self._db, self._bot, chat_id, generation, message_id, now
+            )
+
+        await send_long(chat_id, message, self._bot, on_part=on_part)
 
     async def _deliver_pending_event(self, item) -> None:
         """يبعت حدثًا معلّقًا (استرجاع) ويحدّث حالته. الحدث **بيفضل موجود** دايمًا.
@@ -424,7 +461,11 @@ class Notifier:
             final_reply = await self._final_reply(
                 item.conversation_id, item.transition_status
             )
-            await send_long(dest, _append_final_reply(item.message, final_reply), self._bot)
+            await self._deliver_display(
+                dest,
+                _compose_message(item.message, item.transition_status, final_reply),
+                item.transition_status,
+            )
         except RetryAfter as exc:
             self._db.set_inbox_retry_deadline(
                 item.id, self._deadline_iso(_retry_after_seconds(exc))
@@ -599,10 +640,10 @@ class Notifier:
 
         try:
             final_reply = await self._final_reply(cid, status)
-            message = _append_final_reply(
-                format_notification(conv, status, self._base_url), final_reply
+            message = _compose_message(
+                format_notification(conv, status, self._base_url), status, final_reply
             )
-            await send_long(self._chat_id, message, self._bot)
+            await self._deliver_display(self._chat_id, message, status)
         except RetryAfter as exc:
             # OHB2-08-02R: تليجرام طلب انتظار (429). **مش** فشل دائم: ما نزوّدش عدّاد
             # المحاولات، وما نعلّمش الحالة. نسجّل موعد إعادة محاولة **دائم** (UTC) للمحادثة

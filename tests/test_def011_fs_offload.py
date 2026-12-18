@@ -447,7 +447,7 @@ def test_T12_schema_table_count_unchanged():
     import re
 
     tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS ([a-z_]+)", src))
-    assert len(tables) == 28, f"عدد الجداول اتغيّر: {sorted(tables)}"
+    assert len(tables) == 29  # +agent_response_display (OHB2-R2), f"عدد الجداول اتغيّر: {sorted(tables)}"
     assert "callback_refs" in tables  # OHB2-DEF-010 / O-5
     assert {"auto_reviews", "auto_review_provider_snapshots", "auto_review_memberships", "auto_review_stages", "auto_review_leases"} <= tables
     assert "update_resolutions" in tables

@@ -50,7 +50,7 @@ class FakeClient:
         self.search_calls += 1
         return {"items": self.items, "next_page_id": None}
 
-    async def get_last_reply(self, conversation_id):
+    async def get_final_reply(self, conversation_id):
         self.reply_calls.append(conversation_id)
         if self.fail_times:
             self.fail_times -= 1
@@ -182,7 +182,7 @@ def test_reply_fetch_failure_does_not_false_confirm(tmp_path):
     db.close()
 
 
-def test_empty_final_response_sends_status_without_false_reply(tmp_path):
+def test_empty_final_response_is_stated_explicitly(tmp_path):
     client = FakeClient([_conv("c1", "finished")], {"c1": None})
     bot = FakeBot()
     notifier, db = _notifier(tmp_path, client, bot)
@@ -190,7 +190,10 @@ def test_empty_final_response_sends_status_without_false_reply(tmp_path):
     asyncio.run(notifier.tick())
 
     assert len(bot.sent) == 1
-    assert "رد الـ agent:" not in _texts(bot)[0]
+    text = _texts(bot)[0]
+    assert "رد الـ agent:" not in text
+    # الغياب لازم يتقال صريح — مفيش ادّعاء اكتمال كامل برد مفقود.
+    assert "مفيش رد نهائي متاح" in text
     assert db.get_notification_state("c1").notified_status == "finished"
     db.close()
 
@@ -240,4 +243,98 @@ def test_show_all_callback_remains_available_as_fallback(tmp_path):
 
     assert ctx.bot.messages
     assert "رد كامل" in html.unescape(ctx.bot.messages[0][0])
+    db.close()
+
+
+def test_restart_with_pending_delivery_sends_final_response_once(tmp_path):
+    # فشل إرسال ⇒ الحدث يفضل `pending` في القاعدة. إعادة تشغيل = Notifier جديد على نفس
+    # القاعدة: لازم يسلّم الرد النهائي مرة واحدة بالظبط (مفيش فقد ولا ازدواج).
+    client = FakeClient([_conv("c1", "finished")], {"c1": "رد بعد إعادة التشغيل"})
+    bot = FakeBot(fail_times=1)
+    notifier, db = _notifier(tmp_path, client, bot)
+    asyncio.run(notifier.tick())
+    assert db.list_inbox()[0].delivery_status == "pending"
+
+    restarted_client = FakeClient([_conv("c1", "finished")], {"c1": "رد بعد إعادة التشغيل"})
+    restarted_bot = FakeBot()
+    restarted = Notifier(restarted_client, db, restarted_bot, chat_id=1, base_url="https://app.test")
+    asyncio.run(restarted.tick())
+
+    texts = _texts(restarted_bot)
+    assert len(texts) == 1
+    assert "رد بعد إعادة التشغيل" in texts[0]
+    assert db.list_inbox()[0].delivery_status == "delivered"
+
+    # دورة إضافية بعد التسليم ⇒ مفيش إعادة إرسال.
+    asyncio.run(restarted.tick())
+    assert len(_texts(restarted_bot)) == 1
+    db.close()
+
+
+def test_notifications_disabled_skips_final_response(tmp_path):
+    client = FakeClient([_conv("c1", "finished")], {"c1": "مايتقالش"})
+    bot = FakeBot()
+    notifier, db = _notifier(tmp_path, client, bot)
+    db.set_notifications_enabled(False)
+
+    asyncio.run(notifier.tick())
+
+    assert bot.sent == []
+    assert client.reply_calls == []  # مفيش جلب رد أصلًا
+    assert db.list_inbox() == []
+    assert db.get_notification_state("c1").notified_status == "finished"
+    db.close()
+
+
+def test_final_response_html_is_escaped_in_delivery(tmp_path):
+    client = FakeClient([_conv("c1", "finished")], {"c1": "<b>bold</b> & <script>x</script>"})
+    bot = FakeBot()
+    notifier, db = _notifier(tmp_path, client, bot)
+
+    asyncio.run(notifier.tick())
+
+    raw = bot.sent[0][0]
+    assert "&lt;b&gt;" in raw
+    assert "<b>" not in raw
+    assert "&amp;" in raw
+    db.close()
+
+
+def test_reply_fetch_error_logs_no_secret(tmp_path, caplog):
+    from bot import errors
+
+    secret = "super-secret-token-value"
+    errors.register_secrets(secret)
+
+    class SecretFailingClient(FakeClient):
+        async def get_final_reply(self, conversation_id):
+            raise RuntimeError(f"auth failed for {secret}")
+
+    client = SecretFailingClient([_conv("c1", "finished")], {"c1": "x"})
+    bot = FakeBot()
+    notifier, db = _notifier(tmp_path, client, bot)
+
+    try:
+        with caplog.at_level("DEBUG"):
+            asyncio.run(notifier.tick())
+    finally:
+        errors.clear_secrets()
+
+    assert bot.sent == []  # مفيش إرسال ولا ادّعاء نجاح
+    assert secret not in caplog.text
+    assert db.list_inbox()[0].delivery_status == "pending"
+    db.close()
+
+
+def test_stale_reply_is_not_delivered_as_final(tmp_path):
+    # العميل بيرجّع None لأن أحدث رد أقدم من آخر برومت (دور سابق/وسيط).
+    client = FakeClient([_conv("c1", "finished")], {"c1": None})
+    bot = FakeBot()
+    notifier, db = _notifier(tmp_path, client, bot)
+
+    asyncio.run(notifier.tick())
+
+    text = _texts(bot)[0]
+    assert "رد الـ agent:" not in text
+    assert "مفيش رد نهائي متاح" in text
     db.close()
