@@ -5,10 +5,22 @@ and asserts the job never becomes a duplicate-POST or permanently stuck row.
 """
 import asyncio
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+import pytest
+from telegram.error import TelegramError
+
+import bot.outbox as outbox_module
 from bot.db import Database
-from bot.outbox import CreationWorker, creation_recover, now_iso
+from bot.outbox import (
+    CREATION_CLAIM_STALE_SECONDS,
+    CREATION_STARTING_STALE_SECONDS,
+    CreationWorker,
+    _creation_job_is_stale,
+    creation_recover,
+    now_iso,
+)
 
 
 class Bot:
@@ -133,7 +145,7 @@ def test_set_starting_db_failure_after_post_is_unknown_and_never_reposted(
 
     job = db.get_creation_job(jid)
     assert job.status == "unknown"
-    assert job.task_id is None
+    assert job.task_id == "task-1"  # remote task_id preserved as evidence
     assert client.start_calls == 1
     assert calls["n"] == 1
     assert bot.sent  # explicit uncertainty notice
@@ -290,3 +302,362 @@ def test_fresh_claimed_job_is_not_stolen_by_idle_recovery(tmp_path):
 
     assert db.get_creation_job(jid).status == "claimed"
     assert client.start_calls == 0
+
+
+# ---------------------------------------------------------------- F01-REV-01
+def test_repeated_pre_post_db_failures_increment_attempts_and_backoff(tmp_path, monkeypatch):
+    """Each pre-POST DB failure counts as one attempt and drives bounded backoff."""
+    db = make_db(tmp_path)
+    jid = add_job(db)
+    client = CreationClient()
+    worker = make_worker(db, client)
+
+    def always_locked(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(db, "claim_creation_starting", always_locked)
+    for attempt in range(1, 4):
+        asyncio.run(worker._tick())
+        job = db.get_creation_job(jid)
+        assert job.status == "pending"
+        assert job.attempts == attempt
+        assert worker._consecutive_failures == attempt
+        assert client.start_calls == 0
+
+    assert worker._next_delay() <= worker._max_idle
+
+
+# ---------------------------------------------------------------- F01-REV-02
+class FailingBot(Bot):
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    async def send_message(self, chat_id=None, text=None, **kwargs):
+        self.calls += 1
+        raise TelegramError("telegram down")
+
+
+def _make_stale_starting_without_task(db, monkeypatch, *, deleted=False):
+    jid = add_job(db)
+    db.set_creation_starting(jid, "t")
+    db._conn.execute(
+        "UPDATE creation_jobs SET updated_at=? WHERE id=?",
+        ("2000-01-01T00:00:00+00:00", jid),
+    )
+    db._conn.commit()
+    if deleted:
+        monkeypatch.setattr(db, "is_deleted", lambda _cid: True)
+    return jid
+
+
+def test_runtime_stale_unknown_notifies_once_and_retry_does_not_duplicate(tmp_path, monkeypatch):
+    db = make_db(tmp_path)
+    jid = _make_stale_starting_without_task(db, monkeypatch)
+    bot = Bot()
+    client = CreationClient()
+    worker = make_worker(db, client, bot)
+
+    asyncio.run(worker._tick())
+
+    assert db.get_creation_job(jid).status == "unknown"
+    assert client.start_calls == 0
+    assert len(bot.sent) == 1  # owner notified on runtime recovery
+
+    asyncio.run(worker._tick())
+    assert len(bot.sent) == 1  # retry/recovery does not duplicate notice
+
+
+def test_runtime_stale_unknown_notification_failure_does_not_stick_or_repeat(tmp_path, monkeypatch):
+    db = make_db(tmp_path)
+    jid = _make_stale_starting_without_task(db, monkeypatch)
+    bot = FailingBot()
+    worker = make_worker(db, CreationClient(), bot)
+
+    asyncio.run(worker._tick())  # must not raise on Telegram failure
+    assert db.get_creation_job(jid).status == "unknown"
+    assert bot.calls == 1
+
+    asyncio.run(worker._tick())
+    assert bot.calls == 1  # no retry loop on a terminal unknown row
+
+
+def test_runtime_stale_unknown_notification_suppressed_for_deleted(tmp_path, monkeypatch):
+    db = make_db(tmp_path)
+    jid = _make_stale_starting_without_task(db, monkeypatch, deleted=True)
+    bot = Bot()
+    worker = make_worker(db, CreationClient(), bot)
+
+    asyncio.run(worker._tick())
+
+    assert db.get_creation_job(jid).status == "unknown"
+    assert bot.sent == []  # deletion witness suppresses notification
+
+
+def test_runtime_stale_claimed_does_not_overwrite_concurrent_discard(tmp_path, monkeypatch):
+    db = make_db(tmp_path)
+    jid = add_job(db)
+    db.claim_creation_job("t")
+    db._conn.execute(
+        "UPDATE creation_jobs SET updated_at=? WHERE id=?",
+        ("2000-01-01T00:00:00+00:00", jid),
+    )
+    db._conn.commit()
+    original_list = db.list_creation_jobs_by_status
+    raced = {"done": False}
+
+    def list_then_discard(status):
+        rows = original_list(status)
+        if status == "claimed" and not raced["done"]:
+            raced["done"] = True
+            db.discard_creation_job(jid, "t", "cancelled")
+        return rows
+
+    monkeypatch.setattr(db, "list_creation_jobs_by_status", list_then_discard)
+    client = CreationClient()
+    bot = Bot()
+    worker = make_worker(db, client, bot)
+    asyncio.run(worker._tick())
+
+    assert db.get_creation_job(jid).status == "discarded"  # newer cancel wins
+    assert client.start_calls == 0
+    assert bot.sent == []
+
+
+# ---------------------------------------------------------------- F01-REV-04
+def test_startup_recovery_cas_does_not_overwrite_concurrent_discard(tmp_path, monkeypatch):
+    """Regression for the reported discarded -> pending startup overwrite."""
+    db = make_db(tmp_path)
+    jid = add_job(db)
+    db.claim_creation_job("t")
+    original_list = db.list_creation_jobs_by_status
+    raced = {"done": False}
+
+    def list_then_discard(status):
+        rows = original_list(status)
+        if status == "claimed" and not raced["done"]:
+            raced["done"] = True
+            db.set_creation_status(jid, "discarded", "t", "user discarded")
+        return rows
+
+    monkeypatch.setattr(db, "list_creation_jobs_by_status", list_then_discard)
+    bot = Bot()
+    asyncio.run(creation_recover(app_for(db, bot)))
+
+    assert db.get_creation_job(jid).status == "discarded"
+    assert bot.sent == []
+
+
+# ---------------------------------------------------------------- F01-REV-05
+@pytest.mark.parametrize(
+    "bad_ts", ["not-a-date", "2999-01-01T00:00:00+00:00"]
+)
+def test_corrupt_or_future_timestamp_starting_without_task_id_is_unknown_never_post(
+    tmp_path, bad_ts
+):
+    db = make_db(tmp_path)
+    jid = add_job(db)
+    db.set_creation_starting(jid, "t")
+    db._conn.execute(
+        "UPDATE creation_jobs SET updated_at=? WHERE id=?", (bad_ts, jid)
+    )
+    db._conn.commit()
+    client = CreationClient()
+    bot = Bot()
+    worker = make_worker(db, client, bot)
+
+    asyncio.run(worker._tick())
+
+    assert db.get_creation_job(jid).status == "unknown"
+    assert client.start_calls == 0  # never POST-eligible from corrupt timestamp
+    assert bot.sent  # manual reconciliation notice
+
+
+def test_corrupt_or_future_timestamp_starting_with_task_id_polls_only(tmp_path):
+    for index, bad_ts in enumerate(("not-a-date", "2999-01-01T00:00:00+00:00")):
+        case_dir = tmp_path / f"case-{index}"
+        case_dir.mkdir()
+        db = make_db(case_dir)
+        jid = add_job(db)
+        db.set_creation_starting(jid, "t", task_id="task-1")
+        db._conn.execute(
+            "UPDATE creation_jobs SET updated_at=? WHERE id=?", (bad_ts, jid)
+        )
+        db._conn.commit()
+        client = CreationClient(conv="conv-7")
+        worker = make_worker(db, client)
+
+        asyncio.run(worker._tick())
+
+        job = db.get_creation_job(jid)
+        assert job.status == "done"
+        assert job.conversation_id == "conv-7"
+        assert client.start_calls == 0  # persisted task_id means GET only
+        assert client.poll_calls == 1
+
+
+def test_corrupt_timestamp_claimed_job_is_recovered_pre_post_only(tmp_path):
+    db = make_db(tmp_path)
+    jid = add_job(db)
+    db.claim_creation_job("t")
+    db._conn.execute(
+        "UPDATE creation_jobs SET updated_at=? WHERE id=?", ("bad", jid)
+    )
+    db._conn.commit()
+    client = CreationClient()
+    worker = make_worker(db, client)
+
+    asyncio.run(worker._tick())
+
+    job = db.get_creation_job(jid)
+    assert job.status == "done"
+    assert job.attempts == 1  # recovery counted as a retry attempt
+    assert client.start_calls == 1
+
+
+def test_stale_helper_normal_fresh_and_missing_timestamps():
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+    cutoff = now - timedelta(seconds=CREATION_CLAIM_STALE_SECONDS)
+    fresh = SimpleNamespace(updated_at=(now - timedelta(seconds=1)).isoformat())
+    old = SimpleNamespace(updated_at=(now - timedelta(seconds=31)).isoformat())
+    future = SimpleNamespace(updated_at=(now + timedelta(seconds=10)).isoformat())
+    invalid = SimpleNamespace(updated_at="not-a-date")
+    missing = SimpleNamespace(updated_at=None)
+    assert _creation_job_is_stale(fresh, cutoff, now) is False
+    assert _creation_job_is_stale(old, cutoff, now) is True
+    assert _creation_job_is_stale(future, cutoff, now) is True
+    assert _creation_job_is_stale(invalid, cutoff, now) is True
+    assert _creation_job_is_stale(missing, cutoff, now) is True
+    assert CREATION_STARTING_STALE_SECONDS > 180.0
+
+
+# ---------------------------------------------------------------- F01-REV-06
+def test_successful_completion_clears_previous_error_after_db_failure(tmp_path, monkeypatch):
+    db = make_db(tmp_path)
+    jid = add_job(db)
+    client = CreationClient()
+    worker = make_worker(db, client)
+    flaky, _ = _fail_once(
+        db.complete_creation_done, sqlite3.OperationalError("database is locked")
+    )
+    monkeypatch.setattr(db, "complete_creation_done", flaky)
+
+    asyncio.run(worker._tick())
+    assert db.get_creation_job(jid).status == "pending"
+    assert db.get_creation_job(jid).error
+
+    asyncio.run(worker._tick())
+    job = db.get_creation_job(jid)
+    assert job.status == "done"
+    assert job.error is None  # no misleading stale error on successful completion
+    assert client.start_calls == 1
+
+
+# ---------------------------------------------------------------- F01-REV-07
+def test_stale_recovery_runs_while_pending_queue_is_non_empty(tmp_path):
+    db = make_db(tmp_path)
+    stale = add_job(db)
+    db.set_creation_starting(stale, "t")
+    db._conn.execute(
+        "UPDATE creation_jobs SET updated_at=? WHERE id=?",
+        ("2000-01-01T00:00:00+00:00", stale),
+    )
+    db._conn.commit()
+    pending = add_job(db)
+    client = CreationClient()
+    bot = Bot()
+    worker = make_worker(db, client, bot)
+
+    asyncio.run(worker._tick())
+
+    assert db.get_creation_job(stale).status == "unknown"
+    assert db.get_creation_job(pending).status == "done"
+    assert client.start_calls == 1  # only the pending job POSTed; stale row never
+    assert sum("مش قادرين نتأكد" in text for text in bot.sent) == 1
+    assert sum("بدأ الشات" in text for text in bot.sent) == 1
+
+
+def test_stale_recovery_repeats_per_interval_with_continuous_pending(tmp_path, monkeypatch):
+    monkeypatch.setattr(outbox_module, "CREATION_STALE_SCAN_INTERVAL_SECONDS", 0.0)
+    db = make_db(tmp_path)
+    stale_ids = []
+    for index in range(2):
+        stale = add_job(db)
+        db.set_creation_starting(stale, "t")
+        db._conn.execute(
+            "UPDATE creation_jobs SET updated_at=? WHERE id=?",
+            ("2000-01-01T00:00:00+00:00", stale),
+        )
+        db._conn.commit()
+        stale_ids.append(stale)
+        add_job(db)  # keep at least one pending job in the queue
+    client = CreationClient()
+    bot = Bot()
+    worker = make_worker(db, client, bot)
+
+    asyncio.run(worker._tick())
+    asyncio.run(worker._tick())
+
+    for stale in stale_ids:
+        assert db.get_creation_job(stale).status == "unknown"
+    assert client.start_calls == 2  # only the two pending jobs POSTed
+    assert sum("مش قادرين نتأكد" in text for text in bot.sent) == 2
+
+
+# ---------------------------------------------------------------- F01-REV-08
+def test_conditional_post_post_write_does_not_overwrite_newer_state(tmp_path):
+    db = make_db(tmp_path)
+    jid = add_job(db)
+
+    class RacingClient(CreationClient):
+        async def start_conversation(self, text, repo, branch=None):
+            db.set_creation_status(jid, "unknown", "t", "concurrent stale recovery")
+            return await super().start_conversation(text, repo, branch)
+
+    client = RacingClient()
+    worker = make_worker(db, client)
+    asyncio.run(worker._tick())
+
+    job = db.get_creation_job(jid)
+    assert job.status == "unknown"  # newer state preserved
+    assert job.task_id == "task-1"  # remote evidence preserved
+    assert client.start_calls == 1
+
+    asyncio.run(worker._tick())
+    assert client.start_calls == 1  # never a second POST
+
+
+def test_conditional_post_post_write_preserves_terminal_discarded_state(tmp_path):
+    db = make_db(tmp_path)
+    jid = add_job(db)
+
+    class RacingClient(CreationClient):
+        async def start_conversation(self, text, repo, branch=None):
+            db.set_creation_status(jid, "discarded", "t", "concurrent terminal")
+            return await super().start_conversation(text, repo, branch)
+
+    client = RacingClient()
+    worker = make_worker(db, client)
+    asyncio.run(worker._tick())
+
+    job = db.get_creation_job(jid)
+    assert job.status == "discarded"
+    assert job.task_id == "task-1"
+    assert client.start_calls == 1
+
+
+def test_set_creation_starting_conditional_only_updates_matching_status(tmp_path):
+    db = make_db(tmp_path)
+    jid = add_job(db)
+    db.set_creation_status(jid, "unknown", "t", "terminal")
+    assert db.set_creation_starting(
+        jid, "t2", task_id="task-9", allowed_statuses={"starting"}
+    ) is False
+    job = db.get_creation_job(jid)
+    assert job.status == "unknown"
+    assert job.task_id is None
+
+    assert db.record_creation_task_id(jid, "task-9") is True
+    job = db.get_creation_job(jid)
+    assert job.status == "unknown"
+    assert job.task_id == "task-9"

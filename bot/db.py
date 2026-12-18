@@ -6432,6 +6432,7 @@ class Database:
         allowed_statuses,
         error: str | None = None,
         chat_id: int | None = None,
+        bump_attempts: bool = False,
     ) -> bool:
         """تحويل حالة طلب شات **ذرّي مشروط** (CAS) — نظير `set_outbox_status_if_in`.
 
@@ -6445,15 +6446,18 @@ class Database:
         if not allowed:
             return False
         placeholders = ", ".join("?" for _ in allowed)
+        assignments = "status=?, error=?, updated_at=?"
+        if bump_attempts:
+            assignments += ", attempts=attempts+1"
         if chat_id is None:
             cur = self._conn.execute(
-                f"UPDATE creation_jobs SET status=?, error=?, updated_at=? "
+                f"UPDATE creation_jobs SET {assignments} "
                 f"WHERE id=? AND status IN ({placeholders})",
                 (new_status, error, now, job_id, *allowed),
             )
         else:
             cur = self._conn.execute(
-                f"UPDATE creation_jobs SET status=?, error=?, updated_at=? "
+                f"UPDATE creation_jobs SET {assignments} "
                 f"WHERE id=? AND chat_id=? AND status IN ({placeholders})",
                 (new_status, error, now, job_id, int(chat_id), *allowed),
             )
@@ -6461,25 +6465,69 @@ class Database:
         self._conn.commit()
         return changed
 
+    def record_creation_task_id(self, job_id: int, task_id: str) -> bool:
+        """Preserve a remote task_id without changing the current row status.
+
+        Used after a conditional post-POST write loses a race with a newer terminal
+        or uncertain state. The task ID remains available as reconciliation evidence.
+        """
+        if not task_id:
+            return False
+        cur = self._conn.execute(
+            "UPDATE creation_jobs SET task_id=? "
+            "WHERE id=? AND (task_id IS NULL OR task_id='')",
+            (task_id, job_id),
+        )
+        changed = cur.rowcount == 1
+        self._conn.commit()
+        return changed
+
     def set_creation_starting(
-        self, job_id: int, now: str, task_id: str | None = None
-    ) -> None:
+        self,
+        job_id: int,
+        now: str,
+        task_id: str | None = None,
+        allowed_statuses=None,
+    ) -> bool:
         """يسجّل 'starting' فوراً قبل POST البدء. الـ task_id يتسجّل بس لو الـ API رجّعه.
 
         (setter منخفض المستوى — بيسجّل الحالة بغضّ النظر عن الحالة الحالية. الحماية
-        الذرّية لحدّ الإلغاء بتحصل في `claim_creation_starting` اللي الـ worker بيستخدمه.)
+        الذرّية لحدّ الإلغاء بتحصل في `claim_creation_starting` اللي الـ worker بيستخدمه.
+        لو `allowed_statuses` اتحدّدت، التنفيذ بيتحوّل لـ CAS ذرّي ويرجّع هل التغيير حصل.)
         """
+        if allowed_statuses is not None:
+            allowed = tuple(allowed_statuses)
+            if not allowed:
+                return False
+            placeholders = ", ".join("?" for _ in allowed)
+            if task_id:
+                cur = self._conn.execute(
+                    "UPDATE creation_jobs SET status=?, task_id=?, updated_at=? "
+                    f"WHERE id=? AND status IN ({placeholders})",
+                    (CREATION_STARTING, task_id, now, job_id, *allowed),
+                )
+            else:
+                cur = self._conn.execute(
+                    "UPDATE creation_jobs SET status=?, updated_at=? "
+                    f"WHERE id=? AND status IN ({placeholders})",
+                    (CREATION_STARTING, now, job_id, *allowed),
+                )
+            changed = cur.rowcount == 1
+            self._conn.commit()
+            return changed
         if task_id:
-            self._conn.execute(
+            cur = self._conn.execute(
                 "UPDATE creation_jobs SET status=?, task_id=?, updated_at=? WHERE id=?",
                 (CREATION_STARTING, task_id, now, job_id),
             )
         else:
-            self._conn.execute(
+            cur = self._conn.execute(
                 "UPDATE creation_jobs SET status=?, updated_at=? WHERE id=?",
                 (CREATION_STARTING, now, job_id),
             )
+        changed = cur.rowcount == 1
         self._conn.commit()
+        return changed
 
     def claim_creation_starting(
         self, job_id: int, now: str, task_id: str | None = None
@@ -6760,7 +6808,7 @@ class Database:
         conn.execute("BEGIN IMMEDIATE")
         try:
             cur = conn.execute(
-                "UPDATE creation_jobs SET status=?, conversation_id=?, updated_at=? "
+                "UPDATE creation_jobs SET status=?, conversation_id=?, error=NULL, updated_at=? "
                 "WHERE id=? AND status IN (?, ?)",
                 (CREATION_DONE, conversation_id, now, job_id, CREATION_CLAIMED, CREATION_STARTING),
             )

@@ -7875,3 +7875,34 @@ DIFFCHECK:0
 ### Git state
 - Branch `main`; HEAD `d2c9972e7e4cd0e3c7364265a2689b0b67947137`.
 - تغييرات محلية غير ملتزمة: `bot/outbox.py` + `tests/test_creation_sqlite_failure_recovery.py` + هذا السجل.
+
+## OHB2-F01-FREEBUF-FINDINGS-REMEDIATION (2026-12-18) — PARTIAL (محلي، غير ملتزَم)
+
+### Goal
+معالجة ملاحظات المراجعة المستقلة FreeBuf على F-01 مع الحفاظ على ضمانات منع تكرار POST.
+
+### Acceptance criteria
+1. عدّاد `attempts` يعكس محاولات إعادة ما قبل POST، ولا توجد إعادة محاولة نهائية بلا سقف معتمد من المالك.
+2. إشعار المالك عند تحويل stale runtime إلى `unknown` مع احترام الحذف ومنع التكرار.
+3. استرجاع بدء التشغيل يستخدم CAS ولا يطمس حالة أحدث.
+4. الطوابع الزمنية التالفة/المستقبلية لا تجعل الطلب مؤهّلًا لـ POST؛ الغامض يبقى `unknown`.
+5. إكمال ناجح يمسح الخطأ القديم.
+6. فحص stale يعمل دوريًا حتى مع وجود طوابير pending مستمرة.
+7. نتيجة POST المتأخرة لا تطمس حالة أحدث، مع حفظ `task_id` كدليل.
+
+### Implementation
+- `bot/db.py`: `bump_attempts` في `set_creation_status_if_in`، `record_creation_task_id`، CAS اختياري في `set_creation_starting`، ومسح `error` عند `complete_creation_done`.
+- `bot/outbox.py`: عدّاد attempts عند فشل ما قبل POST/استرجاع claimed؛ إشعار stale unknown عبر `_after_claim` مع كتم الحذف؛ CAS في `creation_recover`؛ سياسة timestamps تالفة/مستقبلية؛ فحص stale دوري (`CREATION_STALE_SCAN_INTERVAL_SECONDS=30`)؛ CAS بعد POST مع حفظ `task_id`.
+- `tests/test_creation_sqlite_failure_recovery.py`: اختبارات انحدار لكل الملاحظات.
+
+### Verification (actual)
+- Focused: `pytest -q tests/test_creation_sqlite_failure_recovery.py tests/test_creation.py tests/test_wp05_worker_correctness.py tests/test_outbox_concurrency_28c.py tests/test_resurrection_fix.py tests/test_db.py` → 144 passed in 26.12s.
+- Full suite and static checks recorded in the task final report.
+
+### Remaining owner decision
+- سياسة سقف محاولات الإنشاء (إن وجدت) تحتاج قرار مالك. لم يُضف سقف جديد. الافتراضي المقترح `MAX_CREATION_ATTEMPTS=5` منسجمًا مع `MAX_OUTBOX_ATTEMPTS` مع تحويل الطلب إلى `failed`/`unknown` وفقًا لآخر نتيجة مؤكدة؛ الأثر: منع إعادة المحاولة اللانهائية لكن قد يحتاج تدخّلًا يدويًا بعد الفشل.
+
+### Git state
+- Branch: `freebuff/8045f587dfaebfed72f2459c`
+- Baseline HEAD: `c43141845c6dcdc49761bb7b83a0772f584f12c3`
+- Changes are uncommitted local edits only.
