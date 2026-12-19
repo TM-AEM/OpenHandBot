@@ -12,6 +12,7 @@ coverage.json
 __pycache__/
 *.pyc
 *.sqlite3
+*.writer.lock
 .pytest_cache/
 .agents_tmp/
 .openhands/

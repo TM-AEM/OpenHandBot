@@ -30,6 +30,7 @@ from telegram.ext import ApplicationHandlerStop, ContextTypes
 
 from . import agent_files
 from . import callback_refs
+from . import control_message
 from . import keyboards as kb
 from . import outbox
 from . import deletion
@@ -82,6 +83,9 @@ LIST_TTL = 45.0
 # OHB2-DEF-010/WP-2A: stale-menu and denial copy for consumed callback references.
 _STATUS_REF_EXPIRED = "الزر ده قديم. ابعت /start وافتح الشات من جديد."
 _STATUS_REF_DENIED = "مش مسموح."
+_LONG_CONTENT_CONTROL_TEXT = (
+    "تم فتح الشات. الرد طويل، واترسل في رسائل منفصلة. استخدم الأزرار تحت."
+)
 
 
 def _allowed(update: Update, config) -> bool:
@@ -106,6 +110,20 @@ def _query_edit_lock(query):
         getattr(message, "chat_id", None),
         getattr(message, "message_id", None),
     )
+
+
+def _control_message_lifecycle(context: ContextTypes.DEFAULT_TYPE):
+    """Return the per-context lifecycle owner so /start and /chat share one lock."""
+    db = context.bot_data["db"]
+    lifecycle = context.bot_data.get("control_message_lifecycle")
+    if (
+        lifecycle is None
+        or lifecycle.db is not db
+        or lifecycle.bot is not context.bot
+    ):
+        lifecycle = control_message.ControlMessageLifecycle(db, context.bot)
+        context.bot_data["control_message_lifecycle"] = lifecycle
+    return lifecycle
 
 
 class _MessageAdapter:
@@ -1223,10 +1241,18 @@ HELP_TEXT = (
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await _guard(update, context):
         return
-    await update.message.reply_text(
-        "أهلاً 👋\nأنا بوت تحكمك في OpenHands Cloud.\n"
-        "اختار من الأزرار تحت، أو افتح شات وابعتله برومت.",
-        reply_markup=kb.main_menu(),
+
+    async def _send_control():
+        return await update.message.reply_text(
+            "أهلاً 👋\nأنا بوت تحكمك في OpenHands Cloud.\n"
+            "اختار من الأزرار تحت، أو افتح شات وابعتله برومت.",
+            reply_markup=kb.main_menu(),
+        )
+
+    await _control_message_lifecycle(context).replace(
+        update.effective_chat.id,
+        command=control_message.CONTROL_START,
+        send=_send_control,
     )
     # OHB2-WP-07 (NEW-DEF-03 / NAV-01): مسح حالة الانتظار + النتيجة الدائمة في **معاملة
     # واحدة**، و**بعد** الرد عمدًا: `reply_text` الخام ممكن يرفع (شبكة/تيليجرام). لو
@@ -1594,25 +1620,72 @@ async def _open_conversation_view(
     # نحفظ آخر شات مفتوح/مختار بعد ما العرض يظهر فعلاً، عشان فشل العرض ما يغيّرش الهدف.
     # لا نُنشئ حالة `route` (توجيه تلقائي خاص بالشات) بعد إزالة هذه الميزة؛ نمسح أي
     # حالة انتظار مؤقتة ونحفظ `last_accessed` والنتيجة في معاملة واحدة.
-    displayed, view_message = await _display_conversation_view(
-        update, context, text, q=q, reply_markup=markup, return_message=True
-    )
+    long_content_fallback = False
+    if q is None:
+        async def _send_control():
+            nonlocal long_content_fallback
+            try:
+                return await update.message.reply_text(
+                    escape_html(text),
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=markup,
+                )
+            except Exception as exc:  # noqa: BLE001 - only the too-long branch is recoverable
+                if "too long" not in str(exc).lower():
+                    raise
+            try:
+                await send_long(update.effective_chat.id, text, context.bot)
+            except Exception as send_exc:  # noqa: BLE001 - content delivery failed
+                raise control_message.ControlMessageError("long_content_failed") from send_exc
+            long_content_fallback = True
+            try:
+                return await update.message.reply_text(
+                    _LONG_CONTENT_CONTROL_TEXT,
+                    reply_markup=markup,
+                )
+            except Exception as control_exc:  # noqa: BLE001 - content already delivered
+                raise control_message.ControlMessageError(
+                    "control_replacement_failed",
+                    definitive_send_rejection=control_message.is_definitive_send_rejection(
+                        control_exc
+                    ),
+                ) from control_exc
+
+        try:
+            result = await _control_message_lifecycle(context).replace(
+                update.effective_chat.id,
+                command=control_message.CONTROL_CHAT,
+                send=_send_control,
+                allow_non_control=True,
+            )
+        except Exception as exc:  # noqa: BLE001 - lifecycle failure is a display failure
+            log.warning(
+                "تعذّر استبدال رسالة تحكم /chat (%s).", type(exc).__name__
+            )
+            mark_display_failed(update, context, "control_message_failed")
+            return False
+        displayed, view_message = True, result.message
+    else:
+        displayed, view_message = await _display_conversation_view(
+            update, context, text, q=q, reply_markup=markup, return_message=True
+        )
     if displayed:
         db.set_awaiting_and_record_outcome(
             update.effective_user.id, None, None,
             _update_id(update), outbox.now_iso(), update_outcomes.EXPLICITLY_IGNORED,
             last_accessed_conversation_id=conversation_id,
         )
-        _register_conversation_view(
-            context,
-            telegram_id=update.effective_user.id,
-            conversation_id=conversation_id,
-            message=view_message,
-            text=text,
-            markup=markup,
-            conv=conv,
-            fingerprint=preview_fingerprint,
-        )
+        if not long_content_fallback:
+            _register_conversation_view(
+                context,
+                telegram_id=update.effective_user.id,
+                conversation_id=conversation_id,
+                message=view_message,
+                text=text,
+                markup=markup,
+                conv=conv,
+                fingerprint=preview_fingerprint,
+            )
         return True
     # OHB2-STAGE2-HIGH-ACK-BLOCKING-FIX: العرض هو المحتوى اللي المستخدم طلبه؛ فشل تسليمه
     # فشل **عابر** (قابل لإعادة المحاولة) — نفس سياسة show_status — **مش** نجاح

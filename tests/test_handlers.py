@@ -1,4 +1,5 @@
 import asyncio
+import itertools
 import sqlite3
 import time
 from types import SimpleNamespace
@@ -14,11 +15,22 @@ from tests import cb_refs
 
 
 class FakeMessage:
+    _next_message_id = itertools.count(1000)
+
     def __init__(self):
         self.replies = []
+        self.reply_markups = []
+        self.reply_messages = []
 
     async def reply_text(self, text, **kw):
         self.replies.append(text)
+        self.reply_markups.append(kw.get("reply_markup"))
+        message = SimpleNamespace(
+            chat_id=getattr(self, "chat_id", 99),
+            message_id=next(self._next_message_id),
+        )
+        self.reply_messages.append(message)
+        return message
 
 
 class FakeQuery:
@@ -63,7 +75,13 @@ def make_context(allowed_id, tmp_path, client=None):
         "db": Database(str(tmp_path / "t.sqlite3")),
         "client": client,
     }
-    ctx.bot = SimpleNamespace(sent=[], send_message=None)
+    ctx.bot = SimpleNamespace(sent=[], deleted=[], send_message=None)
+
+    async def _delete_message(chat_id, message_id):
+        ctx.bot.deleted.append((chat_id, message_id))
+        return True
+
+    ctx.bot.delete_message = _delete_message
     return ctx
 
 

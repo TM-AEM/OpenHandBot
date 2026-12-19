@@ -7938,6 +7938,208 @@ class Database:
         self._set_setting_nocommit(key, value)
         self._conn.commit()
 
+    # Single active bot control message (/start and /chat). Stored in the existing
+    # settings key/value table: no parallel state store and no schema migration.
+    ACTIVE_CONTROL_MESSAGE_KEY_PREFIX = "active_control_message:"
+    CONTROL_MESSAGE_DIAGNOSTIC_KEY_PREFIX = "control_message_diagnostic:"
+    CONTROL_MESSAGE_REPLACEMENT_KEY_PREFIX = "control_message_replacement:"
+
+    @classmethod
+    def _active_control_message_key(cls, chat_id: int) -> str:
+        return f"{cls.ACTIVE_CONTROL_MESSAGE_KEY_PREFIX}{int(chat_id)}"
+
+    @classmethod
+    def _control_message_diagnostic_key(cls, chat_id: int) -> str:
+        return f"{cls.CONTROL_MESSAGE_DIAGNOSTIC_KEY_PREFIX}{int(chat_id)}"
+
+    @classmethod
+    def _control_message_replacement_key(cls, chat_id: int) -> str:
+        return f"{cls.CONTROL_MESSAGE_REPLACEMENT_KEY_PREFIX}{int(chat_id)}"
+
+    def begin_control_message_replacement(
+        self,
+        chat_id: int,
+        previous_message_id: int | None,
+        command: str,
+    ) -> None:
+        """Persist a pre-send uncertainty marker for a control-message replacement.
+
+        The marker is written before the old message is deleted and before Telegram
+        is called. It survives a crash after Telegram accepts the new message but
+        before the new message ID is stored, which is the irreducible crash window
+        of delete-before-send + persist-after-send.
+        """
+        if command not in ("start", "chat"):
+            raise ValueError("unsupported control command")
+        if previous_message_id is not None and (
+            not isinstance(previous_message_id, int)
+            or isinstance(previous_message_id, bool)
+            or previous_message_id <= 0
+        ):
+            raise ValueError("invalid previous control message id")
+        payload = json.dumps(
+            {
+                "chat_id": int(chat_id),
+                "previous_message_id": previous_message_id,
+                "command": command,
+                "started_at": datetime.now(timezone.utc).isoformat(),
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        self.set_setting(self._control_message_replacement_key(chat_id), payload)
+
+    def get_control_message_replacement(self, chat_id: int) -> dict | None:
+        """Return an unresolved pre-send replacement marker, if valid.
+
+        Invalid/partial markers are cleared rather than trusted, matching the active
+        control-message state policy. A valid marker means an earlier replacement
+        may have reached Telegram without its message ID being persisted.
+        """
+        raw = self.get_setting(self._control_message_replacement_key(chat_id))
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError("invalid control replacement")
+            stored_chat_id = data.get("chat_id")
+            previous_message_id = data.get("previous_message_id")
+            command = data.get("command")
+            started_at = data.get("started_at")
+            if (
+                not isinstance(stored_chat_id, int)
+                or isinstance(stored_chat_id, bool)
+                or stored_chat_id != int(chat_id)
+                or (
+                    previous_message_id is not None
+                    and (
+                        not isinstance(previous_message_id, int)
+                        or isinstance(previous_message_id, bool)
+                        or previous_message_id <= 0
+                    )
+                )
+                or command not in ("start", "chat")
+                or not isinstance(started_at, str)
+            ):
+                raise ValueError("invalid control replacement")
+            return {
+                "chat_id": stored_chat_id,
+                "previous_message_id": previous_message_id,
+                "command": command,
+                "started_at": started_at,
+            }
+        except (TypeError, ValueError, json.JSONDecodeError):
+            log.warning(
+                "حالة استبدال رسالة التحكم غير صالحة للشات %s — مسحها بأمان",
+                chat_id,
+            )
+            self.clear_control_message_replacement(chat_id)
+            return None
+
+    def clear_control_message_replacement(self, chat_id: int) -> None:
+        with self._conn:
+            self._delete_setting_nocommit(self._control_message_replacement_key(chat_id))
+
+    def get_active_control_message(self, chat_id: int) -> dict | None:
+        """Return the stored active control message for ``chat_id``, if valid.
+
+        Corrupt/partial state is cleared rather than trusted. The caller still
+        treats the absence as "nothing to delete", which is the safe direction.
+        """
+        raw = self.get_setting(self._active_control_message_key(chat_id))
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError("invalid active control message")
+            stored_chat_id = data.get("chat_id")
+            message_id = data.get("message_id")
+            command = data.get("command")
+            if (
+                not isinstance(stored_chat_id, int)
+                or isinstance(stored_chat_id, bool)
+                or stored_chat_id != int(chat_id)
+                or not isinstance(message_id, int)
+                or isinstance(message_id, bool)
+                or message_id <= 0
+                or command not in ("start", "chat")
+            ):
+                raise ValueError("invalid active control message")
+            return {
+                "chat_id": stored_chat_id,
+                "message_id": message_id,
+                "command": command,
+            }
+        except (TypeError, ValueError, json.JSONDecodeError):
+            log.warning(
+                "حالة رسالة التحكم النشطة غير صالحة للشات %s — مسحها بأمان", chat_id
+            )
+            self.clear_active_control_message(chat_id)
+            return None
+
+    def set_active_control_message(
+        self, chat_id: int, message_id: int, command: str
+    ) -> None:
+        if command not in ("start", "chat"):
+            raise ValueError("unsupported control command")
+        if not isinstance(message_id, int) or isinstance(message_id, bool) or message_id <= 0:
+            raise ValueError("invalid control message id")
+        payload = json.dumps(
+            {
+                "chat_id": int(chat_id),
+                "message_id": int(message_id),
+                "command": command,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        with self._conn:
+            self._set_setting_nocommit(self._active_control_message_key(chat_id), payload)
+            self._delete_setting_nocommit(self._control_message_diagnostic_key(chat_id))
+            self._delete_setting_nocommit(self._control_message_replacement_key(chat_id))
+
+    def clear_active_control_message(self, chat_id: int) -> None:
+        with self._conn:
+            self._delete_setting_nocommit(self._active_control_message_key(chat_id))
+
+    def record_control_message_diagnostic(
+        self,
+        chat_id: int,
+        code: str,
+        *,
+        command: str | None = None,
+        message_id: int | None = None,
+        error_type: str | None = None,
+    ) -> None:
+        payload = json.dumps(
+            {
+                "code": str(code),
+                "command": command,
+                "message_id": message_id,
+                "error_type": error_type,
+                "at": datetime.now(timezone.utc).isoformat(),
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        self.set_setting(self._control_message_diagnostic_key(chat_id), payload)
+
+    def get_control_message_diagnostic(self, chat_id: int) -> dict | None:
+        raw = self.get_setting(self._control_message_diagnostic_key(chat_id))
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else None
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return None
+
+    def clear_control_message_diagnostic(self, chat_id: int) -> None:
+        with self._conn:
+            self._delete_setting_nocommit(self._control_message_diagnostic_key(chat_id))
+
     # ------------------------------------------------ OHB2-R2-F01: polling lifecycle
     def get_polling_lifecycle(self) -> int:
         """دورة حياة الاستطلاع الحالية (0 لو لسه مفيش إعادة ضبط)."""

@@ -8441,3 +8441,195 @@ token-change verification for destructive `clear-seen`, and docs/tests.
 
 ## Git state
 - Branch: `openhands-workspace-2nKZjlEqCl9ZgmRiJod9Ty`; changes uncommitted (implementation workspace).
+
+---
+
+# PROGRESS — OHB2-SINGLE-ACTIVE-BOT-CONTROL-MESSAGE-IMPLEMENTATION (2026-12-19)
+
+## Stage 1 — Task intake and requirements contract
+
+| Field | Value |
+|---|---|
+| Task ID | `OHB2-SINGLE-ACTIVE-BOT-CONTROL-MESSAGE-IMPLEMENTATION` |
+| Type | feature + lifecycle/concurrency |
+| Objective | At most one active `/start` or `/chat` inline-keyboard control message per chat. |
+| In scope | `/start`, `/chat` successful conversation view, shared lifecycle, SQLite settings state, tests, runbook, deferred review record. |
+| Out of scope | Callback navigation redesign, retired Mini App, unrelated bot/user messages, production Telegram calls, commit/push/PR/deploy, independent review execution. |
+
+### Baseline Git state
+- Repo: `/workspace/project/OpenHandBot`; branch: `main`; HEAD: `12e23a25690a40402c71212ad50f5334ff9f32cb`.
+- Tree: `5e1da1073323814b6015dfa797142660d3012afa`; working tree clean before edits.
+- No pre-existing modified/untracked files were discarded.
+
+### Acceptance criteria
+1. `/start` replaces any stored active control message by deleting it before the new inline-keyboard message is sent and persisted.
+2. `/chat` successful conversation view applies the same delete-before-send/persist-after-send lifecycle.
+3. Repeated and alternating commands leave at most one live control message and one stored active ID.
+4. Already-gone stale IDs are cleared safely; delete permission/transient failures abort the replacement and retain a durable diagnostic; send failures do not persist; persistence failures do not claim success and attempt rollback.
+5. Competing operations for the same chat are serialized; restart restores the stored ID; unrelated messages and existing inline callbacks are untouched.
+6. Focused tests, relevant tests, full suite, compileall, pyflakes, Bandit and quality gates are recorded honestly.
+
+## Stage 2 — Design and impact map
+- Chosen approach: a shared `bot/control_message.py` lifecycle with one `asyncio.Lock` per chat, invoked by `/start` and the `/chat` command path. State lives in the existing `settings` table under `active_control_message:<chat_id>`; diagnostics use `control_message_diagnostic:<chat_id>`. No schema migration or parallel store.
+- Ordering: read previous → delete previous (classify not-found/permission/error) → clear old state → send → persist new ID. Persistence failure attempts deletion of the just-sent message.
+- Safe policies: permission/unknown delete failure aborts before send and keeps the old state; send failure leaves no stored replacement; already-gone ID is reconciled and the new message proceeds; `/chat` with no target or a rejection display does not create a replacement control message (old active, if any, remains).
+- Concurrency: process-local per-chat lock; the bot is a single process. Multi-process writers are outside this task.
+- Impact: `bot/control_message.py` (new), `bot/db.py` (settings-backed state/diagnostics), `bot/handlers.py` (`/start`, `/chat` command path), `tests/test_handlers.py` (fake message/bot support), `tests/test_single_active_control_message.py` (new), `docs/OPERATIONS_RUNBOOK.md`.
+
+## Stage 3 — Test-first implementation
+Added `tests/test_single_active_control_message.py` covering no-previous start/chat, all four replacement combinations, repeated commands, delete-before-send ordering, already-gone IDs, permission failure, send failure, persistence failure, concurrent start/chat, restart, unrelated messages, inline callbacks, and corrupt state.
+
+## Stage 4 — Verification evidence
+| # | Class | What ran | Result |
+|---|---|---|---|
+| 1 | E3 | `python3 -m pytest -q tests/test_single_active_control_message.py` | 20 passed |
+| 2 | E3 | relevant handler suite (chat, start atomicity, handlers, 4B, refresh, routing, manual outcome, notifications) | 340 passed |
+| 3 | E1 | `python3 -m pyflakes bot/control_message.py bot/db.py bot/handlers.py tests/test_handlers.py tests/test_single_active_control_message.py` | exit 0 |
+| 4 | E1 | `python3 -m py_compile bot/control_message.py bot/db.py bot/handlers.py` | exit 0 |
+| 5 | E4 | `python3 -m pytest -q --timeout=60` (one complete invocation) | `3593 passed, 60 subtests passed in 352.54s`, exit 0 |
+| 6 | E1 | compileall / pyflakes / Bandit / quality gates / `git diff --check` | all exit 0 |
+
+## Stage 5 — Code quality / self-review
+- Shared lifecycle is centralized; handlers only supply the send callback.
+- No secrets, no new external service, no Mini App change, no unrelated message deletion.
+- Known residual: process-local lock only; crash after Telegram accepts the replacement but before the settings commit leaves an untracked message; no Telegram exactly-once claim.
+- `/chat` no-history/rejection paths intentionally leave any existing active message untouched.
+- `/chat` long-content fallback (text chunks/report.md without an inline keyboard) is content, not a control message; it is not stored as active.
+
+## Stage 6 — Delivery gate
+- Status: `IMPLEMENTATION_DONE_REVIEW_DEFERRED` — focused/full tests and static checks passed; independent review not started.
+- Deferred review record: `/workspace/artifacts/independent-review-packages/OHB2-SINGLE-ACTIVE-BOT-CONTROL-MESSAGE-DEFERRED-REVIEW-20261219T131858Z/DEFERRED-REVIEW.md`
+- Independent review: **NOT STARTED** (deferred).
+- Notion: unavailable in this runtime unless credentials/tool appear; do not claim update.
+
+---
+
+# PROGRESS — OHB2-SINGLE-ACTIVE-CONTROL-MESSAGE-REVIEW-FINDINGS-REMEDIATION (2026-12-19)
+
+## Stage 1 — Task intake and requirements contract
+
+| Field | Value |
+|---|---|
+| Task ID | `OHB2-SINGLE-ACTIVE-CONTROL-MESSAGE-REVIEW-FINDINGS-REMEDIATION` |
+| Type | review-findings remediation (L1–L6) + tests + docs |
+| Objective | Close or explicitly disposition the six Low findings from the independent PASS review. |
+| In scope | `bot/control_message.py`, `bot/db.py`, `bot/handlers.py`, `bot/runtime_lock.py`, `main.py`, focused tests, runbook, progress record. |
+| Out of scope | Commit/push/PR/deploy/CI trigger, production Telegram/OpenHands calls, Mini App, unrelated features. |
+
+### Baseline Git state
+- Repo: `/workspace/project/OpenHandBot`; branch: `main`; HEAD: `12e23a25690a40402c71212ad50f5334ff9f32cb`; parent: `de4deb1d321c68e1dd8f0a74f85e92b499b55d2b`.
+- Reviewed candidate reconstructed in a temporary index: tree `074187da66206ca82594773741e15e81b6818df7`; patch SHA-256 `aba9a9b2e36451d0ca9bcf0220e3af61fddc740ff912a65c8315a4b4f6bafafe` (matches the independent review).
+- Working tree before this task: 5 modified + 2 untracked candidate files; preserved.
+
+### Acceptance criteria
+1. L1 crash-window mitigation is observable and fail-closed, with deterministic tests and a documented recovery path.
+2. L2 has an evidence-based single-writer decision and an enforced runtime safeguard.
+3. L3 locks are bounded and removed only when no holder/waiter remains, with concurrency/cancellation tests.
+4. L4 delete errors use type-first classification with regression tests for absence, permission, age/restriction, transient, rejected and unknown.
+5. L5 long-content fallback sends and persists a usable replacement control keyboard, or fails closed with a diagnostic.
+6. L6 adds regression tests for the eight missing scenarios.
+7. Focused, relevant, and full tests plus static/quality gates have actual recorded results.
+8. Runbook is updated; Notion update is attempted honestly.
+
+## Stage 2 — Design and impact map
+- L1: new settings marker `control_message_replacement:<chat_id>`, written before delete/send; a surviving marker blocks automatic replacement with `uncertain_replacement`; no unknown message deletion; manual recovery documented.
+- L2: `start.sh`/`main.py` already define one process; `bot/runtime_lock.py` adds a non-blocking OS `flock` on `DB_PATH.writer.lock`, held for the process lifetime.
+- L3: per-chat lock registry changed to ref-counted entries removed after the last holder/waiter leaves and the lock is unlocked.
+- L4: `BadRequest`/`Forbidden`/`NetworkError`/`RetryAfter`/other `TelegramError`/unknown are classified before narrow message markers.
+- L5: `/chat` long fallback sends content first, then a concise replacement control message with the existing inline keyboard; the control ID is persisted; failures use stable diagnostics.
+- L6: new tests exercise no-target, rejection, delete-not-confirmed, state-clear failure, rollback failure, state-read failure, Forbidden, and multi-chat isolation.
+
+## Stage 3 — Test-first implementation
+Added `tests/test_control_message_remediation.py`; updated `tests/test_single_active_control_message.py` expectations for the new delete codes and helper behavior.
+
+## Stage 4 — Verification evidence
+| # | Class | What ran | Result |
+|---|---|---|---|
+| 1 | E3 | `python3 -m pytest -q tests/test_single_active_control_message.py tests/test_control_message_remediation.py tests/test_handlers.py tests/test_app.py tests/test_startup_policy.py tests/test_bootstrap_logging.py tests/test_bootstrap.py` | 165 passed, exit 0 |
+| 2 | E4 | `python3 -m pytest -q --timeout=60` (one complete invocation) | 3618 passed, 60 subtests passed in 367.75s, exit 0 |
+| 3 | E1 | `python3 -m compileall -q bot automation tools tests main.py` | exit 0 |
+| 4 | E1 | `python3 -m pyflakes bot/ automation/ tools/ main.py tests/` | exit 0 |
+| 5 | E1 | `python3 -m bandit -q -r bot/ automation/ tools/ main.py -lll -s B613` | exit 0 |
+| 6 | E1 | `python3 -m pip_audit -r requirements-dev.txt` | No known vulnerabilities found, exit 0 |
+| 7 | E1 | `python3 tools/check_quality_gates.py` | G1-G7 PASS, `quality gates: OK`, exit 0 |
+| 8 | E1 | `git diff --check` / `git diff --cached --check` | exit 0 / exit 0 |
+
+## Stage 5 — Code quality / self-review
+- L1 marker is written before delete/send and removed only by successful active-state persistence or an explicit safe failure path; surviving marker blocks automatic replacement.
+- L2 file lock is sidecar-only and process-scoped; no distributed service or schema change.
+- L3 ref-counted lock entries are removed only after the last holder/waiter leaves and the lock is unlocked; no await between the check and removal.
+- L4 type-first classifier keeps all unsafe cases fail-closed; explicit permission phrases only.
+- L5 content is delivered first, then a concise control message with the existing keyboard; failure branches record stable diagnostics.
+- No secrets, no Mini App changes, no unrelated message deletion, no commit/push/PR/deploy/CI.
+
+## Stage 6 — Delivery gate
+- Status: `PARTIAL` — L1-L6 implementation/tests and runbook are complete; the Notion `قائمة` update is BLOCKED because no Notion MCP tool, `NOTION_INTEGRATION_KEY`, CLI, or page URL is available in this runtime.
+- Notion: **NOT UPDATED**; no success claimed. Ready-to-apply text is in the final report.
+- Git: no commit, push, merge, PR, deployment, or CI trigger.
+
+---
+
+# PROGRESS — OHB2-SINGLE-ACTIVE-CONTROL-MESSAGE-L5-AMBIGUOUS-SEND-FAILURE-REMEDIATION (2026-12-19)
+
+## Stage 1 — Task intake and requirements contract
+
+| Field | Value |
+|---|---|
+| Task ID | `OHB2-SINGLE-ACTIVE-CONTROL-MESSAGE-L5-AMBIGUOUS-SEND-FAILURE-REMEDIATION` |
+| Type | narrow review-finding N1 fix (L5 long-content fallback) |
+| Objective | Retain the uncertainty marker when the control-message send outcome is ambiguous; clear it only for definitive rejection. |
+| In scope | `bot/control_message.py`, `bot/handlers.py`, N1 tests, runbook/progress. |
+| Out of scope | L1–L4/L6 changes, Mini App, commits/push/PR/deploy/CI, production APIs. |
+
+### Baseline
+- Branch: `main`; HEAD: `12e23a25690a40402c71212ad50f5334ff9f32cb`; base tree `5e1da1073323814b6015dfa797142660d3012afa`.
+- Pre-task candidate tree verified as `68ad42332d4d9cab5f16e9fd5531c5d729f7263f`.
+- Existing 7 modified + 4 untracked files preserved; no staged changes.
+
+### Acceptance criteria
+1. `NetworkError`, `TimedOut`, `RetryAfter`, and unknown send exceptions retain `control_message_replacement`.
+2. Definitive `BadRequest`/`Forbidden` rejections clear the marker.
+3. Subsequent `/start` and `/chat` fail closed while the marker remains.
+4. Successful control send/persist clears the marker.
+5. Persistence failure after a possibly accepted send retains uncertainty when rollback is not confirmed.
+6. No unrelated messages are deleted; Arabic text/keyboard/callback behavior unchanged.
+7. Focused, relevant, full tests and quality gates recorded; docs updated; Notion attempted honestly.
+
+## Stage 2 — Failure-path trace
+- Marker is written by `begin_control_message_replacement` before deleting the old message and before `send()`.
+- `long_content_failed` occurs before any control send; marker is cleared.
+- `control_replacement_failed` is produced by the `/chat` long fallback after content delivery.
+- New classification is type-based: `BadRequest` (checked before its `NetworkError` superclass) and `Forbidden` are definitive; `NetworkError`/`TimedOut`/`RetryAfter`/unknown are ambiguous.
+- `ControlMessageError` now carries `definitive_send_rejection`; `replace()` clears the marker only for `long_content_failed` or a definitive control rejection.
+- Persistence failure with failed rollback keeps the marker (existing L1 behavior preserved).
+
+## Stage 3 — Implementation
+- `bot/control_message.py`: added `is_definitive_send_rejection()`, `ControlMessageError.definitive_send_rejection`, and narrowed `_SEND_FAILURE_CLEARS_REPLACEMENT` to `long_content_failed`.
+- `bot/handlers.py`: wraps control-send exceptions with the type-based definitive flag.
+- `tests/test_control_message_remediation.py`: parameterized ambiguous/definitive tests, subsequent-command blocking, unrelated-message preservation, and long-fallback persistence/rollback failure.
+
+## Stage 4 — Verification evidence
+| # | Class | What ran | Result |
+|---|---|---|---|
+| 1 | E3 | `python3 -m pytest -q tests/test_control_message_remediation.py -k 'long_fallback or control_replacement'` | 9 passed, exit 0 |
+| 2 | E3 | `python3 -m pytest -q tests/test_control_message_remediation.py tests/test_single_active_control_message.py` | 52 passed, exit 0 |
+| 3 | E3 | relevant handler/app/bootstrap suite (172 tests) | 172 passed, exit 0 |
+| 4 | E4 | `python3 -m pytest -q --timeout=60` (one complete invocation) | 3625 passed, 60 subtests passed in 342.84s, exit 0 |
+| 5 | E3 | `python3 -m pytest -q tests/test_control_message_remediation.py` | 32 passed, exit 0 |
+| 6 | E1 | `python3 -m compileall -q bot automation tools tests main.py` | exit 0 |
+| 7 | E1 | `python3 -m pyflakes bot/ automation/ tools/ main.py tests/` | exit 0 |
+| 8 | E1 | `python3 -m bandit -q -r bot/ automation/ tools/ main.py -lll -s B613` | exit 0 |
+| 9 | E1 | `python3 -m pip_audit -r requirements-dev.txt` | no known vulnerabilities, exit 0 |
+| 10 | E1 | `python3 tools/check_quality_gates.py` | G1–G7 PASS, exit 0 |
+| 11 | E1 | `git diff --check` | exit 0 |
+
+## Stage 5 — Code quality / self-review
+- Type checks are used; no broad string matching for send classification.
+- `BadRequest` is checked before `NetworkError` (PTB 22.8 hierarchy confirmed).
+- No unknown message deletion; no change to callback/Mini App paths; successful send/persist unchanged.
+- Residual: Telegram cannot guarantee exactly-once; ambiguous outcomes require operator recovery. `/chat` handler converts lifecycle failure into a recorded display failure; `/start` propagates the lifecycle error.
+
+## Stage 6 — Delivery gate
+- Status: `PARTIAL` — implementation/tests/docs complete; Notion update blocked.
+- Notion: **NOT UPDATED**. No Notion MCP tool, `NOTION_INTEGRATION_KEY`, Notion CLI, or target page URL is available in this runtime; the «قائمة» page could not be read or searched.
+- Git: no commit, push, merge, PR, deployment, or CI trigger.
