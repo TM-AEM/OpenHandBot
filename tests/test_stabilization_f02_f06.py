@@ -145,7 +145,7 @@ def test_crash_after_commit_recovers_completion(tmp_path):
     asyncio.run(worker._tick())
     assert db2.count_completion_pending() == 0
     assert not db2.is_watched("c1")
-    assert any("اتبعت" in s for s in bot.sent)
+    assert bot.sent == ["تم الإرسال بنجاح"]
     assert db2.get_outbox(oid).status == "sent"  # مفيش POST مكرّر
 
 

@@ -326,6 +326,13 @@ async def _run_persisted_cleanup(db, bot, outbox_id: int, *, sleep=asyncio.sleep
                     )
                     return
                 continue
+            if item.cleanup_last_error and item.cleanup_last_error.startswith(
+                "confirmation_delete="
+            ):
+                # R3: فشل حذف التأكيد اتسجّل inline؛ نسلّم رسائل المالك لكن الحالة
+                # النهائية failed والتصنيف محفوظ (ممنوع done أو محاولة حذف تانية).
+                db.mark_outbox_cleanup_failed(outbox_id, item.cleanup_last_error)
+                return
             if (
                 item.cleanup_confirmation_message_id
                 == db_module.CLEANUP_CONFIRMATION_HANDLED_INLINE
@@ -349,6 +356,11 @@ async def _run_persisted_cleanup(db, bot, outbox_id: int, *, sleep=asyncio.sleep
             item = db.get_outbox(outbox_id)
             if item is None or item.cleanup_state != db_module.CLEANUP_CONFIRMATION_PENDING:
                 continue
+            if item.cleanup_last_error and item.cleanup_last_error.startswith(
+                "confirmation_delete="
+            ):
+                db.mark_outbox_cleanup_failed(outbox_id, item.cleanup_last_error)
+                return
             confirmation_id = item.cleanup_confirmation_message_id
             if confirmation_id == db_module.CLEANUP_CONFIRMATION_HANDLED_INLINE:
                 db.mark_outbox_cleanup_done(outbox_id)
@@ -473,16 +485,25 @@ async def get_conversation(client, conversation_id: str) -> dict:
 
 
 # ------------------------------------------------------------- F02 completion
-async def _complete_outbox(db, bot, item, base_url: str = "", on_sent=None) -> None:
+async def _complete_outbox(
+    db, bot, item, base_url: str = "", on_sent=None, *, claimed: bool = False
+) -> None:
     """إكمال الأثر المحلي للـ outbox (إشعار) — idempotent وقابل للتعافي.
 
-    بيفترض إن صف `completion_pending` (kind=outbox) مسجّل بالفعل، وإن التسليم اتأكد
-    خارجيًا (السجل 'sent'). الترتيب:
-    1) نبعت **تأكيد واحد عابر** عبر `safe_send_checked_message`، 2) لو اتبعت ومعرّفه
+    كل مسارات التسليم (inline من `_post_claimed` و`CompletionWorker`) لازم تملك
+    الصف بإجارة ذرّية قبل الإرسال. `claimed=True` معناه إن المستدعي (CompletionWorker)
+    حجزه بالفعل؛ غير كده بنحجزه هنا ذرّيًا بـ `claim_completion_by_id`.
+
+    الترتيب:
+    1) نبعت **تأكيد واحد عابر** عبر `safe_send_checked_message` بالنص القانوني
+       `تم الإرسال بنجاح` (نتجاهل أي `notice_text` قديم محفوظ)، 2) لو اتبعت ومعرّفه
     رجع ⇒ بنحذفه فورًا (محاولة واحدة، بلا إعادة)، 3) بنسجّل خطة حذف رسائل المالك
     **دايمًا** (التسليم اتأكد بالفعل) ونجدولها، 4) لو الإشعار نجح **بس** نشيل العمل
     المعلّق (فشل الإشعار ⇒ تعافٍ لاحق، ورسائل المالك بتتحذف برضه).
     الإكمال المحلي **ما بيعملش** أي POST خارجي (at-most-once محفوظ).
+
+    حدود: فجوة crash بعد ما تيليجرام يقبل رسالة التأكيد وقبل شيل `completion_pending`
+    ممكن تسبب إعادة إرسال بعد انتهاء الإجارة؛ مفيش exactly-once لتسليم تيليجرام.
     """
     # OHB2-C7: حرس عدم الإحياء — لو الشات اتحذف محليًا (صف الإكمال اتشال في نفس معاملة
     # الحذف)، ما نبعتش إشعار لشات ملغي. الفحص + الإرسال في نفس البلوك المتزامن قبل
@@ -493,6 +514,20 @@ async def _complete_outbox(db, bot, item, base_url: str = "", on_sent=None) -> N
         return
     if db.is_deleted(item.conversation_id):
         return
+    if not claimed:
+        now = now_iso()
+        lease_until = (
+            datetime.fromisoformat(now)
+            + timedelta(seconds=COMPLETION_CLAIM_LEASE_SECONDS)
+        ).isoformat()
+        claimed_item = db.claim_completion_by_id(
+            COMPLETION_KIND_OUTBOX, item.ref_id, now, lease_until
+        )
+        if claimed_item is None:
+            return
+        item = claimed_item
+        if db.is_deleted(item.conversation_id):
+            return
     if on_sent is not None:
         try:
             on_sent(item.conversation_id, item.chat_id)
@@ -501,8 +536,24 @@ async def _complete_outbox(db, bot, item, base_url: str = "", on_sent=None) -> N
                 "تعذّر جدولة تحديث العرض بعد تسليم %s (%s)",
                 item.ref_id, type(exc).__name__,
             )
-    notice = item.notice_text or _OUTBOX_SENT_NOTICE
+    # R3 contract: the confirmation text is always the canonical constant. Legacy
+    # persisted rows may still contain the old text; ignore that field at delivery.
+    notice = _OUTBOX_SENT_NOTICE
     delivered, confirmation = await safe_send_checked_message(bot, item.chat_id, notice)
+    if not delivered:
+        # Send failed; release our own lease (CAS on the lease value) so the normal
+        # worker retry/backoff path can claim the row immediately after restart.
+        lease_token = getattr(item, "next_attempt_at", None)
+        if lease_token:
+            try:
+                db.release_completion_claim(
+                    COMPLETION_KIND_OUTBOX, item.ref_id, lease_token
+                )
+            except Exception as exc:  # noqa: BLE001 — lease expiry still recovers
+                log.warning(
+                    "تعذّر تحرير إجارة إكمال الإشعار للسجل %s (%s)",
+                    item.ref_id, type(exc).__name__,
+                )
     # R3: الوصول هنا معناه إن التسليم **اتأكد خارجيًا** (السجل 'sent' + نيّة إكمال).
     # ⇒ رسائل المالك الأصلية بتتحذف بعد التأكيد ده **دايمًا**، حتى لو إشعار التأكيد نفسه
     # فشل: فشل الإشعار مش دليل إن البرومت ماتقبلش، وممنوع يخلّي رسائل المالك تفضل.
@@ -521,28 +572,32 @@ async def _complete_outbox(db, bot, item, base_url: str = "", on_sent=None) -> N
         # R3: التأكيد عابر ⇒ بنحاول حذفه **فورًا** بمعرّفه المرتجع من نفس نداء الإرسال،
         # بلا انتظار مدّة أو رسالة مالك تانية. محاولة واحدة بس: الفشل بيتسجّل ومايتعاودش.
         confirmation_outcome = "not_sent"
-        if delivered and confirmation_id is not None:
-            confirmation_outcome = await _delete_transient_confirmation(
-                bot, item.chat_id, confirmation_id
-            )
+        confirmation_delete_error = None
+        if delivered:
+            if confirmation_id is None:
+                confirmation_outcome = "missing_id"
+            else:
+                confirmation_outcome = await _delete_transient_confirmation(
+                    bot, item.chat_id, confirmation_id
+                )
+            if confirmation_outcome not in ("deleted", "already_gone"):
+                confirmation_delete_error = f"confirmation_delete={confirmation_outcome}"
+        confirmation_removed = (not delivered) or confirmation_outcome in (
+            "deleted",
+            "already_gone",
+        )
         # الخطة بتتسجّل **دايمًا** قبل شيل نيّة الإكمال (تعافي بعد restart):
-        # - الإشعار اتقال ومعرّفه متاح ⇒ اتحذف inline (sentinel) ⇒ مفيش مرحلة تانية.
-        # - الإشعار مااتقالش ⇒ مفيش رسالة تأكيد نحذفها ⇒ sentinel كذلك.
-        # - الإشعار اتقال ومعرّفه مش متاح ⇒ None ⇒ التنظيف يتسجّل فاشل بصدق (مش ندّعي نجاح).
+        # - الإشعار مااتقالش، أو اتحذف/كان مختفي مؤكّد ⇒ sentinel ⇒ مفيش مرحلة تانية.
+        # - فشل حذف التأكيد أو معرّفه مش متاح ⇒ تصنيف الفشل محفوظ؛ التنظيف ينتهي failed
+        #   بعد حذف رسائل المالك، وممنوع يتسجّل done أو يدّعي نجاح الحذف.
         db.begin_outbox_cleanup(
             item.ref_id,
-            None,
+            confirmation_id if confirmation_delete_error else None,
             now_iso(),
             delay_seconds=CLEANUP_ORIGINAL_DELAY_SECONDS,
-            confirmation_already_deleted=(not delivered) or confirmation_id is not None,
+            confirmation_already_deleted=confirmation_removed,
+            confirmation_delete_error=confirmation_delete_error,
         )
-        if delivered and confirmation_outcome not in ("deleted", "already_gone"):
-            try:
-                db.note_outbox_cleanup_error(
-                    item.ref_id, f"confirmation_delete={confirmation_outcome}"
-                )
-            except Exception:  # noqa: BLE001 — التسجيل نفسه مايكسرش التسليم
-                log.warning("R3: تعذّر تسجيل فشل حذف التأكيد للسجل %s", item.ref_id)
         if delivered:
             db.clear_completion_pending(COMPLETION_KIND_OUTBOX, item.ref_id)
         schedule_delivery_cleanup(
@@ -1891,7 +1946,8 @@ class CompletionWorker(_BaseWorker):
         try:
             if item.ref_kind == COMPLETION_KIND_OUTBOX:
                 await _complete_outbox(
-                    self._db, self._bot, item, self._base_url, on_sent=self._on_sent
+                    self._db, self._bot, item, self._base_url,
+                    on_sent=self._on_sent, claimed=True,
                 )
             else:
                 await _complete_creation(self._db, self._bot, item, self._base_url)

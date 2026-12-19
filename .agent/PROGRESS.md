@@ -8084,7 +8084,9 @@ DIFFCHECK:0
 - بعد **48 ساعة** أو بدون صلاحية: الحذف مرفوض نهائيًّا ⇒ يتسجّل `last_delete_error` +
   WARNING، **بلا إعادة محاولة**، ومفيش ادّعاء نجاح.
 - كولباك (أزرار) مش «رسالة» ⇒ مايبطّلش العرض (القرار موثّق).
-- إعادة تسليم نفس `update_id` ما بتعيدش الإبطال (حماية عرض أحدث)، والمقارنة بآخر مدخل فقط.
+- إعادة تسليم نفس `update_id` أو تحديث أقدم/معالَج مسبقًا ما بتعيدش الإبطال؛ القرار الدائم
+  بيستخدم `processed_updates` + `update_failures` + `acknowledgment_boundary` + آخر مدخل
+  للشات داخل معاملة ذرّية (اتحدّث في `OHB2-R2-R3-INDEPENDENT-REVIEW-BLOCKERS-REMEDIATION`).
 - فشل حذف عابر واحد مايتعاودش (تفاديًا لحلقة لا نهائية) — العرض القديم قد يفضل ظاهرًا.
 
 ## Notion (Phase 6) — BLOCKED
@@ -8114,9 +8116,11 @@ DIFFCHECK:0
 2. The batch is submitted once the original 2s window expires (worker maturity from
    `created_at`). (E3)
 3. No per-message acknowledgement is sent on the prompt path. (E3)
-4. The single success confirmation (`اتبعت ✅`) is **transient**: sent once after the
+4. The single success confirmation (`تم الإرسال بنجاح`) is **transient**: sent once after the
    submission is confirmed, then deleted immediately with the id Telegram returned, in one
    attempt with no retry loop and no persisted cleanup stage. (E3)
+   *(Corrected 2026-12-19 under `OHB2-R2-R3-INDEPENDENT-REVIEW-BLOCKERS-REMEDIATION`: the
+   legacy `اتبعت ✅` text was stale; delivery now always uses the canonical constant.)*
 5. If the confirmation id is unavailable or the delete fails, the row is never reported as
    cleanly cleaned up and nothing is retried endlessly. (E3)
 6. Owner-input cleanup (R2) keeps working; full suite + pyflakes + quality gates green. (E3+E4+E1)
@@ -8137,7 +8141,7 @@ DIFFCHECK:0
 - Risk tiers: High (db grouping/maturity + outbox completion), Medium (handlers), Low (tests/docs).
 
 ## Stage 3 — Test-first implementation
-New `tests/test_r3_prompt_batch_lifecycle.py` (9 tests): fixed 2s window, no deadline
+New `tests/test_r3_prompt_batch_lifecycle.py` (26 tests at this baseline, later extended): fixed 2s window, no deadline
 extension, no per-message ack, immediate delete with the returned id, permanent/transient
 delete failure recorded once without retry, send failure keeps the completion pending,
 durable plan never deletes the confirmation twice, missing id is not reported as clean.
@@ -8192,7 +8196,7 @@ quality gates: OK  (exit 0)
 | `bot/db.py` | 2s window, `created_at` anchor, handled-inline sentinel, cleanup error note. |
 | `bot/outbox.py` | Inline transient-confirmation delete, zero cleanup delays, sentinel-aware plan. |
 | `bot/handlers.py` | Per-message acknowledgement removed. |
-| `tests/test_r3_prompt_batch_lifecycle.py` | New R3 acceptance tests (9). |
+| `tests/test_r3_prompt_batch_lifecycle.py` | New R3 acceptance tests (26 at this baseline, later extended). |
 | `tests/test_grouping.py`, `tests/test_new04_prompt_grouping_debounce.py` | Rewritten to fixed 2s first-anchored semantics. |
 | 8 harness test files | `telegram.Bot.delete_message` stub (no network). |
 | 11 other test files | Ack/notice assertions updated to the R3 contract. |
@@ -8246,3 +8250,66 @@ quality gates: OK  (exit 0)
 
 ## Status
 DONE for the code/tests/gates portion of the task; Notion publication BLOCKED (no credentials).
+
+---
+
+# PROGRESS — OHB2-R2-R3-INDEPENDENT-REVIEW-BLOCKERS-REMEDIATION (2026-12-19)
+
+## Stage 1 — Intake and requirements contract
+
+| Field | Value |
+|---|---|
+| Task ID | `OHB2-R2-R3-INDEPENDENT-REVIEW-BLOCKERS-REMEDIATION` |
+| Type | remediation of four blocking review findings |
+| Baseline | `review/repo` at `cae1c7a9c1470732b9b72ee32925de2d2df96d65` (tree `d27fb42d1f29b4a219f710800cfb0367d5bd6766`), branch `agent/ohb2-r2-r3-review-blockers-remediation`; clean tree |
+| Reviewed candidate | `cae1c7a9c1470732b9b72ee32925de2d2df96d65` (origin/main unchanged) |
+| In scope | R2-01, R3-01, R3-02, R3-03, R3 tests/docs |
+| Out of scope | F-01/R1 behavior changes, commit/push/PR/merge/CI/deploy, Notion publication unless requested |
+
+### Acceptance criteria
+
+| # | Criterion | Evidence |
+|---|---|---|
+| 1 | A stale or already-processed Telegram update never starts a new generation or deletes a newer response; decision is durable and atomic; reset semantics are handled and documented. | E0 + E3 |
+| 2 | Every R3 completion confirmation uses exactly `تم الإرسال بنجاح`, ignoring legacy persisted `notice_text`; legacy row upgrade test passes. | E0 + E3 |
+| 3 | Failed/missing confirmation deletion is never reported as deleted: cleanup ends `failed`, preserves classification, still deletes owner messages where possible, and never resubmits the prompt. Real persisted cleanup runner tests cover Forbidden, transient, already-gone, missing ID with/without owner IDs, and restart. | E0 + E3 |
+| 4 | Inline completion and CompletionWorker share one atomic claim/lease; concurrent attempts cannot both send; duplicate worker wakeups and lease-expiry restart recovery are tested; crash window is documented as not exactly-once. | E0 + E3 |
+| 5 | Stale R3 statements in PROGRESS and R3/explicit-reply/single-process limits in the runbook are corrected. | E0 |
+| 6 | Focused R2/R3/R1/F-01/outbox/handler tests, full suite on an executable temp directory, compileall, pyflakes, Bandit, quality gates and `git diff --check` pass (or report exact limits). | E1 + E3 + E4 |
+
+## Stage 2 — Design and impact map
+
+- **R2-01:** `Database.begin_response_input` now performs an atomic `BEGIN IMMEDIATE` check of `processed_updates`, `update_failures`, `acknowledgment_boundary`, and per-chat `last_input_update_id` before incrementing generation. Older, already-processed, already-attempted, acknowledged or duplicate inputs return `None`; concurrent callers serialize on the DB lock. A lower ID is treated as a new Telegram lifecycle only after a documented ≥7-day idle gap (random update-id reset); token rotation needs an operational polling-state reset (runbook). `response_display.invalidate_previous_response` uses this one decision instead of a separate equality read.
+- **R3-01:** `_complete_outbox` always sends `_OUTBOX_SENT_NOTICE`; persisted `completion_pending.notice_text` is ignored for R3 confirmations (no destructive migration; historical rows preserved). Existing stale assertions were updated and a legacy-row upgrade test was added.
+- **R3-02:** `_complete_outbox` sets `confirmation_already_deleted` only for confirmed deleted/already-gone/no-confirmation-sent. Failed/missing deletion persists `cleanup_last_error=confirmation_delete=<permanent|transient|missing_id>` via `begin_outbox_cleanup(confirmation_delete_error=...)`. Cleanup runner deletes owner messages but terminal state is `failed`; DB guards prevent `mark_outbox_cleanup_done` from clearing confirmation failure markers and preserve the marker through retries/failure transitions. No prompt resubmit; inline failure is not retried.
+- **R3-03:** Added `claim_completion_by_id` and `release_completion_claim`; both use the existing `next_attempt_at` lease/CAS rule. `_complete_outbox` claims unless `claimed=True` (only `CompletionWorker` after its `claim_completion_due`), so inline `_post_claimed` cannot bypass ownership. Failed sends release only the matching lease so worker retry/backoff works immediately; lease expiry recovers after crash. Crash window after Telegram accepts a message but before local clear remains documented (no exactly-once claim).
+- **Docs/tests:** Updated `docs/OPERATIONS_RUNBOOK.md` R3 section, R2 stale-gate note, explicit-reply exemption (intentional NEW-02 behavior, not changed), single-process assumption, and troubleshooting; corrected stale R3 text/test count in this file. New tests live in `tests/test_response_display_invalidation.py` and `tests/test_r3_prompt_batch_lifecycle.py`; stale old-text assertions updated in `tests/test_stabilization_f02_f06.py` and `tests/test_audit_remediation_f01_f07.py`.
+
+## Stage 3 — Test-first implementation
+
+- R2 new tests: older 12→11 rejected; processed update redelivered while ack stalled; processed update above last input rejected by durable boundary; duplicate after restart; genuine new update invalidates after stale rejection; concurrent older/newer and concurrent new updates around invalidation boundary.
+- R3 new tests: legacy `اتبعت ✅` pending row sends exact canonical text after upgrade; real persisted cleanup runner for Forbidden, transient, already-gone, missing ID with owner IDs, missing ID with zero owner IDs, owner-deletion Forbidden exhaustion, restart preservation; atomic lease tests with sender held in flight from inline vs worker and worker vs inline, duplicate worker wakeups, lease-restart recovery and no stranded row.
+
+## Stage 4 — Verification evidence
+
+| # | Class | Command | Result |
+|---|---|---|---|
+| 1 | E3 | `TMPDIR=/dev/shm ../venv/bin/python -m pytest -q tests/test_response_display_invalidation.py tests/test_r3_prompt_batch_lifecycle.py` | `65 passed in 2.49s` (27 R2 incl. reset; 38 R3 incl. 12 new R3 tests). Also earlier default `/tmp` run (before final reset test): R2 `26 passed in 39.62s`, R3 `38 passed in 60.68s`. |
+| 2 | E3 | `TMPDIR=/dev/shm ../venv/bin/python -m pytest -q tests/test_audit_remediation_f01_f07.py tests/test_r3_prompt_batch_lifecycle.py tests/test_response_display_invalidation.py tests/test_outbox.py tests/test_outbox_commands.py tests/test_outbox_concurrency_28c.py tests/test_outbox_pre_cas_recovery.py tests/test_outbox_tombstone_toctou.py tests/test_outbox_notice_tombstone.py tests/test_handlers.py tests/test_f01_l2_legacy_null_recovery.py tests/test_f01_operator_recovery.py tests/test_f01_deliver_outbox_constrained_claim.py tests/test_f01_reaper_fs_offload.py` | `460 passed in 8.66s` |
+| 3 | E3 | `TMPDIR=/dev/shm ../venv/bin/python -m pytest -q tests/test_manual_polling_outcome_and_ack.py tests/test_manual_polling_handler_outcome_coverage.py tests/test_stage2_custom_polling.py tests/test_stage2_high_ack_blocking_fix.py tests/test_stage4_f1_status_operational_ack.py tests/test_wp07_atomic_state_outcome.py tests/test_new01_cancel_prompt_atomicity.py tests/test_new02_prompt_grouping_identity.py tests/test_new04_prompt_grouping_debounce.py tests/test_grouping.py tests/test_automatic_prompt_routing.py` | `210 passed in 6.84s` |
+| 4 | E3 | `TMPDIR=/dev/shm ../venv/bin/python -m pytest -q tests/test_prompt_cleanup.py tests/test_telegram_prompt_cleanup_durable.py tests/test_resurrection_fix.py tests/test_conversation_deletion.py tests/test_stabilization_f02_f06.py tests/test_audit_remediation_f01_f07.py` | `128 passed in 2.18s` |
+| 5 | E3 | `TMPDIR=/dev/shm ../venv/bin/python -m pytest -q tests/test_def011_a_option_b_limits.py tests/test_def011_fs_offload.py tests/test_def011_review_remediation.py` | `67 passed in 2.15s` |
+| 6 | E1 | `compileall`; `pyflakes`; `bandit -r bot/ automation/ tools/ main.py -lll -s B613 -q`; `tools/check_quality_gates.py`; `git diff --check` | all exit 0 |
+| 7 | E4 | `unshare -rm sh -c 'mount -t tmpfs -o size=3G,exec tmpfs /tmp/ohb-fast && TMPDIR=/tmp/ohb-fast ../venv/bin/python -m pytest -q'` | **PASS** — `3544 passed, 1 skipped, 60 subtests passed in 128.50s`, exit 0; one complete full-suite invocation in an executable temporary directory (`exec` tmpfs, not the noexec `/dev/shm`). A prior `/tmp` attempt was cut at 83% by a runner restart; a separate `/dev/shm` run had only noexec/disk-full environment failures (7 `test_start_script` permission errors; 16 SQLite `database or disk is full`). |
+
+## Stage 5 — Code quality / self-review
+
+- No F-01/R1 behavior changed. `git diff --check` confirms whitespace. Self-review only; not independent review or owner acceptance.
+- Extra self-review fix: reset-gap logic originally compared `agent_response_display.updated_at`, but response tracking refreshes that field. Added additive `last_input_at` column (with migration fallback to `updated_at`) so the seven-day Telegram random-reset rule uses the last input time; reset test passes.
+- `/dev/shm` full-run failures were inspected: only noexec/disk-full environment failures; no code/test assertion failures outside those.
+
+## Stage 6 — Delivery gate
+
+- Status: `DONE` for implementation, tests, docs and local verification at E0/E1/E3/E4. One complete full-suite invocation exited 0: `3544 passed, 1 skipped, 60 subtests passed in 128.50s` with an executable temporary directory.
+- E5 CI: not run (prohibited). E6 independent review: not performed here (fresh reviewer required). E7 owner acceptance: not obtained. Notion: not updated by this task (no publication request).
+- Remaining risks: Telegram has no idempotency key for message sends; a crash after Telegram accepts the transient confirmation but before the local completion row is cleared can resend the confirmation after lease expiry. Deletion after 48h/without rights stays rejected and is reported honestly. Resume of old lower `update_id` after long idle gap is handled; bot-token rotation/reinitialization still needs explicit operational polling-state reset (documented in runbook) because old IDs can collide.

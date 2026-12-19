@@ -1346,6 +1346,7 @@ class Database:
                 generation           INTEGER NOT NULL DEFAULT 0,
                 message_ids          TEXT NOT NULL DEFAULT '[]',
                 last_input_update_id INTEGER,
+                last_input_at        TEXT,
                 last_delete_error    TEXT,
                 updated_at           TEXT NOT NULL
             );
@@ -1856,6 +1857,15 @@ class Database:
         pu_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(processed_updates)")}
         if pu_cols and "outcome" not in pu_cols:
             self._conn.execute("ALTER TABLE processed_updates ADD COLUMN outcome TEXT")
+        agent_display_cols = {
+            r["name"] for r in self._conn.execute(
+                "PRAGMA table_info(agent_response_display)"
+            )
+        }
+        if agent_display_cols and "last_input_at" not in agent_display_cols:
+            self._conn.execute(
+                "ALTER TABLE agent_response_display ADD COLUMN last_input_at TEXT"
+            )
         # OHB2-07: معرّف العملية اللي العميل يولّده (idempotency). عمود إضافي nullable،
         # والصفوف القديمة بتاخد NULL (مفيش فقد بيانات، والسلوك القديم زي ما هو).
         if outbox_cols and "client_ref" not in outbox_cols:
@@ -5872,6 +5882,7 @@ class Database:
         *,
         delay_seconds: float,
         confirmation_already_deleted: bool = False,
+        confirmation_delete_error: str | None = None,
     ) -> bool:
         """Persist the cleanup plan after the completion notice was accepted.
 
@@ -5880,13 +5891,24 @@ class Database:
         sets are empty, only the confirmation can be deleted. The caller schedules the
         task; a restart can reschedule from this durable state.
 
-        OHB2-R3: `confirmation_already_deleted=True` means the transient confirmation
-        was already deleted inline with its returned id; the row stores the
+        OHB2-R3: `confirmation_already_deleted=True` is valid only after a confirmed
+        deletion or an already-gone reply; the row stores the
         `CLEANUP_CONFIRMATION_HANDLED_INLINE` sentinel so stage 2 is skipped and the
         cleanup can still finish as `done` once the originals are gone.
+
+        `confirmation_delete_error` records an unsuccessful inline confirmation deletion
+        (or a missing confirmation id). The classification is persisted in
+        `cleanup_last_error`; the cleanup runner deletes owner messages but must finish
+        the row as `failed`, never `done`.
         """
+        error_note = (
+            str(confirmation_delete_error)[:200]
+            if confirmation_delete_error
+            else None
+        )
         if confirmation_already_deleted:
             confirmation_message_id = CLEANUP_CONFIRMATION_HANDLED_INLINE
+            error_note = None
         elif (
             confirmation_message_id is not None
             and (
@@ -5916,6 +5938,9 @@ class Database:
             if originals or acks:
                 state = CLEANUP_ORIGINALS_PENDING
                 next_at = (base + timedelta(seconds=delay_seconds)).isoformat()
+            elif error_note:
+                state = CLEANUP_FAILED
+                next_at = None
             elif confirmation_message_id is not None:
                 state = CLEANUP_CONFIRMATION_PENDING
                 next_at = (base + timedelta(seconds=delay_seconds)).isoformat()
@@ -5924,8 +5949,8 @@ class Database:
                 next_at = None
             conn.execute(
                 "UPDATE outbox SET cleanup_state=?, cleanup_confirmation_message_id=?, "
-                "cleanup_next_at=?, cleanup_attempts=0, cleanup_last_error=NULL WHERE id=?",
-                (state, confirmation_message_id, next_at, int(outbox_id)),
+                "cleanup_next_at=?, cleanup_attempts=0, cleanup_last_error=? WHERE id=?",
+                (state, confirmation_message_id, next_at, error_note, int(outbox_id)),
             )
             conn.commit()
             return True
@@ -5950,7 +5975,9 @@ class Database:
             next_at = (base + timedelta(seconds=delay_seconds)).isoformat()
             cur = conn.execute(
                 "UPDATE outbox SET cleanup_state=?, cleanup_next_at=?, "
-                "cleanup_attempts=0, cleanup_last_error=NULL "
+                "cleanup_attempts=0, "
+                "cleanup_last_error=CASE WHEN cleanup_last_error LIKE 'confirmation_delete=%' "
+                "THEN cleanup_last_error ELSE NULL END "
                 "WHERE id=? AND cleanup_state=?",
                 (
                     CLEANUP_CONFIRMATION_PENDING,
@@ -5972,7 +5999,9 @@ class Database:
         try:
             cur = conn.execute(
                 "UPDATE outbox SET cleanup_state=?, cleanup_next_at=NULL, "
-                "cleanup_last_error=NULL WHERE id=? AND cleanup_state IN (?, ?)",
+                "cleanup_last_error=NULL WHERE id=? AND cleanup_state IN (?, ?) "
+                "AND (cleanup_last_error IS NULL "
+                "OR cleanup_last_error NOT LIKE 'confirmation_delete=%')",
                 (
                     CLEANUP_DONE,
                     int(outbox_id),
@@ -5989,7 +6018,9 @@ class Database:
 
     def mark_outbox_cleanup_failed(self, outbox_id: int, error: str) -> None:
         self._conn.execute(
-            "UPDATE outbox SET cleanup_state=?, cleanup_next_at=NULL, cleanup_last_error=? "
+            "UPDATE outbox SET cleanup_state=?, cleanup_next_at=NULL, "
+            "cleanup_last_error=CASE WHEN cleanup_last_error LIKE 'confirmation_delete=%' "
+            "THEN cleanup_last_error ELSE ? END "
             "WHERE id=? AND cleanup_state IN (?, ?)",
             (
                 CLEANUP_FAILED,
@@ -6011,8 +6042,10 @@ class Database:
             next_at = (base + timedelta(seconds=delay_seconds)).isoformat()
             row = conn.execute(
                 "UPDATE outbox SET cleanup_attempts=cleanup_attempts+1, "
-                "cleanup_next_at=?, cleanup_last_error=? WHERE id=? "
-                "AND cleanup_state IN (?, ?) RETURNING cleanup_attempts",
+                "cleanup_next_at=?, "
+                "cleanup_last_error=CASE WHEN cleanup_last_error LIKE 'confirmation_delete=%' "
+                "THEN cleanup_last_error ELSE ? END "
+                "WHERE id=? AND cleanup_state IN (?, ?) RETURNING cleanup_attempts",
                 (
                     next_at,
                     error,
@@ -6925,6 +6958,46 @@ class Database:
         ).fetchall()
         return [self._row_to_completion(r) for r in rows]
 
+    def claim_completion_by_id(
+        self,
+        ref_kind: str,
+        ref_id: int,
+        now: str,
+        lease_until: str,
+    ) -> CompletionPending | None:
+        """Atomically lease one specific completion row for a single owner.
+
+        Same ownership rule as `claim_completion_due`: a row is eligible only when it
+        is not exhausted and `next_attempt_at` is NULL or due. The lease moves
+        `next_attempt_at` forward; if the process dies, the lease expires and the row
+        becomes eligible again for bounded recovery.
+        """
+        row = self._conn.execute(
+            "UPDATE completion_pending SET next_attempt_at=? "
+            "WHERE ref_kind=? AND ref_id=? AND exhausted=0 "
+            "AND (next_attempt_at IS NULL OR next_attempt_at <= ?) "
+            "RETURNING *",
+            (lease_until, ref_kind, ref_id, now),
+        ).fetchone()
+        self._conn.commit()
+        return self._row_to_completion(row) if row else None
+
+    def release_completion_claim(
+        self, ref_kind: str, ref_id: int, lease_until: str
+    ) -> bool:
+        """Release a lease only when it still matches this owner's lease value.
+
+        Used after a failed notification send so the row is eligible for the normal
+        worker retry/backoff path without waiting for lease expiry.
+        """
+        cur = self._conn.execute(
+            "UPDATE completion_pending SET next_attempt_at=NULL "
+            "WHERE ref_kind=? AND ref_id=? AND next_attempt_at=?",
+            (ref_kind, ref_id, lease_until),
+        )
+        self._conn.commit()
+        return cur.rowcount == 1
+
     def claim_completion_due(self, now: str, lease_until: str) -> CompletionPending | None:
         """يحجز **ذرّياً** أقدم عنصر إكمال مؤهّل (غير مستنفد وموعد محاولته حان) وياخده.
 
@@ -7475,9 +7548,22 @@ class Database:
         )
 
     def response_input_seen(self, chat_id: int, update_id: int | None) -> bool:
-        """هل آخر مدخل مالك مسجَّل هو نفس التحديث؟ (إعادة تسليم ⇒ مفيش إبطال جديد)."""
-        if not isinstance(update_id, int):
+        """Legacy read-only check: is this update id already recorded/acknowledged?
+
+        The authoritative atomic decision is in `begin_response_input`.
+        """
+        if not isinstance(update_id, int) or isinstance(update_id, bool):
             return False
+        if self.update_is_processed(update_id):
+            return True
+        failure = self._conn.execute(
+            "SELECT 1 FROM update_failures WHERE update_id=?", (update_id,)
+        ).fetchone()
+        if failure is not None:
+            return True
+        boundary = self.get_acknowledgment_boundary()
+        if boundary is not None and update_id <= boundary:
+            return True
         row = self._conn.execute(
             "SELECT last_input_update_id FROM agent_response_display WHERE chat_id=?",
             (chat_id,),
@@ -7486,30 +7572,93 @@ class Database:
 
     def begin_response_input(
         self, chat_id: int, update_id: int | None, now: str
-    ) -> tuple[int, tuple[int, ...]]:
-        """جيل جديد لمدخل مالك جديد: يرجّع (الجيل الجديد، معرّفات الرسائل القديمة).
+    ) -> tuple[int, tuple[int, ...]] | None:
+        """Start a new response generation for a genuinely new owner input.
 
-        ذرّي (قراءة + زيادة + تفريغ في معاملة واحدة): مفيش حذف مزدوج، وأي تسليم قديم
-        بيسجّل جزءًا بعد كده هيلاقي الجيل اتغيّر ⇒ مايتسجّلش.
+        The duplicate/stale decision and the generation increment happen in one
+        `BEGIN IMMEDIATE` transaction, so two concurrent updates cannot both pass a
+        stale check. Returns `(new_generation, old_message_ids)`, or `None` when the
+        update is already processed/acknowledged or older than the chat's last input.
+
+        Durable evidence used: `processed_updates` (durable processing boundary),
+        `update_failures` (already attempted), `acknowledgment_boundary`, and the
+        per-chat `last_input_update_id`. Telegram normally increases `update_id`
+        sequentially, but after at least a week without updates Telegram may choose
+        the next id randomly. A lower id is accepted as a new lifecycle only when the
+        stored last-input timestamp is at least seven days old; otherwise it is
+        treated as stale. Token rotation/reinitialization should reset polling state
+        operationally (see runbook), because old processed ids may collide.
         """
-        with self._conn:
-            row = self._conn.execute(
-                "SELECT generation, message_ids FROM agent_response_display WHERE chat_id=?",
+        conn = self._conn
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                "SELECT generation, message_ids, last_input_update_id, last_input_at, "
+                "updated_at FROM agent_response_display WHERE chat_id=?",
                 (chat_id,),
             ).fetchone()
+            if isinstance(update_id, int) and not isinstance(update_id, bool):
+                processed = conn.execute(
+                    "SELECT 1 FROM processed_updates WHERE update_id=?",
+                    (int(update_id),),
+                ).fetchone()
+                failed = conn.execute(
+                    "SELECT 1 FROM update_failures WHERE update_id=?",
+                    (int(update_id),),
+                ).fetchone()
+                boundary_row = conn.execute(
+                    "SELECT value FROM settings WHERE key=?",
+                    (self.ACK_BOUNDARY_KEY,),
+                ).fetchone()
+                boundary = (
+                    int(boundary_row["value"])
+                    if boundary_row is not None and boundary_row["value"] is not None
+                    else None
+                )
+                acknowledged = boundary is not None and int(update_id) <= boundary
+                last_input = row["last_input_update_id"] if row is not None else None
+                last_is_int = isinstance(last_input, int) and not isinstance(last_input, bool)
+                stale_by_order = False
+                if last_is_int:
+                    if int(update_id) == int(last_input):
+                        stale_by_order = True
+                    elif int(update_id) < int(last_input):
+                        last_at = _parse_iso(row["last_input_at"])
+                        if last_at is None:
+                            last_at = _parse_iso(row["updated_at"])
+                        now_at = _parse_iso(now)
+                        reset_gap = (
+                            last_at is not None
+                            and now_at is not None
+                            and (now_at - last_at) >= timedelta(days=7)
+                        )
+                        stale_by_order = not reset_gap
+                if (
+                    processed is not None
+                    or failed is not None
+                    or acknowledged
+                    or stale_by_order
+                ):
+                    conn.rollback()
+                    return None
             generation = (int(row["generation"]) if row else 0) + 1
             old_ids = _decode_telegram_message_ids(row["message_ids"]) if row else ()
-            self._conn.execute(
+            conn.execute(
                 "INSERT INTO agent_response_display"
-                "(chat_id, generation, message_ids, last_input_update_id, updated_at) "
-                "VALUES(?,?, '[]', ?, ?) "
+                "(chat_id, generation, message_ids, last_input_update_id, last_input_at, "
+                "updated_at) VALUES(?,?, '[]', ?, ?, ?) "
                 "ON CONFLICT(chat_id) DO UPDATE SET "
                 "generation=excluded.generation, message_ids='[]', "
                 "last_input_update_id=excluded.last_input_update_id, "
+                "last_input_at=excluded.last_input_at, "
                 "updated_at=excluded.updated_at",
-                (chat_id, generation, update_id, now),
+                (chat_id, generation, update_id, now, now),
             )
-        return generation, old_ids
+            conn.commit()
+            return generation, old_ids
+        except Exception:
+            conn.rollback()
+            raise
 
     def record_response_message(
         self, chat_id: int, generation: int, message_id: int, now: str

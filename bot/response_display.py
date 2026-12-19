@@ -95,13 +95,14 @@ async def invalidate_previous_response(
     مفيش إبطال جديد، عشان ما نمسحش عرضًا أحدث اتبعت بعد المدخل الأصلي).
     الأخطاء **مابتطلعش** للمستدعي: حذف فاشل مايمنعش معالجة الرسالة الجديدة.
     """
-    if db.response_input_seen(chat_id, update_id):
-        return None
     try:
-        generation, old_ids = db.begin_response_input(chat_id, update_id, now)
+        started = db.begin_response_input(chat_id, update_id, now)
     except Exception as exc:  # noqa: BLE001 — تعذّر الحجز مايمنعش المعالجة
         log.warning("R2: تعذّر بدء جيل عرض جديد للشات %s (%s)", chat_id, type(exc).__name__)
         return None
+    if started is None:
+        return None
+    generation, old_ids = started
     if not old_ids:
         return generation
     deleted, gone, failed = await delete_response_messages(bot, chat_id, old_ids)

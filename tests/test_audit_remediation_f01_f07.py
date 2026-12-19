@@ -225,7 +225,7 @@ def test_f02_recovery_across_restart_completes(tmp_path):
     asyncio.run(worker._tick())
     assert db2.count_completion_pending() == 0
     assert not db2.is_watched("c1")
-    assert any("اتبعت" in s for s in bot.sent)
+    assert bot.sent == ["تم الإرسال بنجاح"]
 
 
 # ===================================================================== F03

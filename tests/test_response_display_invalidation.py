@@ -29,13 +29,16 @@ class FakeMessage:
 class FakeBot:
     """بوت وهمي: كل إرسال بيرجّع معرّف جديد، وكل حذف بيتسجّل بالترتيب."""
 
-    def __init__(self, *, next_id: int = 100, delete_errors=None, on_send=None) -> None:
+    def __init__(
+        self, *, next_id: int = 100, delete_errors=None, on_send=None, on_delete=None
+    ) -> None:
         self._next_id = next_id
         self.sent: list[tuple[int, str]] = []
         self.documents: list[tuple[int, object]] = []
         self.deleted: list[tuple[int, int]] = []
         self.delete_errors = dict(delete_errors or {})
         self.on_send = on_send
+        self.on_delete = on_delete
         self.events: list[tuple[str, int | None]] = []
 
     async def send_message(self, chat_id=None, text=None, parse_mode=None, **kw):
@@ -56,6 +59,8 @@ class FakeBot:
 
     async def delete_message(self, chat_id=None, message_id=None):
         self.events.append(("delete", message_id))
+        if self.on_delete is not None:
+            await self.on_delete(chat_id, message_id)
         exc = self.delete_errors.get(message_id)
         if exc is not None:
             raise exc
@@ -385,4 +390,194 @@ def test_invalidation_failure_never_raises(tmp_path, monkeypatch):
     asyncio.run(poller.dispatch_and_wait(_update(18, text="جديد")))
 
     assert [u.update_id for u in poller.application.update_queue.items] == [18]
+    db.close()
+
+
+# ------------------------------------------------ R2-01 stale / redelivery gate
+def _seed_input_and_response(tmp_path, bot, update_id: int):
+    """Record a durable processed input then deliver its tracked response."""
+    seed = _db(tmp_path)
+    now = "2026-12-19T08:00:00+00:00"
+    assert seed.begin_response_input(CHAT, update_id, now) is not None
+    assert seed.mark_update_processed(update_id, now) is True
+    seed.close()
+    return _deliver(tmp_path, bot)
+
+
+def test_older_update_does_not_invalidate_newer_response(tmp_path):
+    bot = FakeBot()
+    db = _seed_input_and_response(tmp_path, bot, 12)
+    assert db.get_response_display(CHAT)[1] == (100,)
+    generation = db.get_response_display(CHAT)[0]
+
+    asyncio.run(_poller(db, bot).dispatch_and_wait(_update(11, text="قديم")))
+
+    assert bot.deleted == []
+    assert db.get_response_display(CHAT)[0] == generation
+    assert db.get_response_display(CHAT)[1] == (100,)
+    db.close()
+
+
+def test_processed_update_redelivered_while_ack_stalled(tmp_path):
+    bot = FakeBot()
+    db = _seed_input_and_response(tmp_path, bot, 12)
+    now = "2026-12-19T08:00:00+00:00"
+    db.mark_update_processed(11, now)
+    db.set_setting(Database.ACK_BOUNDARY_KEY, "10")  # acknowledgment stalled below 11
+    generation = db.get_response_display(CHAT)[0]
+
+    asyncio.run(_poller(db, bot).dispatch_and_wait(_update(11, text="إعادة تسليم")))
+
+    assert bot.deleted == []
+    assert db.get_response_display(CHAT)[0] == generation
+    assert db.get_response_display(CHAT)[1] == (100,)
+    db.close()
+
+
+def test_processed_update_is_rejected_even_above_last_input(tmp_path):
+    bot = FakeBot()
+    db = _seed_input_and_response(tmp_path, bot, 12)
+    db.mark_update_processed(15, "2026-12-19T08:01:00+00:00")
+    generation = db.get_response_display(CHAT)[0]
+
+    asyncio.run(_poller(db, bot).dispatch_and_wait(_update(15, text="مكرر")))
+
+    # 15 > 12 would pass an ordering-only check; durable processed_updates rejects it.
+    assert bot.deleted == []
+    assert db.get_response_display(CHAT)[0] == generation
+    assert db.get_response_display(CHAT)[1] == (100,)
+    db.close()
+
+
+def test_duplicate_update_after_restart_does_not_invalidate(tmp_path):
+    bot = FakeBot()
+    db = _seed_input_and_response(tmp_path, bot, 12)
+    generation = db.get_response_display(CHAT)[0]
+    db.close()
+    reopened = Database(str(tmp_path / "r2.sqlite3"))
+
+    asyncio.run(_poller(reopened, bot).dispatch_and_wait(_update(12, text="مكرر")))
+
+    assert bot.deleted == []
+    assert reopened.get_response_display(CHAT)[0] == generation
+    assert reopened.get_response_display(CHAT)[1] == (100,)
+    reopened.close()
+
+
+def test_genuinely_new_owner_update_invalidates_after_stale_rejection(tmp_path):
+    bot = FakeBot()
+    db = _seed_input_and_response(tmp_path, bot, 12)
+    poller = _poller(db, bot)
+    generation = db.get_response_display(CHAT)[0]
+
+    asyncio.run(poller.dispatch_and_wait(_update(11, text="قديم")))
+    assert bot.deleted == []
+
+    asyncio.run(poller.dispatch_and_wait(_update(13, text="جديد")))
+
+    assert bot.deleted == [(CHAT, 100)]
+    assert db.get_response_display(CHAT)[0] == generation + 1
+    assert db.get_response_display(CHAT)[1] == ()
+    assert [u.update_id for u in poller.application.update_queue.items][-1] == 13
+    db.close()
+
+
+def test_lower_update_after_telegram_random_reset_gap_is_new(tmp_path):
+    bot = FakeBot()
+    seed = _db(tmp_path)
+    seed.begin_response_input(CHAT, 12, "2000-01-01T00:00:00+00:00")
+    seed.close()
+    db = _deliver(tmp_path, bot)
+    generation = db.get_response_display(CHAT)[0]
+
+    # Telegram may choose the next update_id randomly after >= 7 days idle; treat a
+    # lower id then as a new lifecycle instead of blocking new owner input forever.
+    asyncio.run(_poller(db, bot).dispatch_and_wait(_update(5, text="جديد")))
+
+    assert bot.deleted == [(CHAT, 100)]
+    assert db.get_response_display(CHAT)[0] == generation + 1
+    assert db.get_response_display(CHAT)[1] == ()
+    db.close()
+
+
+def test_concurrent_older_update_around_invalidation_boundary(tmp_path):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def gate(_chat_id, message_id):
+        if message_id == 100:
+            started.set()
+            await release.wait()
+
+    bot = FakeBot(on_delete=gate)
+    seed = _db(tmp_path)
+    now = "2026-12-19T08:00:00+00:00"
+    seed.begin_response_input(CHAT, 12, now)
+    seed.mark_update_processed(12, now)
+    seed.close()
+    db = _deliver(tmp_path, bot)
+    generation = db.get_response_display(CHAT)[0]
+
+    async def scenario():
+        newer = asyncio.create_task(
+            response_display.invalidate_previous_response(
+                db, bot, CHAT, update_id=42, now=now
+            )
+        )
+        await started.wait()
+        older = await response_display.invalidate_previous_response(
+            db, bot, CHAT, update_id=41, now=now
+        )
+        assert older is None  # rejected while the newer invalidation is in flight
+        release.set()
+        return await newer
+
+    result = asyncio.run(scenario())
+    assert result == generation + 1
+    assert bot.deleted == [(CHAT, 100)]
+    assert db.get_response_display(CHAT)[0] == generation + 1
+    assert db.get_response_display(CHAT)[1] == ()
+    last = db._conn.execute(
+        "SELECT last_input_update_id FROM agent_response_display WHERE chat_id=?", (CHAT,)
+    ).fetchone()
+    assert last["last_input_update_id"] == 42
+    db.close()
+
+
+def test_concurrent_new_updates_advance_generation_without_double_delete(tmp_path):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def gate(_chat_id, message_id):
+        if message_id == 100:
+            started.set()
+            await release.wait()
+
+    bot = FakeBot(on_delete=gate)
+    seed = _db(tmp_path)
+    now = "2026-12-19T08:00:00+00:00"
+    seed.begin_response_input(CHAT, 12, now)
+    seed.close()
+    db = _deliver(tmp_path, bot)
+    generation = db.get_response_display(CHAT)[0]
+
+    async def scenario():
+        first = asyncio.create_task(
+            response_display.invalidate_previous_response(
+                db, bot, CHAT, update_id=51, now=now
+            )
+        )
+        await started.wait()
+        second = await response_display.invalidate_previous_response(
+            db, bot, CHAT, update_id=52, now=now
+        )
+        assert second == generation + 2
+        release.set()
+        return await first
+
+    first_result = asyncio.run(scenario())
+    assert first_result == generation + 1
+    assert bot.deleted == [(CHAT, 100)]  # old response deleted once
+    assert db.get_response_display(CHAT)[0] == generation + 2
+    assert db.get_response_display(CHAT)[1] == ()
     db.close()

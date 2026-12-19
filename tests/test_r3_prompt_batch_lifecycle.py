@@ -65,12 +65,15 @@ class RecordingClient:
 class RecordingBot:
     """بوت تيليجرام وهمي: بيسجّل الإرسال/الحذف، وبيقدر يفشل عند الطلب."""
 
-    def __init__(self, *, message_id=700, send_error=None, delete_error=None):
+    def __init__(
+        self, *, message_id=700, send_error=None, delete_error=None, delete_errors=None
+    ):
         self.sent = []
         self.deleted = []
         self._message_id = message_id
         self._send_error = send_error
         self._delete_error = delete_error
+        self.delete_errors = dict(delete_errors or {})
 
     async def send_message(self, chat_id=None, text=None, **kw):
         if self._send_error is not None:
@@ -80,8 +83,9 @@ class RecordingBot:
 
     async def delete_message(self, chat_id=None, message_id=None, **kw):
         self.deleted.append((chat_id, message_id))
-        if self._delete_error is not None:
-            raise self._delete_error
+        err = self.delete_errors.get(message_id, self._delete_error)
+        if err is not None:
+            raise err
         return True
 
 
@@ -101,6 +105,34 @@ def _submit(db, bot, oid, client):
     item = db.claim_outbox_by_id(oid, outbox.now_iso())
     assert item is not None
     asyncio.run(_post_claimed(client, db, bot, item))
+
+
+async def _post_and_drain_real_cleanup(db, bot, oid, client):
+    """Run the real inline submission and wait for the real scheduled cleanup task."""
+    outbox._cleanup_keys.clear()
+    item = db.claim_outbox_by_id(oid, outbox.now_iso())
+    assert item is not None
+    await _post_claimed(client, db, bot, item)
+    for _ in range(100):
+        tasks = tuple(outbox._cleanup_tasks)
+        if not tasks:
+            await asyncio.sleep(0)
+            tasks = tuple(outbox._cleanup_tasks)
+        if not tasks:
+            return
+        await asyncio.gather(*tasks, return_exceptions=True)
+    raise AssertionError("cleanup tasks did not finish")
+
+
+def _sent_completion(db, *, ids=(11,), notice_text=EXACT):
+    oid = _pending_row(db, ids=ids)
+    now = outbox.now_iso()
+    assert db.set_outbox_status_if_in(oid, "sending", now, {OUTBOX_PENDING})
+    assert db.complete_outbox_sent(
+        oid, now, chat_id=CHAT, conversation_id=CID, title="شات",
+        last_state="running", submitted_at=now, notice_text=notice_text,
+    )
+    return oid
 
 
 # ---------------------------------------------------------------- window rules
@@ -553,6 +585,367 @@ def test_cleanup_scheduling_is_single_flight_per_outbox_row(tmp_path):
         assert db.get_outbox(oid).status == OUTBOX_PENDING  # التنظيف ما بيلمسش التسليم
     finally:
         db.close()
+
+
+def test_legacy_persisted_notice_text_is_ignored_after_upgrade(tmp_path):
+    path = str(tmp_path / "legacy.sqlite3")
+    db = Database(path)
+    try:
+        oid = _sent_completion(db, notice_text="اتبعت ✅")
+        assert db.get_completion_pending("outbox", oid).notice_text == "اتبعت ✅"
+        db.close()
+        upgraded = Database(path)
+        bot = RecordingBot(message_id=700)
+        did = asyncio.run(
+            outbox.CompletionWorker(None, upgraded, bot)._tick()
+        )
+        assert did is True
+        assert bot.sent == [(CHAT, EXACT)]
+        assert upgraded.get_completion_pending("outbox", oid) is None
+        assert upgraded.get_outbox(oid).status == OUTBOX_SENT
+        upgraded.close()
+    finally:
+        if db._conn:
+            try:
+                db.close()
+            except Exception:
+                pass
+
+
+def test_real_cleanup_keeps_forbidden_confirmation_delete_visible(tmp_path):
+    db = Database(str(tmp_path / "t.sqlite3"))
+    try:
+        oid = _pending_row(db, ids=(11, 12))
+        client = RecordingClient()
+        bot = RecordingBot(
+            message_id=700,
+            delete_errors={700: Forbidden("bot was blocked by the user")},
+        )
+        asyncio.run(_post_and_drain_real_cleanup(db, bot, oid, client))
+        item = db.get_outbox(oid)
+        assert len(client.calls) == 1
+        assert bot.sent == [(CHAT, EXACT)]
+        assert item.status == OUTBOX_SENT
+        assert item.cleanup_state == CLEANUP_FAILED
+        assert item.cleanup_last_error == "confirmation_delete=permanent"
+        assert item.cleanup_attempts == 0  # inline failure is not retried
+        assert (CHAT, 700) in bot.deleted
+        assert (CHAT, 11) in bot.deleted and (CHAT, 12) in bot.deleted
+        assert item.cleanup_confirmation_message_id == 700
+    finally:
+        db.close()
+
+
+def test_real_cleanup_keeps_transient_confirmation_delete_visible(tmp_path):
+    db = Database(str(tmp_path / "t.sqlite3"))
+    try:
+        oid = _pending_row(db, ids=(11,))
+        client = RecordingClient()
+        bot = RecordingBot(
+            message_id=700,
+            delete_errors={700: BadRequest("random transient problem")},
+        )
+        asyncio.run(_post_and_drain_real_cleanup(db, bot, oid, client))
+        item = db.get_outbox(oid)
+        assert len(client.calls) == 1
+        assert item.cleanup_state == CLEANUP_FAILED
+        assert item.cleanup_last_error == "confirmation_delete=transient"
+        assert item.cleanup_attempts == 0
+        assert (CHAT, 11) in bot.deleted
+    finally:
+        db.close()
+
+
+def test_real_cleanup_accepts_already_gone_confirmation(tmp_path):
+    db = Database(str(tmp_path / "t.sqlite3"))
+    try:
+        oid = _pending_row(db, ids=(11,))
+        client = RecordingClient()
+        bot = RecordingBot(
+            message_id=700,
+            delete_errors={700: BadRequest("Message to delete not found")},
+        )
+        asyncio.run(_post_and_drain_real_cleanup(db, bot, oid, client))
+        item = db.get_outbox(oid)
+        assert len(client.calls) == 1
+        assert bot.sent == [(CHAT, EXACT)]
+        assert item.cleanup_state == CLEANUP_DONE
+        assert item.cleanup_last_error is None
+        assert item.cleanup_confirmation_message_id == CLEANUP_CONFIRMATION_HANDLED_INLINE
+        assert (CHAT, 11) in bot.deleted
+    finally:
+        db.close()
+
+
+def test_real_cleanup_missing_confirmation_id_with_owner_ids(tmp_path):
+    db = Database(str(tmp_path / "t.sqlite3"))
+    try:
+        oid = _pending_row(db, ids=(11,))
+
+        class NoIdBot(RecordingBot):
+            async def send_message(self, chat_id=None, text=None, **kw):
+                self.sent.append((chat_id, text))
+                return None
+
+        client = RecordingClient()
+        bot = NoIdBot()
+        asyncio.run(_post_and_drain_real_cleanup(db, bot, oid, client))
+        item = db.get_outbox(oid)
+        assert len(client.calls) == 1
+        assert bot.sent == [(CHAT, EXACT)]
+        assert item.cleanup_state == CLEANUP_FAILED
+        assert item.cleanup_last_error == "confirmation_delete=missing_id"
+        assert item.cleanup_confirmation_message_id is None
+        assert (CHAT, 11) in bot.deleted
+    finally:
+        db.close()
+
+
+def test_real_cleanup_missing_confirmation_id_with_zero_owner_ids(tmp_path):
+    db = Database(str(tmp_path / "t.sqlite3"))
+    try:
+        oid = db.add_or_group_outbox(CID, CHAT, "أ", _iso(T0))  # no owner ids
+
+        class NoIdBot(RecordingBot):
+            async def send_message(self, chat_id=None, text=None, **kw):
+                self.sent.append((chat_id, text))
+                return None
+
+        client = RecordingClient()
+        bot = NoIdBot()
+        asyncio.run(_post_and_drain_real_cleanup(db, bot, oid, client))
+        item = db.get_outbox(oid)
+        assert len(client.calls) == 1
+        assert bot.sent == [(CHAT, EXACT)]
+        assert bot.deleted == []
+        assert item.cleanup_state == CLEANUP_FAILED
+        assert item.cleanup_last_error == "confirmation_delete=missing_id"
+        assert item.cleanup_confirmation_message_id is None
+    finally:
+        db.close()
+
+
+def test_real_cleanup_forbidden_original_deletion_exhausts_without_resubmit(
+    tmp_path, monkeypatch
+):
+    db = Database(str(tmp_path / "t.sqlite3"))
+    try:
+        monkeypatch.setattr(outbox, "CLEANUP_RETRY_DELAY_SECONDS", 0.0)
+        oid = _pending_row(db, ids=(11,))
+        client = RecordingClient()
+        bot = RecordingBot(
+            message_id=700, delete_error=Forbidden("bot was blocked by the user")
+        )
+        asyncio.run(_post_and_drain_real_cleanup(db, bot, oid, client))
+        item = db.get_outbox(oid)
+        assert len(client.calls) == 1  # accepted prompt is never resubmitted
+        assert item.status == OUTBOX_SENT
+        assert item.cleanup_state == CLEANUP_FAILED
+        assert item.cleanup_attempts == outbox.MAX_CLEANUP_ATTEMPTS
+        assert item.cleanup_last_error == "confirmation_delete=permanent"
+    finally:
+        db.close()
+
+
+def test_real_cleanup_restart_preserves_confirmation_failure(tmp_path):
+    path = str(tmp_path / "restart.sqlite3")
+    db = Database(path)
+    oid = _pending_row(db, ids=(11,))
+    client = RecordingClient()
+    bot = RecordingBot(
+        message_id=700,
+        delete_errors={700: Forbidden("bot was blocked by the user")},
+    )
+
+    async def submit_without_running_cleanup():
+        outbox._cleanup_keys.clear()
+        item = db.claim_outbox_by_id(oid, outbox.now_iso())
+        assert item is not None
+        await _post_claimed(client, db, bot, item)
+        # Cancel the scheduled task before it runs: simulate a restart at that point.
+        tasks = tuple(outbox._cleanup_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.sleep(0)
+
+    asyncio.run(submit_without_running_cleanup())
+    assert db.get_outbox(oid).cleanup_state == "originals_pending"
+    assert db.get_outbox(oid).cleanup_last_error == "confirmation_delete=permanent"
+    db.close()
+
+    reopened = Database(path)
+    try:
+        restarted_bot = RecordingBot(
+            message_id=700,
+            delete_errors={700: Forbidden("bot was blocked by the user")},
+        )
+        asyncio.run(_run_persisted_cleanup(reopened, restarted_bot, oid, sleep=_no_sleep))
+        item = reopened.get_outbox(oid)
+        assert item.status == OUTBOX_SENT
+        assert item.cleanup_state == CLEANUP_FAILED
+        assert item.cleanup_last_error == "confirmation_delete=permanent"
+        assert restarted_bot.deleted == [(CHAT, 11)]  # confirmation not retried
+        assert len(client.calls) == 1
+        assert reopened.get_completion_pending("outbox", oid) is None
+    finally:
+        reopened.close()
+
+
+# ------------------------------------------- R3-03 atomic completion ownership
+def test_inline_completion_holds_lease_while_worker_tries_to_deliver(tmp_path):
+    db = Database(str(tmp_path / "t.sqlite3"))
+    try:
+        oid = _pending_row(db, ids=(11,))
+        client = RecordingClient()
+
+        async def scenario():
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            class GateBot(RecordingBot):
+                async def send_message(self, chat_id=None, text=None, **kw):
+                    started.set()
+                    await release.wait()
+                    return await super().send_message(chat_id, text, **kw)
+
+            bot = GateBot()
+            worker = outbox.CompletionWorker(None, db, bot)
+            item = db.claim_outbox_by_id(oid, outbox.now_iso())
+            assert item is not None
+            inline = asyncio.create_task(_post_claimed(client, db, bot, item))
+            await started.wait()
+            # Inline path owns the completion lease; worker and a duplicate callback
+            # must not claim or send while the sender is in flight.
+            assert await worker._tick() is False
+            pending = db.get_completion_pending("outbox", oid)
+            assert pending is not None
+            await outbox._complete_outbox(db, bot, pending)
+            assert bot.sent == []
+            release.set()
+            await inline
+            for _ in range(100):
+                tasks = tuple(outbox._cleanup_tasks)
+                if not tasks:
+                    break
+                await asyncio.gather(*tasks, return_exceptions=True)
+            return bot
+
+        bot = asyncio.run(scenario())
+        assert len(client.calls) == 1
+        assert bot.sent == [(CHAT, EXACT)]
+        assert db.get_completion_pending("outbox", oid) is None
+    finally:
+        db.close()
+
+
+def test_worker_completion_holds_lease_while_inline_path_tries_to_deliver(tmp_path):
+    db = Database(str(tmp_path / "t.sqlite3"))
+    try:
+        oid = _sent_completion(db, ids=(11,))
+        pending = db.get_completion_pending("outbox", oid)
+        assert pending is not None
+
+        async def scenario():
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            class GateBot(RecordingBot):
+                async def send_message(self, chat_id=None, text=None, **kw):
+                    started.set()
+                    await release.wait()
+                    return await super().send_message(chat_id, text, **kw)
+
+            bot = GateBot()
+            worker = outbox.CompletionWorker(None, db, bot)
+            worker_tick = asyncio.create_task(worker._tick())
+            await started.wait()
+            # Worker owns the lease; an inline/direct completion attempt cannot send.
+            await outbox._complete_outbox(db, bot, pending)
+            assert bot.sent == []
+            release.set()
+            await worker_tick
+            return bot
+
+        bot = asyncio.run(scenario())
+        assert bot.sent == [(CHAT, EXACT)]
+        assert db.get_completion_pending("outbox", oid) is None
+    finally:
+        db.close()
+
+
+def test_duplicate_worker_wakeups_send_one_confirmation(tmp_path):
+    db = Database(str(tmp_path / "t.sqlite3"))
+    try:
+        oid = _sent_completion(db, ids=(11,))
+
+        async def scenario():
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            class GateBot(RecordingBot):
+                async def send_message(self, chat_id=None, text=None, **kw):
+                    started.set()
+                    await release.wait()
+                    return await super().send_message(chat_id, text, **kw)
+
+            bot = GateBot()
+            w1 = outbox.CompletionWorker(None, db, bot)
+            w2 = outbox.CompletionWorker(None, db, bot)
+            first = asyncio.create_task(w1._tick())
+            await started.wait()
+            assert await w2._tick() is False
+            release.set()
+            assert await first is True
+            return bot
+
+        bot = asyncio.run(scenario())
+        assert bot.sent == [(CHAT, EXACT)]
+        assert db.get_completion_pending("outbox", oid) is None
+    finally:
+        db.close()
+
+
+def test_completion_lease_recovers_after_restart_and_does_not_strand(tmp_path):
+    path = str(tmp_path / "restart.sqlite3")
+    db = Database(path)
+    oid = _sent_completion(db, ids=(11,))
+    now = outbox.now_iso()
+    lease_until = (
+        datetime.fromisoformat(now) + timedelta(seconds=30)
+    ).isoformat()
+    claimed = db.claim_completion_by_id("outbox", oid, now, lease_until)
+    assert claimed is not None
+    db.close()
+
+    reopened = Database(path)
+    try:
+        bot = RecordingBot()
+        worker = outbox.CompletionWorker(None, reopened, bot)
+        assert worker._claim() is None  # deferred while the lease is valid
+        reopened._conn.execute(
+            "UPDATE completion_pending SET next_attempt_at=? WHERE ref_kind=? AND ref_id=?",
+            ("2000-01-01T00:00:00+00:00", "outbox", oid),
+        )
+        reopened._conn.commit()
+        assert asyncio.run(worker._tick()) is True
+        assert bot.sent == [(CHAT, EXACT)]
+        assert reopened.get_completion_pending("outbox", oid) is None
+        reopened.close()
+
+        after_restart = Database(path)
+        later_bot = RecordingBot()
+        assert asyncio.run(
+            outbox.CompletionWorker(None, after_restart, later_bot)._tick()
+        ) is False
+        assert later_bot.sent == []
+        after_restart.close()
+    finally:
+        try:
+            reopened.close()
+        except Exception:
+            pass
 
 
 def test_deletion_targets_do_not_cross_between_owner_response_and_confirmation(
