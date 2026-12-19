@@ -8199,3 +8199,50 @@ quality gates: OK  (exit 0)
 
 ## Git state
 - No commit/push/PR in this task unless explicitly authorized by the owner.
+
+---
+
+# PROGRESS — OHB2-R3-OWNER-INPUT-CLEANUP-AND-EXACT-EPHEMERAL-CONFIRMATION-REMEDIATION (2026-12-18)
+
+## Stage 1 — Intake and requirements contract
+| Field | Value |
+|---|---|
+| Task ID | `OHB2-R3-OWNER-INPUT-CLEANUP-AND-EXACT-EPHEMERAL-CONFIRMATION-REMEDIATION` |
+| Type | fix (R3 acceptance gaps) — no new feature |
+| Baseline | branch `agent/ohb2-r3-prompt-lifecycle`, HEAD `792ad87d9844a0f729e5d540806b460ab147623f`; `main` = `origin/main` = `bdc2b227bc7425eda647345f8aea0e6664cc3f1d`; tree clean at start |
+| Objective | Close the two confirmed R3 acceptance gaps: (1) owner input must be deleted only after a confirmed OpenHands submission, independent of anything else; (2) the transient success confirmation must be exactly `تم الإرسال بنجاح`. Preserve F-01/R1/R2. |
+| Out of scope | Notion publication (no credentials — BLOCKED), PR/merge/deploy, CI triggers, production Telegram/OpenHands calls, dependency changes |
+
+### Acceptance criteria (this task)
+| # | Criterion | Evidence |
+|---|---|---|
+| 1 | The success confirmation text is exactly `تم الإرسال بنجاح` (constant + emitted message). | E0 + E3 |
+| 2 | Owner messages are deleted only after confirmed acceptance, and deletion is not blocked by a failed confirmation notice. | E3 |
+| 3 | Failed/uncertain/queued batches are never deleted; deletion failures never resubmit; recovery/duplicate updates never resubmit or double-delete. | E3 |
+| 4 | No crossover: confirmation id never enters `telegram_message_ids`/`ack_message_ids`; R2 response-display ids untouched. | E3 |
+| 5 | Test harnesses cannot reach external hosts (Telegram/OpenHands) — enforced, not assumed. | E1 + E3 |
+| 6 | Full suite, pyflakes, compileall, bandit, coverage ratchet, quality gates, `git diff --check` pass. | E1 + E3 + E4 |
+
+## Stage 2 — Design and impact map
+- `bot/outbox.py`: notice constant; `_complete_outbox` now persists + schedules the owner-message cleanup plan **regardless of notice delivery** (the row is already `sent` ⇒ acceptance is authoritative). Order: notice → inline confirmation delete → persist plan → (only if notice delivered) clear completion intent → schedule.
+- `bot/handlers.py`: docstring/comment text updated to the exact contract text.
+- `tests/conftest.py`: autouse guard that fails any `socket.connect`/`connect_ex` to a non-loopback host (loopback allowed for the local HTTP-server test).
+- Rejected: lease/claim on `cleanup_next_at` — it coupled the claim to the wall clock and broke deterministic fake-sleep retries; in-process single-flight is already guaranteed by `_cleanup_keys` (key = outbox id). Cross-process duplicate runners are not a supported deployment (single bot process owns the DB).
+
+## Stage 3 — Tests
+`tests/test_r3_prompt_batch_lifecycle.py` rewritten to 26 tests covering the 22 acceptance checks: window (fixed 2s, no extension, next batch), deletion on success / not on failure / not on uncertain / not while queued, delete-failure without resubmit (bounded to `MAX_CLEANUP_ATTEMPTS` then `failed`), restart recovery, duplicate `update_id`, locally handled command, attachment caption, exact text, one confirmation per batch, no progress messages, inline delete with returned id, permanent/transient delete failure recorded once, missing id not claimed clean, notice-failure still cleans owner messages, durable plan idempotence, single-flight scheduling, concurrent workers submit once, no crossover with R2 ids.
+
+## Stage 4 — Verification evidence
+| # | Class | What ran | Result |
+|---|---|---|---|
+| 1 | E0 | `grep`/read of `_OUTBOX_SENT_NOTICE`, `_complete_outbox`, `_run_persisted_cleanup` | text + flow confirmed |
+| 2 | E3 | `pytest tests/test_r3_prompt_batch_lifecycle.py` | 26 passed |
+| 3 | E3 | focused suites (outbox/handlers/prompt cleanup/durable/grouping/R2/notifier/F01/audit/stabilization) | all pass |
+| 4 | E4 | `pytest -q` (full) | 3525 passed, 60 subtests |
+| 5 | E1 | pyflakes, compileall, bandit, `check_quality_gates.py`, `git diff --check` | all exit 0 |
+| 6 | E4 | `pytest --cov=bot --cov=main` | 90% total (≥ 89.12% baseline) |
+| 7 | — | Notion publication | **BLOCKED** — no Notion credential/MCP available |
+| 8 | — | CI (E5), independent review (E6), owner acceptance (E7), publication (E8) | **NOT RUN** — not authorized by this task |
+
+## Status
+DONE for the code/tests/gates portion of the task; Notion publication BLOCKED (no credentials).

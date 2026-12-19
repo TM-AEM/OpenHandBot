@@ -556,8 +556,8 @@ def test_outbox_confirmed_success_is_sent(tmp_path):
     )
     assert db.get_outbox(oid).status == "sent"
     assert client.sent_prompts == [("c1", "برومت")]
-    # R3: exactly one transient confirmation, then it is deleted immediately.
-    assert [s for s in bot.sent if s == "اتبعت ✅"] == ["اتبعت ✅"]
+    # R3: exactly one transient confirmation (exact contract text), then it is deleted.
+    assert [s for s in bot.sent if s == "تم الإرسال بنجاح"] == ["تم الإرسال بنجاح"]
 
 
 def test_outbox_definite_rejection_is_failed_and_not_retried(tmp_path):

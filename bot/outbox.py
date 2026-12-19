@@ -93,8 +93,9 @@ _TARGET_UNCERTAIN_NOTICE = (
 )
 
 # OHB2-POST-PUB-01/F02: نصوص الإكمال المحلي (ثابتة ⇒ الإشعار القابل للتعافي يعيد نفس النص).
-# OHB2-R3: تأكيد نجاح واحد مختصر لكل دفعة — رسالة عابرة بتتحذف فور إرسالها.
-_OUTBOX_SENT_NOTICE = "اتبعت ✅"
+# OHB2-R3: تأكيد نجاح واحد لكل دفعة — رسالة عابرة بتتحذف فور إرسالها. النص **ثابت
+# بالعقد**: أي تغيير فيه بيكسر قبول R3 (لازم يفضل "تم الإرسال بنجاح" حرفيًا).
+_OUTBOX_SENT_NOTICE = "تم الإرسال بنجاح"
 _CREATION_DONE_LINK_TEMPLATE = "بدأ الشات ✅\n{link}"
 
 # OHB2-TELEGRAM-MESSAGE-CLEANUP: مرحلتان متتاليتان بعد نجاح التسليم.
@@ -475,10 +476,12 @@ async def get_conversation(client, conversation_id: str) -> dict:
 async def _complete_outbox(db, bot, item, base_url: str = "", on_sent=None) -> None:
     """إكمال الأثر المحلي للـ outbox (إشعار) — idempotent وقابل للتعافي.
 
-    بيفترض إن صف `completion_pending` (kind=outbox) مسجّل بالفعل. الترتيب:
-    1) نبعت الإشعار عبر `safe_send_checked_message`، 2) لو الإرسال نجح **بس**
-    نشيل العمل المعلّق، 3) نجدول حذف رسائل المالك الأصلية ثم رسالة التأكيد بعد
-    التأخيرين. لو الإرسال فشل (TelegramError)، بنسيب العمل المعلّق ⇒ تعافٍ لاحق.
+    بيفترض إن صف `completion_pending` (kind=outbox) مسجّل بالفعل، وإن التسليم اتأكد
+    خارجيًا (السجل 'sent'). الترتيب:
+    1) نبعت **تأكيد واحد عابر** عبر `safe_send_checked_message`، 2) لو اتبعت ومعرّفه
+    رجع ⇒ بنحذفه فورًا (محاولة واحدة، بلا إعادة)، 3) بنسجّل خطة حذف رسائل المالك
+    **دايمًا** (التسليم اتأكد بالفعل) ونجدولها، 4) لو الإشعار نجح **بس** نشيل العمل
+    المعلّق (فشل الإشعار ⇒ تعافٍ لاحق، ورسائل المالك بتتحذف برضه).
     الإكمال المحلي **ما بيعملش** أي POST خارجي (at-most-once محفوظ).
     """
     # OHB2-C7: حرس عدم الإحياء — لو الشات اتحذف محليًا (صف الإكمال اتشال في نفس معاملة
@@ -500,63 +503,63 @@ async def _complete_outbox(db, bot, item, base_url: str = "", on_sent=None) -> N
             )
     notice = item.notice_text or _OUTBOX_SENT_NOTICE
     delivered, confirmation = await safe_send_checked_message(bot, item.chat_id, notice)
-    if delivered:
-        # التنظيف يبدأ فقط الآن: بعد تأكيد POST + إرسال التأكيد.
-        try:
-            outbox_item = db.get_outbox(item.ref_id)
-            original_ids = (
-                outbox_item.telegram_message_ids if outbox_item is not None else ()
-            )
-            ack_ids = outbox_item.ack_message_ids if outbox_item is not None else ()
-            confirmation_id = getattr(confirmation, "message_id", None)
-            if not isinstance(confirmation_id, int) or isinstance(confirmation_id, bool):
-                confirmation_id = None
-            if original_ids and confirmation_id is None:
-                log.warning(
-                    "إكمال %s: اتأكد التسليم لكن معرّف رسالة التأكيد غير متاح — "
-                    "حذف التأكيد غير مضمون", item.ref_id,
-                )
-            # R3: التأكيد عابر ⇒ بنحاول حذفه **فورًا** بمعرّفه المرتجع من نفس نداء
-            # الإرسال، بلا انتظار مدّة أو رسالة مالك تانية. محاولة واحدة بس: الفشل
-            # بيتسجّل ومايتعاودش (مفيش حلقة إعادة ولا ادّعاء نجاح).
-            confirmation_outcome = "deleted"
-            if confirmation_id is not None:
-                confirmation_outcome = await _delete_transient_confirmation(
-                    bot, item.chat_id, confirmation_id
-                )
-            # Persist the plan before clearing the completion intent, so a restart can
-            # resume. If this write fails, completion_pending stays and is recovered.
-            # التأكيد مش جزء من الخطة (اتحاول حذفه فوق) ⇒ مفيش إعادة محاولة له.
-            db.begin_outbox_cleanup(
-                item.ref_id,
-                None,
-                now_iso(),
-                delay_seconds=CLEANUP_ORIGINAL_DELAY_SECONDS,
-                confirmation_already_deleted=confirmation_id is not None,
-            )
-            if confirmation_outcome not in ("deleted", "already_gone"):
-                try:
-                    db.note_outbox_cleanup_error(
-                        item.ref_id, f"confirmation_delete={confirmation_outcome}"
-                    )
-                except Exception:  # noqa: BLE001 — التسجيل نفسه مايكسرش التسليم
-                    log.warning("R3: تعذّر تسجيل فشل حذف التأكيد للسجل %s", item.ref_id)
-            db.clear_completion_pending(COMPLETION_KIND_OUTBOX, item.ref_id)
-            schedule_delivery_cleanup(
-                bot,
-                item.chat_id,
-                original_ids,
-                None,
-                key=item.ref_id,
-                ack_message_ids=ack_ids,
-                db=db,
-                outbox_id=item.ref_id,
-            )
-        except Exception as exc:  # noqa: BLE001 — فشل الجدولة لا يغيّر نجاح التسليم
+    # R3: الوصول هنا معناه إن التسليم **اتأكد خارجيًا** (السجل 'sent' + نيّة إكمال).
+    # ⇒ رسائل المالك الأصلية بتتحذف بعد التأكيد ده **دايمًا**، حتى لو إشعار التأكيد نفسه
+    # فشل: فشل الإشعار مش دليل إن البرومت ماتقبلش، وممنوع يخلّي رسائل المالك تفضل.
+    try:
+        outbox_item = db.get_outbox(item.ref_id)
+        original_ids = outbox_item.telegram_message_ids if outbox_item is not None else ()
+        ack_ids = outbox_item.ack_message_ids if outbox_item is not None else ()
+        confirmation_id = getattr(confirmation, "message_id", None)
+        if not isinstance(confirmation_id, int) or isinstance(confirmation_id, bool):
+            confirmation_id = None
+        if delivered and confirmation_id is None:
             log.warning(
-                "تعذّر جدولة حذف رسائل التسليم للسجل %s (%s)",
-                item.ref_id, type(exc).__name__,
+                "إكمال %s: اتأكد التسليم لكن معرّف رسالة التأكيد غير متاح — "
+                "حذف التأكيد غير مضمون", item.ref_id,
             )
+        # R3: التأكيد عابر ⇒ بنحاول حذفه **فورًا** بمعرّفه المرتجع من نفس نداء الإرسال،
+        # بلا انتظار مدّة أو رسالة مالك تانية. محاولة واحدة بس: الفشل بيتسجّل ومايتعاودش.
+        confirmation_outcome = "not_sent"
+        if delivered and confirmation_id is not None:
+            confirmation_outcome = await _delete_transient_confirmation(
+                bot, item.chat_id, confirmation_id
+            )
+        # الخطة بتتسجّل **دايمًا** قبل شيل نيّة الإكمال (تعافي بعد restart):
+        # - الإشعار اتقال ومعرّفه متاح ⇒ اتحذف inline (sentinel) ⇒ مفيش مرحلة تانية.
+        # - الإشعار مااتقالش ⇒ مفيش رسالة تأكيد نحذفها ⇒ sentinel كذلك.
+        # - الإشعار اتقال ومعرّفه مش متاح ⇒ None ⇒ التنظيف يتسجّل فاشل بصدق (مش ندّعي نجاح).
+        db.begin_outbox_cleanup(
+            item.ref_id,
+            None,
+            now_iso(),
+            delay_seconds=CLEANUP_ORIGINAL_DELAY_SECONDS,
+            confirmation_already_deleted=(not delivered) or confirmation_id is not None,
+        )
+        if delivered and confirmation_outcome not in ("deleted", "already_gone"):
+            try:
+                db.note_outbox_cleanup_error(
+                    item.ref_id, f"confirmation_delete={confirmation_outcome}"
+                )
+            except Exception:  # noqa: BLE001 — التسجيل نفسه مايكسرش التسليم
+                log.warning("R3: تعذّر تسجيل فشل حذف التأكيد للسجل %s", item.ref_id)
+        if delivered:
+            db.clear_completion_pending(COMPLETION_KIND_OUTBOX, item.ref_id)
+        schedule_delivery_cleanup(
+            bot,
+            item.chat_id,
+            original_ids,
+            None,
+            key=item.ref_id,
+            ack_message_ids=ack_ids,
+            db=db,
+            outbox_id=item.ref_id,
+        )
+    except Exception as exc:  # noqa: BLE001 — فشل الجدولة لا يغيّر نجاح التسليم
+        log.warning(
+            "تعذّر جدولة حذف رسائل التسليم للسجل %s (%s)",
+            item.ref_id, type(exc).__name__,
+        )
 
 
 async def _complete_creation(db, bot, item, base_url: str = "") -> None:

@@ -12,6 +12,8 @@ from telegram.error import TelegramError
 import bot.handlers as handlers
 from bot import outbox
 from bot.db import (
+    CLEANUP_CONFIRMATION_HANDLED_INLINE,
+    CLEANUP_ORIGINALS_PENDING,
     OUTBOX_SENT,
     OUTBOX_UNKNOWN,
     Database,
@@ -27,7 +29,7 @@ from bot.outbox import (
 CID = "conv-cleanup"
 OWNER = 4242
 TEXT = "برومت مهم"
-EXACT = "اتبعت ✅"  # R3: transient success confirmation
+EXACT = "تم الإرسال بنجاح"  # R3: transient success confirmation (exact contract text)
 
 
 class FakeMessage:
@@ -114,7 +116,10 @@ def _claimed_item(db, *, message_ids=(11,)):
     return oid, item
 
 
-def test_original_not_deleted_when_confirmation_send_fails(tmp_path, monkeypatch):
+def test_owner_messages_are_still_cleaned_when_confirmation_send_fails(tmp_path, monkeypatch):
+    # OHB2-R3: التسليم اتأكد خارجيًا قبل `_complete_outbox` (السجل 'sent') ⇒ رسائل المالك
+    # بتتحذف حتى لو إشعار التأكيد نفسه فشل. الإشعار بيتعاود لاحقًا (completion_pending)،
+    # ومفيش رسالة تأكيد اتبعتت ⇒ مفيش حذف لتأكيد.
     db = _db(tmp_path)
     _, pending = _sent_item(db)
     bot = FakeBot(send_error=TelegramError("telegram down"))
@@ -125,7 +130,11 @@ def test_original_not_deleted_when_confirmation_send_fails(tmp_path, monkeypatch
 
     assert bot.sent == []
     assert bot.deleted == []
-    assert scheduled == []
+    assert len(scheduled) == 1
+    item = db.get_outbox(pending.ref_id)
+    assert item.status == OUTBOX_SENT
+    assert item.cleanup_state == CLEANUP_ORIGINALS_PENDING
+    assert item.cleanup_confirmation_message_id == CLEANUP_CONFIRMATION_HANDLED_INLINE
     assert db.get_completion_pending(COMPLETION_KIND_OUTBOX, pending.ref_id) is not None
 
 
