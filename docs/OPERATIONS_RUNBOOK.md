@@ -111,11 +111,13 @@ python -m pytest -q
   - `PRAGMA journal_mode=WAL` — يسمح بالقراءة أثناء الكتابة (الـ handlers والمراقب
     بيكتبوا في وقت واحد).
   - `PRAGMA busy_timeout=5000` — بدل ما يرمي `database is locked`، بيستنى لحد 5 ثواني.
-  - `CREATE TABLE IF NOT EXISTS` للجداول (المصدر: `bot/db.py::_init_schema`؛ **29** جدول):
+  - `CREATE TABLE IF NOT EXISTS` للجداول (المصدر: `bot/db.py::_init_schema`؛ **33** جدول):
     `watched`, `user_state`, `conversation_views`, `outbox`, `creation_jobs`, `completion_pending`,
     `settings`, `notification_state`, `notifier_pending`, `notifier_retry_not_before`,
     `notification_inbox`, `agent_response_display`, `deleted_conversations`, `processed_updates`,
-    `update_failures`, `update_resolutions`, `attachment_batches`, `attachment_items`,
+    `update_failures`, `update_resolutions`, `update_processing_claims`,
+    `polling_owner_lease`, `polling_lifecycle_resets`, `polling_lifecycle_diagnostics`,
+    `attachment_batches`, `attachment_items`,
     `attachment_message_identity`,
     `auto_review_provider_snapshots`, `auto_reviews`, `auto_review_memberships`,
     `auto_review_pending_memberships`, `auto_review_stages`, `auto_review_evidence`,
@@ -638,9 +640,29 @@ python -m pytest -q tests/test_notifier.py
   idempotency من جانب تيليجرام. نفس الشيء ينطبق على فشل/تأخّر حذف رسالة تأكيد بعد قبولها.
 - **افتراضات التشغيل:** مالك واحد للقاعدة/العملية (عملية بوت واحدة). لا تشغّل أكثر من
   عملية بوت أو نسخة قاعدة على نفس الملف. **إعادة تعيين/تدوير توكن البوت** قد تُعيد
-  تسلسل `update_id`؛ عند تغيير التوكن أو إعادة تهيئة البوت يجب إعادة ضبط حالة الاستطلاع
-  (`settings.acknowledgment_boundary` و`processed_updates` / أحدث مدخلات R2) وفق إجراء
-  تشغيلي صريح، لأن المعرّفات القديمة قد تتصادم مع الجديدة.
+  تسلسل `update_id`؛ استخدم نفس آلية دورة الحياة عبر الأداة المختبَرة
+  `tools/reset_polling_lifecycle.py` (بعد إيقاف البوت، وبنفس `DB_PATH`):
+  `python tools/reset_polling_lifecycle.py --db "$DB_PATH" --reason token_rotation`
+  الأداة ترفع `polling_lifecycle`، تمسح حدّ الإقرار، وتثبّت وقت النشاط — من غير طباعة
+  أو قراءة التوكن. افتراضيًا الصفوف القديمة تفضل **بلوكليست** في `processed_updates` /
+  `update_failures` / `update_resolutions`، فأي رقم قديم يُعاد تسليمه يُرفض ولا يُنفَّذ
+  مرتين؛ ولو رقم جديد اصطدم برقم قديم يُرفض بأمان (fail-safe) بدل إعادة تنفيذ قديمة.
+  **لو التوكن نفسه اتغيّر فعلًا** (مش إعادة تهيئة بنفس التوكن) استخدم
+  `--clear-seen --confirm-token-change` عشان تمسح حالة الديدَب القديمة كمان، لأن أرقام
+  التوكن الجديد قد تتصادم مع القديمة:
+  `TELEGRAM_BOT_TOKEN=... python tools/reset_polling_lifecycle.py --db "$DB_PATH" --reason token_rotation --clear-seen --confirm-token-change`
+  الأداة ترفض `--clear-seen` من غير `--confirm-token-change`، أو من غير
+  `TELEGRAM_BOT_TOKEN` في البيئة، أو لو بصمة التوكن الحالية **مطابقة** للبصمة
+  المحفوظة (نفس التوكن). البصمة SHA-256 فقط — الأداة لا تطبع التوكن ولا تكتبه في القاعدة.
+  ما تستخدمش `--clear-seen` مع نفس التوكن، لأن تحديثات قديمة معلّقة قد تُعاد وتُنفَّذ.
+  لا تعدّل القاعدة يدويًا أثناء تشغيل البوت.
+  - **قفل مالك الاستطلاع:** `polling_owner_lease` بيضمن عملية استطلاع واحدة حيّة. أي
+    عملية تانية بتفشل في أخذ الـ lease بترفض `deleteWebhook`/`getUpdates` (مفيش polling
+    مزدوج)، والـ lease بيُجدَّد دوريًا وبيُحرَّر عند الإغلاق؛ انتهاء الـ lease بعد crash
+    بيسمح للعملية الجديدة بالتعافي.
+  - **ملكية معالجة التحديث:** `update_processing_claims` بيمنع معالجين/عمّال متزامنين من
+    تنفيذ نفس `(update_id, lifecycle)` في نفس الوقت. الملكية بتنتهي بعد TTL أو بتحرير
+    المالك (CAS)؛ انتهاؤها **مش** إقرار ولا نجاح — الحدّ مايتقدّمش إلا بنتيجة دائمة مؤهّلة.
 
 ### رصد وحل أعمال الإكمال المحلي (F02 STABILIZATION)
 
@@ -711,8 +733,13 @@ python -m pytest -q tests/test_notifier.py
   `begin_response_input` يرفض التحديث المعالَج مسبقًا (`processed_updates` أو
   `update_failures`) أو المؤكَّد (`acknowledgment_boundary`) أو الأقدم من آخر مدخل للشات؛
   إعادة التسليم/إعادة التشغيل لا تبدأ جيلًا جديدًا ولا تحذف عرضًا أحدث. استثناء إعادة
-  تعيين تسلسل `update_id` بعد سكون طويل (≥ 7 أيام) يُقبل كدورة جديدة؛ تدوير التوكن يحتاج
-  إعادة ضبط تشغيلية كما هو موضّح في قسم R3 أعلاه. حدود تيليجرام: الحذف مرفوض بعد
+  تعيين تسلسل `update_id` بعد سكون طويل (≥ 7 أيام) يُقبل كدورة جديدة **تلقائيًا**:
+  الـ poller يفحص عند الإقلاع وقبل كل سحب `polling_last_activity_at` (وقت معالجة/مدخل
+  مالك حقيقي، **مش** `agent_response_display.updated_at`)، ولو السكون ≥ 7 أيام يرفع
+  `polling_lifecycle` ويمسح حدّ الإقرار في معاملة واحدة، ثم يسحب بـ `offset=None`
+  فيجلب الرقم الأقل. الصفوف القديمة تفضل بلوكليست. لو وقت النشاط مفقود أو تالف،
+  **مافيش reset تلقائي** (فشل آمن) — استخدم أداة تدوير التوكن أعلاه بعد إيقاف البوت.
+  تدوير التوكن يستخدم نفس الآلية والأداة. حدود تيليجرام: الحذف مرفوض بعد
   **48 ساعة** أو بدون صلاحية؛ الحالة دي بتتسجّل في `last_delete_error` واللوج **بلا إعادة
   محاولة**، ومفيش ادّعاء نجاح. لو `message_ids` فاضية مفيش أي حذف. للفحص: استعلم الجدول
   للقراءة فقط.

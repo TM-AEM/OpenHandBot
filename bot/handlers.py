@@ -849,6 +849,21 @@ async def dedupe_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             )
         raise ApplicationHandlerStop
     if not processed:
+        try:
+            previous_lifecycle = db.update_seen_in_previous_lifecycle(update_id)
+        except Exception:  # noqa: BLE001 — فشل الفحص ⇒ فشل مقفول (مفيش معالجة قديمة)
+            log.exception(
+                "فشل فحص دورة حياة التحديث (%s) — اتوقف معالجة التحديث (فشل مقفول)",
+                update_id,
+            )
+            raise ApplicationHandlerStop
+        if previous_lifecycle:
+            log.warning(
+                "تحديث تيليجرام (%s) شوهد في دورة حياة سابقة — اتخطّى "
+                "(بلوكليست الديدَب بعد reset)",
+                update_id,
+            )
+            raise ApplicationHandlerStop
         return
     log.info("تحديث تيليجرام مكرّر (%s) — اتخطّى قبل أي عملية", update_id)
     # أوقف أي handler تاني (بأي مجموعة) لنفس التحديث المكرّر.
@@ -4227,12 +4242,19 @@ def _updates_status_text(db) -> str:
     legacy_count = db.count_legacy_null_rows(boundary)
     legacy_rows = db.list_legacy_null_rows(boundary) if legacy_count else []
     resolutions = db.list_recent_update_resolutions(5)
+    diagnostics = db.list_polling_diagnostics(3)
     total = count + legacy_count
 
     lines = ["🧭 حالة إقرار التحديثات (قراءة فقط):"]
     lines.append(
         "• الحدّ المحفوظ: " + (str(boundary) if boundary is not None else "لا يوجد (مفيش إقرار مؤكَّد)")
     )
+    for diagnostic in diagnostics:
+        lines.append(
+            f"• تشخيص دورة الحياة: {diagnostic['kind']} | "
+            f"تحديث: {diagnostic['update_id'] if diagnostic['update_id'] is not None else '—'} | "
+            f"{_safe_ts(diagnostic['created_at'])}"
+        )
     if total == 0:
         lines.append("• مفيش تحديثات فاشلة معلّقة. ✅")
     else:

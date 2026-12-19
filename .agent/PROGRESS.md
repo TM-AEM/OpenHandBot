@@ -8313,3 +8313,131 @@ DONE for the code/tests/gates portion of the task; Notion publication BLOCKED (n
 - Status: `DONE` for implementation, tests, docs and local verification at E0/E1/E3/E4. One complete full-suite invocation exited 0: `3544 passed, 1 skipped, 60 subtests passed in 128.50s` with an executable temporary directory.
 - E5 CI: not run (prohibited). E6 independent review: not performed here (fresh reviewer required). E7 owner acceptance: not obtained. Notion: not updated by this task (no publication request).
 - Remaining risks: Telegram has no idempotency key for message sends; a crash after Telegram accepts the transient confirmation but before the local completion row is cleared can resend the confirmation after lease expiry. Deletion after 48h/without rights stays rejected and is reported honestly. Resume of old lower `update_id` after long idle gap is handled; bot-token rotation/reinitialization still needs explicit operational polling-state reset (documented in runbook) because old IDs can collide.
+
+---
+
+# PROGRESS — OHB2-R2-F01-SEVEN-DAY-UPDATE-ID-RESET-END-TO-END-REMEDIATION (2026-12-19)
+
+## Stage 1 — Intake and requirements contract
+
+| Field | Value |
+|---|---|
+| Task ID | `OHB2-R2-F01-SEVEN-DAY-UPDATE-ID-RESET-END-TO-END-REMEDIATION` |
+| Type | fix independently confirmed High finding (R2-F01) |
+| Baseline | `de4deb1d321c68e1dd8f0a74f85e92b499b55d2b` (parent `cae1c7a9c1470732b9b72ee32925de2d2df96d65`), branch `openhands-workspace-2nKZjlEqCl9ZgmRiJod9Ty`, clean before edits |
+| In scope | automatic seven-day lower-`update_id` reset lifecycle, polling bootstrap/loop, dedupe blocklist, token-rotation reset path, regression tests/docs |
+| Out of scope | commit/push/PR/merge/CI/deploy, unrelated refactors, R3 behavior changes |
+
+### Acceptance criteria
+
+| # | Criterion | Evidence |
+|---|---|---|
+| 1 | A lower `update_id` is fetched, accepted, processed, and acknowledged after ≥7 days of inactivity with a real acknowledgement boundary. | E3 `test_seven_day_lower_update_id_is_fetched_accepted_and_acknowledged` |
+| 2 | The reset is atomic, restart-stable, and does not reprocess old processed/failed updates. | E3 reset/restart/blocklist tests |
+| 3 | Missing/malformed activity evidence fails safe (no automatic reset); token rotation uses the same mechanism with an exact tested procedure. | E3 missing/malformed/tool tests |
+| 4 | A reset cannot race with active processing or let an old batch commit into the new lifecycle; interrupted reset rolls back and recovers after restart. | E3 concurrency/interrupted tests |
+| 5 | Existing polling, acknowledgement, R2/R3/F-01 behavior is preserved. | E3 focused 323 passed; E4 full 3562 passed |
+| 6 | Docs/runbook updated; compileall, pyflakes, Bandit, quality gates, `git diff --check` pass. | E1 results below |
+| 7 | Notion task page updated. | **BLOCKED** — no `NOTION*` env, tool, or MCP in this environment |
+
+## Stage 2 — Reproduction and root cause
+
+- **Baseline reproduction (before fix):** `tests/test_f01_seven_day_update_id_reset.py::test_seven_day_lower_update_id_is_fetched_accepted_and_acknowledged` **FAILED** at `assert [u.update_id for u in fetched] == [5]`: bootstrap resumed from `boundary+1 = 13`, so Telegram never returned the lower pending update; `begin_response_input(5)` also returned `None`.
+- **Root cause:** the reset rule was applied only *inside* `begin_response_input` (display invalidation). Polling still started from `boundary+1`, so the lower update was filtered out before it could reach that check. The decision was also tied to display `updated_at` and had no lifecycle boundary.
+- **Fix policy:** one durable `polling_lifecycle`. The poller checks `polling_last_activity_at` at bootstrap and before every fetch; if a current-lifecycle boundary exists and the idle gap is ≥7 days, it atomically increments the lifecycle and clears the boundary. The next fetch uses `offset=None`, so the lower update is delivered. Old `processed_updates` / `update_failures` / `update_resolutions` rows remain a seen-blocklist by default, so old redeliveries are rejected, not reprocessed. Missing/malformed activity evidence means no automatic reset (fail-safe).
+
+## Stage 3 — Implementation and tests
+
+- `bot/db.py`: added `polling_lifecycle`, `polling_lifecycle_started_at`, `polling_lifecycle_previous_boundary`, `polling_last_activity_at`; `lifecycle` columns on `processed_updates`, `update_failures`, `update_resolutions`, `agent_response_display`; lifecycle-aware `begin_response_input`, `commit_batch_outcomes`, `record_response_message`, `mark_update_outcome`, `record_update_failure`, operator/legacy recovery, status queries and pruning; atomic `maybe_reset_polling_lifecycle` / `reset_polling_lifecycle`; previous-lifecycle blocklist helpers.
+- `bot/polling.py`: reset check in `bootstrap` and before each `fetch`; captures the lifecycle before dispatch and passes it to `commit_batch_outcomes`, so an in-flight old batch cannot commit after a reset.
+- `bot/handlers.py`: dedupe guard also stops update IDs seen only in a previous lifecycle (failed/processed/resolution), logging instead of silently processing them.
+- `tools/reset_polling_lifecycle.py`: exact owner procedure for token rotation; `--clear-seen` only for a real token change.
+- `docs/OPERATIONS_RUNBOOK.md`: automatic reset, fail-safe fallback, token-rotation procedure, old-ID blocklist and `--clear-seen` warning.
+- `tests/test_f01_seven_day_update_id_reset.py`: 17 end-to-end tests driving real `TelegramPoller` bootstrap/loop/process and real `Database`; fake transport only. Covers fetch/accept/ack, restart stability, pre-7-day rejection, duplicates, stale redelivery, normal update, missing/malformed activity, old-batch race, active-input race, interrupted reset + restart, token rotation default and `--clear-seen`, previous-lifecycle failure/processed collisions, and loop-before-fetch reset.
+
+## Stage 4 — Verification evidence
+
+| # | Class | Command | Result |
+|---|---|---|---|
+| 1 | E3 | `TMPDIR=/tmp/review-tmp /tmp/review-venv/bin/python -m pytest -q tests/test_f01_seven_day_update_id_reset.py` | `17 passed in 2.52s`, exit 0 |
+| 2 | E3 | `TMPDIR=/tmp/review-tmp ... pytest -q` focused set (F-01 reset, R2 invalidation, R3 lifecycle, manual polling/ack, custom polling, high-ack, status/ack, operator recovery, legacy-null recovery) | `323 passed in 29.98s`, exit 0 |
+| 3 | E4 | `TMPDIR=/tmp/f01-full-tmp /tmp/review-venv/bin/python -m pytest -q` (one complete invocation) | `3562 passed, 60 subtests passed in 282.80s (0:04:42)`, `wait` exit 0 |
+| 4 | E1 | `compileall` | exit 0 |
+| 5 | E1 | `pyflakes bot/ automation/ tools/ main.py tests/` | exit 0 |
+| 6 | E1 | `bandit -r bot/ automation/ tools/ main.py -lll -s B613 -q` | exit 0 |
+| 7 | E1 | `python tools/check_quality_gates.py` | `quality gates: OK`, exit 0 |
+| 8 | E1 | `git diff --check` | exit 0 |
+| 9 | E0 | `git status --porcelain`, `git diff --stat` | 4 modified + 2 new code/docs files; code/docs diff SHA-256 `2dc28353979e2b025fb791b785ba1966ce4a7004ae159e8592b58afae70d41ce` (before this PROGRESS entry) |
+
+## Stage 5 — Code quality / self-review
+
+- Scope stayed on the reset lifecycle and regression tests; no unrelated refactors, dependency changes, or R3 behavior changes.
+- Response display writes use `BEGIN IMMEDIATE` and re-check lifecycle inside the transaction, so a response part cannot overwrite a concurrent reset.
+- Self-review only. This is not independent review (E6), CI (E5), or owner acceptance (E7).
+
+## Stage 6 — Delivery gate
+
+- **Status: `PARTIAL`** — implementation, tests, docs, and local verification are complete; the Notion task-page update is **BLOCKED** (no `NOTION*` environment variable, tool, or MCP in this runtime).
+- **Not verified / not run:** Notion update (BLOCKED); CI (not run — no commit/push); independent review (not performed — same implementation identity); owner acceptance (not granted); production Telegram/OpenHands calls.
+- **Residual risk:** token rotation with `--clear-seen` deletes old dedupe rows by design; use it only when the token actually changed. Same-token reinitialization must not use `--clear-seen`.
+- **Branch/commits:** no commit, no push. Working tree: `bot/db.py`, `bot/handlers.py`, `bot/polling.py`, `docs/OPERATIONS_RUNBOOK.md` modified; `tests/test_f01_seven_day_update_id_reset.py`, `tools/reset_polling_lifecycle.py` new.
+- **Next step:** owner supplies Notion credentials/tool (or accepts a prepared entry) and an independent reviewer verifies the snapshot.
+
+---
+
+# PROGRESS — OHB2-F01-LIFECYCLE-ACKNOWLEDGEMENT-AND-DEDUPLICATION-FAIL-REMEDIATION (2026-12-19)
+
+## Goal
+Remediate the fresh independent review findings: lifecycle-scoped update dedupe, previous-lifecycle
+classification (resolved/unresolved, never `duplicate_completed`), unresolved-collision fail-closed
+boundary, response-display lifecycle scoping, durable processing claims, poller owner lease,
+token-change verification for destructive `clear-seen`, and docs/tests.
+
+## Acceptance criteria
+1. Old/redelivered previous-lifecycle ids never become `duplicate_completed`, never advance the
+   current boundary, and never delete a newer response; unresolved old ids block acknowledgement.
+2. Current failures remain retryable; a current durable success is final; claims do not imply ack.
+3. A previous legacy NULL/failure can be resolved only with an operator resolution scoped to its
+   own lifecycle; evidence remains visible.
+4. Two live pollers cannot both poll (durable lease), and two workers cannot execute the same
+   `(update_id, lifecycle)` concurrently (durable claim with TTL/CAS release).
+5. `clear_seen` is impossible without explicit confirmation plus a verified SHA-256 token change;
+   same-token/missing evidence deletes nothing.
+6. Full suite, compileall, pyflakes, Bandit, pip-audit and quality gates pass.
+
+## Implementation summary
+- `bot/db.py`: lifecycle columns/rebuild migration for `processed_updates`, `update_failures`,
+  `update_resolutions`; lifecycle-aware outcomes/boundary/pruning; previous-lifecycle classifier;
+  unresolved collision diagnostic; response display lifecycle; token fingerprints; owner lease;
+  per-update claims; audited resets.
+- `bot/polling.py`: lease acquisition/heartbeat/release; previous-lifecycle/final/claim-busy dispatch
+  protection; batch lifecycle guard; claim release on retryable outcomes.
+- `bot/handlers.py`: previous-lifecycle dedupe guard; diagnostics in `/updates_status`.
+- `bot/update_outcomes.py`: previous lifecycle categories are explicitly ineligible.
+- `bot/app.py`: records first token fingerprint (never overwrites a different one).
+- `tools/reset_polling_lifecycle.py`: `--clear-seen` requires `--confirm-token-change` + verified
+  SHA-256 token difference; non-destructive default.
+- `docs/OPERATIONS_RUNBOOK.md`: 33-table inventory, lease/claim, token reset procedure.
+- Tests: new `tests/test_f01_seven_day_update_id_reset.py` and
+  `tests/test_f01_lifecycle_concurrency.py`; updated schema counts and one obsolete dispatch
+  expectation for already-durable outcomes.
+
+## Verification evidence
+- `python -m pytest -q --timeout=60` → `3573 passed, 60 subtests passed` (single full invocation).
+- `python -m compileall -q bot automation tools tests main.py` → 0.
+- `python -m pyflakes bot/ automation/ tools/ main.py tests/` → 0.
+- `python -m bandit -q -r bot/ automation/ tools/ main.py -lll -s B613` → 0.
+- `python -m pip_audit -r requirements-dev.txt` → no known vulnerabilities.
+- `python3 tools/check_quality_gates.py` → `quality gates: OK` (G1–G7 PASS).
+- `git diff --check` → 0.
+
+## Not verified / residual
+- E5 CI: not run (not authorized in this session).
+- E6 independent review: this work is implementation; a separate reviewer is still required.
+- No live Telegram E2E; no claim of exactly-once Telegram delivery. A crash after Telegram accepts a
+  message but before the local outcome/claim commit can still duplicate delivery on recovery.
+- `clear_seen` is destructive by design and must only be run after a real token change with the bot
+  stopped; it is gated by fingerprints, not by a Telegram API call.
+
+## Git state
+- Branch: `openhands-workspace-2nKZjlEqCl9ZgmRiJod9Ty`; changes uncommitted (implementation workspace).

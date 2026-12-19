@@ -439,8 +439,8 @@ async def test_unskipped_failure_is_still_dispatched(tmp_path):
     assert db.get_acknowledgment_boundary() is None
 
 
-async def test_rejected_ineligible_is_still_dispatched(tmp_path):
-    """فئة مؤهّلة غير `operator_skipped` (`rejected_ineligible`) مايتغيّرش سلوك إرسالها."""
+async def test_rejected_ineligible_durable_outcome_is_not_dispatched_again(tmp_path):
+    """أي نتيجة دائمة حالية (ومنها `rejected_ineligible`) نهائية ⇒ مفيش dispatch تاني."""
     db = _db(tmp_path)
     db.mark_update_outcome(12, NOW, uo.REJECTED_INELIGIBLE, reason="text_document_too_large")
 
@@ -448,7 +448,7 @@ async def test_rejected_ineligible_is_still_dispatched(tmp_path):
         return None
 
     app = await _run_cycle(db, _ok, [12])
-    assert app.calls == 1
+    assert app.calls == 0
     assert db.update_outcome(12) == uo.REJECTED_INELIGIBLE
 
 

@@ -22,7 +22,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import signal
+import uuid
 
 from telegram.error import TelegramError
 
@@ -42,6 +44,13 @@ POLL_TIMEOUT_SECONDS = 30
 # حدود إعادة المحاولة على الأخطاء العابرة (شبكة/تيليجرام).
 BACKOFF_START_SECONDS = 1.0
 BACKOFF_MAX_SECONDS = 30.0
+# Defaults: a short, heartbeated poller lease and a longer per-update claim.
+LEASE_TTL_SECONDS = 300.0
+CLAIM_TTL_SECONDS = 3600.0
+
+
+class PollingOwnershipError(RuntimeError):
+    """Another live process owns the polling lease; this process must not poll."""
 
 
 class TelegramPoller:
@@ -59,11 +68,22 @@ class TelegramPoller:
         *,
         allowed_updates: tuple[str, ...] = ALLOWED_UPDATES,
         poll_timeout: int = POLL_TIMEOUT_SECONDS,
+        owner_id: str | None = None,
+        lease_ttl_seconds: float = LEASE_TTL_SECONDS,
+        claim_ttl_seconds: float = CLAIM_TTL_SECONDS,
     ) -> None:
         self.application = application
         self.db = db
         self.allowed_updates = tuple(allowed_updates)
         self.poll_timeout = poll_timeout
+        # Lease owner is process-scoped by default: two processes cannot both poll,
+        # while two pollers in the same process are still separated by per-update claims.
+        self.lease_owner_id = owner_id or f"poller-pid-{os.getpid()}"
+        self.claim_owner_id = f"{self.lease_owner_id}:{uuid.uuid4()}"
+        self.lease_ttl_seconds = float(lease_ttl_seconds)
+        self.claim_ttl_seconds = float(claim_ttl_seconds)
+        self._lease_acquired = False
+        self._lease_ok = True
         # الـ offset اللي هنبعت به في `getUpdates` الجاي. None = «من أقدم تحديث غير مؤكَّد»
         # (تيليجرام مايأكّدش حاجة لما نبعت None ⇒ المعلّق محفوظ).
         self._next_offset: int | None = None
@@ -75,13 +95,66 @@ class TelegramPoller:
         """يطلب إيقاف الحلقة (بيستخدمه معالج الإشارة أو الاختبار)."""
         self._stop.set()
 
+    def _ensure_lease(self) -> None:
+        """Acquire or renew the poller-owner lease; refuse to poll without it."""
+        if self.db.acquire_polling_lease(
+            self.lease_owner_id, outbox.now_iso(), self.lease_ttl_seconds
+        ):
+            self._lease_acquired = True
+            self._lease_ok = True
+            return
+        self._lease_ok = False
+        raise PollingOwnershipError(
+            "poller lease is held by another live process; refusing to poll"
+        )
+
+    async def _lease_heartbeat(self) -> None:
+        interval = max(1.0, self.lease_ttl_seconds / 3.0)
+        while not self._stop.is_set():
+            await asyncio.sleep(interval)
+            if self._stop.is_set():
+                return
+            try:
+                ok = self.db.renew_polling_lease(
+                    self.lease_owner_id, outbox.now_iso(), self.lease_ttl_seconds
+                )
+            except Exception as exc:  # noqa: BLE001 — lease renewal failure must stop work
+                log.error(
+                    "R2-F01: تعذّر تجديد lease الاستطلاع (%s) — إيقاف الحلقة",
+                    type(exc).__name__,
+                )
+                ok = False
+            if not ok:
+                self._lease_ok = False
+                self._stop.set()
+                log.error(
+                    "R2-F01: lease الاستطلاع مش مملوك لنا — إيقاف الحلقة (مفيش polling مزدوج)"
+                )
+                return
+
     async def bootstrap(self) -> None:
         """إقلاع آمن: `deleteWebhook(drop_pending_updates=False)` ثم حساب offset البداية.
 
-        **مابيمسحش** المعلّق أبدًا (D2). لو فيه حدّ دائم `B` ⇒ نستأنف من `B+1`؛ لو مفيش ⇒
-        `None` (من أقدم غير مؤكَّد) ⇒ **حفظ المعلّق**. ما بنستنتجش «تثبيت جديد» من غياب الحدّ.
+        **مابيمسحش** المعلّق أبدًا (D2). قبل حساب الـ offset بيفحص R2-F01: لو آخر نشاط
+        معالجة حقيقي أقدم من 7 أيام وحدّ الإقرار موجود، بيعمل reset ذرّي لدورة الحياة
+        ويمسح الحدّ. بعد كده: لو فيه حدّ دائم `B` ⇒ نستأنف من `B+1`؛ لو مفيش ⇒ `None`
+        (من أقدم غير مؤكَّد) ⇒ **حفظ المعلّق**. ما بنستنتجش «تثبيت جديد» من غياب الحدّ.
         """
+        # Acquire first: a second live process must not delete the webhook or poll.
+        self._ensure_lease()
         await self._delete_webhook_with_retry()
+        try:
+            if self.db.maybe_reset_polling_lifecycle(outbox.now_iso()):
+                log.info(
+                    "R2-F01: إعادة ضبط دورة الاستطلاع عند الإقلاع — "
+                    "offset البداية=None لجلب أول تحديث من الدورة الجديدة"
+                )
+        except Exception as exc:  # noqa: BLE001 — فحص إعادة الضبط مايمنعش الإقلاع
+            log.warning(
+                "R2-F01: تعذّر فحص إعادة ضبط دورة الاستطلاع عند الإقلاع (%s) — "
+                "هيتم الفحص في الحلقة",
+                type(exc).__name__,
+            )
         boundary = self.db.get_acknowledgment_boundary()
         self._next_offset = None if boundary is None else boundary + 1
         log.info(
@@ -115,7 +188,36 @@ class TelegramPoller:
             except (NotImplementedError, RuntimeError):  # ويندوز/لوب مخصّص
                 pass
         await self.bootstrap()
-        while not self._stop.is_set():
+        # A monkeypatched bootstrap in tests may not acquire; ensure here as well.
+        self._ensure_lease()
+        heartbeat = asyncio.create_task(self._lease_heartbeat())
+        try:
+            await self._poll_loop()
+        finally:
+            heartbeat.cancel()
+            try:
+                await heartbeat
+            except asyncio.CancelledError:
+                pass
+            if self._lease_acquired:
+                self.db.release_polling_lease(self.lease_owner_id)
+                self._lease_acquired = False
+
+    async def _poll_loop(self) -> None:
+        while not self._stop.is_set() and self._lease_ok:
+            try:
+                if self.db.maybe_reset_polling_lifecycle(outbox.now_iso()):
+                    self._next_offset = None
+                    log.info(
+                        "R2-F01: إعادة ضبط دورة الاستطلاع أثناء التشغيل — "
+                        "offset=None لجلب أول تحديث من الدورة الجديدة"
+                    )
+            except Exception as exc:  # noqa: BLE001 — فحص إعادة الضبط مايوقفش السحب
+                log.warning(
+                    "R2-F01: تعذّر فحص إعادة ضبط دورة الاستطلاع (%s) — "
+                    "هيتم إعادة الفحص في الدورة الجاية",
+                    type(exc).__name__,
+                )
             try:
                 updates = await self.fetch()
             except TelegramError as exc:
@@ -162,6 +264,8 @@ class TelegramPoller:
         **OD-02 Option B:** تحديث اتسجّل له `operator_skipped` نهائيًّا **مايتوزّعش** تاني؛
         النتيجة المحفوظة بتتقرا في `collect_outcomes` عاديًّا فالحدّ يتقدّم.
         """
+        batch_lifecycle = self.db.get_polling_lifecycle()
+        self.db.prune_expired_update_claims(outbox.now_iso())
         for update in updates:
             update_id = getattr(update, "update_id", None)
             if self._is_operator_skipped(update_id):
@@ -170,9 +274,59 @@ class TelegramPoller:
                     update_id,
                 )
                 continue
-            await self.dispatch_and_wait(update)
+            claimed = False
+            if isinstance(update_id, int):
+                claim = self.db.claim_update_processing(
+                    batch_lifecycle,
+                    update_id,
+                    self.claim_owner_id,
+                    outbox.now_iso(),
+                    self.claim_ttl_seconds,
+                )
+                if claim in (
+                    self.db.CLAIM_PREVIOUS_LIFECYCLE,
+                    self.db.CLAIM_FINAL,
+                ):
+                    if claim == self.db.CLAIM_PREVIOUS_LIFECYCLE:
+                        log.warning(
+                            "R2-F01: update_id=%s موجود في دورة سابقة — "
+                            "مرفوض للـdispatch التلقائي؛ الحالة محفوظة للمشغّل",
+                            update_id,
+                        )
+                    else:
+                        log.info(
+                            "تخطّي dispatch للتحديث %s (claim=%s) — القرار محفوظ.",
+                            update_id,
+                            claim,
+                        )
+                    continue
+                if claim == self.db.CLAIM_BUSY:
+                    log.warning(
+                        "التحديث %s قيد التنفيذ عند مالك آخر — مفيش dispatch مزدوج.",
+                        update_id,
+                    )
+                    continue
+                claimed = claim == self.db.CLAIM_ACQUIRED
+            try:
+                await self.dispatch_and_wait(update)
+            except Exception:
+                if claimed:
+                    self.db.release_update_claim(
+                        batch_lifecycle, update_id, self.claim_owner_id
+                    )
+                raise
+            if claimed:
+                outcome = self.db.update_outcome(update_id, batch_lifecycle)
+                if outcome is None or not update_outcomes.is_ack_eligible(outcome):
+                    # No durable ack (or a retryable failure): release so the next
+                    # cycle can retry. A success stays claimed until the atomic commit.
+                    self.db.release_update_claim(
+                        batch_lifecycle, update_id, self.claim_owner_id
+                    )
         pairs = self.collect_outcomes(updates)
-        new_boundary = self.db.commit_batch_outcomes(pairs, outbox.now_iso())
+        new_boundary = self.db.commit_batch_outcomes(
+            pairs, outbox.now_iso(), lifecycle=batch_lifecycle
+        )
         self.advance_offset(new_boundary)
         if new_boundary is None and updates:
             # حجب head-of-line مقصود (fail-closed): أول تحديث غير مؤهّل بيمنع تقدّم الحدّ ⇒

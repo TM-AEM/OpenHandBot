@@ -1347,6 +1347,7 @@ class Database:
                 message_ids          TEXT NOT NULL DEFAULT '[]',
                 last_input_update_id INTEGER,
                 last_input_at        TEXT,
+                lifecycle            INTEGER NOT NULL DEFAULT 0,
                 last_delete_error    TEXT,
                 updated_at           TEXT NOT NULL
             );
@@ -1400,27 +1401,34 @@ class Database:
             -- exactly-once خارجي (نفس عقد المشروع الموثّق). `processed_at` وصفى للتشغيل
             -- والتنظيف. `CREATE TABLE IF NOT EXISTS` ⇒ إضافي وغير مدمّر للقواعد القديمة.
             CREATE TABLE IF NOT EXISTS processed_updates (
-                update_id    INTEGER PRIMARY KEY,
+                update_id    INTEGER NOT NULL,
                 processed_at TEXT NOT NULL,
                 -- OHB2-MANUAL-POLLING-OUTCOME: فئة النتيجة الدائمة. NULL للصفوف القديمة
                 -- (= غير مؤهّلة للإقرار، fail-closed) لحد ما تُكتب مع العملية الدائمة.
-                outcome      TEXT
+                outcome      TEXT,
+                -- OHB2-R2-F01: دورة الحياة اللي كتبت الصف. الصفوف القديمة = 0.
+                lifecycle    INTEGER NOT NULL DEFAULT 0,
+                -- OHB2-F01-LIFECYCLE-ACK: الهوية الفعلية هي (update_id, lifecycle)؛
+                -- نفس رقم تيليجرام يمكن أن يظهر في دورة حياة جديدة بعد reset.
+                PRIMARY KEY (update_id, lifecycle)
             );
             -- OHB2-MANUAL-POLLING-OUTCOME: سجل الفشل الدائم للتحديثات اللي **مالهاش** عمل
             -- دائم (تحديث مرفوض/غير مدعوم، أو handler فشل/ابتلع استثناء). وجود صف هنا = فيه
             -- قرار مُوثَّق (fail-closed: مايتقبلش كنجاح). منفصل عن `processed_updates` عشان
             -- ما نغيّرش دلالات الديدَب القائمة. `CREATE TABLE IF NOT EXISTS` ⇒ إضافي.
             CREATE TABLE IF NOT EXISTS update_failures (
-                update_id   INTEGER PRIMARY KEY,
+                update_id   INTEGER NOT NULL,
                 outcome     TEXT NOT NULL,
                 reason      TEXT,
-                failed_at   TEXT NOT NULL
+                failed_at   TEXT NOT NULL,
+                lifecycle   INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (update_id, lifecycle)
             );
             -- OHB2-F01 (OD-1/OD-8): سجل تدقيق **إضافي فقط** لقرارات المشغّل على تحديثات
             -- فاشلة. append-only من ناحية الكود (مفيش UPDATE/DELETE)، و`update_failures`
             -- مايتغيّرش إطلاقًا ⇒ دليل الفشل الأصلي (outcome + reason + failed_at) محفوظ
-            -- بايت-ببايت. الفهرس الفريد على (update_id, action) بيخلّي **القرار الأول**
-            -- غير قابل للتغيير وبيمنع أي قرار مكرّر/متزامن (idempotent).
+            -- بايت-ببايت. الفهرس الفريد على (update_id, action, lifecycle) بيخلّي **القرار
+            -- الأول** غير قابل للتغيير وبيمنع أي قرار مكرّر/متزامن (idempotent).
             -- `CREATE TABLE IF NOT EXISTS` ⇒ إضافي وغير مدمّر للقواعد القديمة.
             CREATE TABLE IF NOT EXISTS update_resolutions (
                 id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1429,10 +1437,54 @@ class Database:
                 prior_outcome TEXT NOT NULL,
                 reason        TEXT NOT NULL,
                 actor_id      INTEGER NOT NULL,
-                created_at    TEXT NOT NULL
+                created_at    TEXT NOT NULL,
+                lifecycle     INTEGER NOT NULL DEFAULT 0
             );
             CREATE UNIQUE INDEX IF NOT EXISTS idx_update_resolutions_once
-                ON update_resolutions(update_id, action);
+                ON update_resolutions(update_id, action, lifecycle);
+            -- OHB2-F01-LIFECYCLE-ACK: claim دائم قبل dispatch. وجوده يعني «قيد التنفيذ»
+            -- فقط، وليس إقرارًا. ينتهي بالمهلة بعد crash، ولا يتحوّل تلقائيًا إلى completed.
+            CREATE TABLE IF NOT EXISTS update_processing_claims (
+                lifecycle    INTEGER NOT NULL,
+                update_id    INTEGER NOT NULL,
+                owner_id     TEXT NOT NULL,
+                claimed_at   TEXT NOT NULL,
+                expires_at   TEXT NOT NULL,
+                PRIMARY KEY (lifecycle, update_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_update_claims_expiry
+                ON update_processing_claims(expires_at);
+            -- OHB2-F01-LIFECYCLE-ACK: مالك الاستطلاع الواحد. lease منتهي = قابل للاستحواذ
+            -- بعد crash؛ لا يوجد مسار يسمح لمالك ثانٍ بالعمل أثناء صلاحية الـlease.
+            CREATE TABLE IF NOT EXISTS polling_owner_lease (
+                lease_key   TEXT PRIMARY KEY CHECK (lease_key = 'poller'),
+                owner_id    TEXT NOT NULL,
+                acquired_at TEXT NOT NULL,
+                heartbeat_at TEXT NOT NULL,
+                expires_at  TEXT NOT NULL
+            );
+            -- تدقيق عمليات إعادة ضبط/تدوير دورة الحياة. لا يحتوي توكن أو أي سر؛ فقط
+            -- بصمات SHA-256 (إن وُجدت) وسبب/دليل العملية.
+            CREATE TABLE IF NOT EXISTS polling_lifecycle_resets (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                reset_at      TEXT NOT NULL,
+                reason        TEXT NOT NULL,
+                lifecycle_before INTEGER NOT NULL,
+                lifecycle_after  INTEGER NOT NULL,
+                clear_seen    INTEGER NOT NULL DEFAULT 0,
+                token_fingerprint_before TEXT,
+                token_fingerprint_after  TEXT,
+                evidence      TEXT
+            );
+            -- تشخيصات عوائق الدورة الحالية (مثل unresolved قديم يمنع أمان offset).
+            CREATE TABLE IF NOT EXISTS polling_lifecycle_diagnostics (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind       TEXT NOT NULL,
+                update_id  INTEGER,
+                detail     TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE(kind, update_id)
+            );
             -- OHB2-P0-A0 (المخطّط فقط): حالة الدفعة/العنصر المحلية للمرفقات في قاعدة
             -- SQLite القائمة (نفس المالك — I2/I3/I5، بلا قاعدة ثانية/عمّال/مجدول).
             -- الدفعة **client-side** (I4/I6/§8.4): `t0` ختم UTC مطلق لأول ملف،
@@ -1857,6 +1909,20 @@ class Database:
         pu_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(processed_updates)")}
         if pu_cols and "outcome" not in pu_cols:
             self._conn.execute("ALTER TABLE processed_updates ADD COLUMN outcome TEXT")
+        if pu_cols and "lifecycle" not in pu_cols:
+            self._conn.execute(
+                "ALTER TABLE processed_updates ADD COLUMN lifecycle INTEGER NOT NULL DEFAULT 0"
+            )
+        uf_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(update_failures)")}
+        if uf_cols and "lifecycle" not in uf_cols:
+            self._conn.execute(
+                "ALTER TABLE update_failures ADD COLUMN lifecycle INTEGER NOT NULL DEFAULT 0"
+            )
+        ur_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(update_resolutions)")}
+        if ur_cols and "lifecycle" not in ur_cols:
+            self._conn.execute(
+                "ALTER TABLE update_resolutions ADD COLUMN lifecycle INTEGER NOT NULL DEFAULT 0"
+            )
         agent_display_cols = {
             r["name"] for r in self._conn.execute(
                 "PRAGMA table_info(agent_response_display)"
@@ -1865,6 +1931,10 @@ class Database:
         if agent_display_cols and "last_input_at" not in agent_display_cols:
             self._conn.execute(
                 "ALTER TABLE agent_response_display ADD COLUMN last_input_at TEXT"
+            )
+        if agent_display_cols and "lifecycle" not in agent_display_cols:
+            self._conn.execute(
+                "ALTER TABLE agent_response_display ADD COLUMN lifecycle INTEGER NOT NULL DEFAULT 0"
             )
         # OHB2-07: معرّف العملية اللي العميل يولّده (idempotency). عمود إضافي nullable،
         # والصفوف القديمة بتاخد NULL (مفيش فقد بيانات، والسلوك القديم زي ما هو).
@@ -2317,6 +2387,140 @@ class Database:
             END;
             """
         )
+        self._ensure_lifecycle_aware_update_tables()
+
+    def _ensure_lifecycle_aware_update_tables(self) -> None:
+        """Rebuild the update identity tables once to `(update_id, lifecycle)`.
+
+        The original tables used `update_id` as the sole primary key. That made it
+        impossible to represent a valid new-lifecycle update whose Telegram id
+        collides with an old record. The rebuild copies every existing row
+        unchanged (missing lifecycle becomes 0), preserves failure evidence and
+        resolution ids, and never deletes history.
+        """
+        processed_pk = [
+            r["name"]
+            for r in self._conn.execute("PRAGMA table_info(processed_updates)")
+            if int(r["pk"]) > 0
+        ]
+        failure_pk = [
+            r["name"]
+            for r in self._conn.execute("PRAGMA table_info(update_failures)")
+            if int(r["pk"]) > 0
+        ]
+        resolution_index_cols: list[str] = []
+        for idx in self._conn.execute("PRAGMA index_list(update_resolutions)").fetchall():
+            if idx["name"] == "idx_update_resolutions_once":
+                resolution_index_cols = [
+                    r["name"]
+                    for r in self._conn.execute(
+                        "PRAGMA index_info(idx_update_resolutions_once)"
+                    )
+                ]
+                break
+        need_processed = set(processed_pk) != {"update_id", "lifecycle"}
+        need_failures = set(failure_pk) != {"update_id", "lifecycle"}
+        need_resolutions = set(resolution_index_cols) != {
+            "update_id",
+            "action",
+            "lifecycle",
+        }
+        if not (need_processed or need_failures or need_resolutions):
+            return
+        # `_migrate` may have pending additive ALTERs. Commit them before opening the
+        # explicit rebuild transaction; the rebuild itself remains all-or-nothing.
+        self._conn.commit()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            if need_processed:
+                old_cols = {
+                    r["name"]
+                    for r in self._conn.execute("PRAGMA table_info(processed_updates)")
+                }
+                self._conn.execute(
+                    "ALTER TABLE processed_updates RENAME TO processed_updates_legacy_lifecycle"
+                )
+                self._conn.execute(
+                    "CREATE TABLE processed_updates ("
+                    " update_id INTEGER NOT NULL,"
+                    " processed_at TEXT NOT NULL,"
+                    " outcome TEXT,"
+                    " lifecycle INTEGER NOT NULL DEFAULT 0,"
+                    " PRIMARY KEY (update_id, lifecycle)"
+                    ")"
+                )
+                outcome_expr = "outcome" if "outcome" in old_cols else "NULL"
+                lifecycle_expr = "COALESCE(lifecycle, 0)" if "lifecycle" in old_cols else "0"
+                self._conn.execute(
+                    "INSERT INTO processed_updates"
+                    "(update_id, processed_at, outcome, lifecycle) "
+                    f"SELECT update_id, processed_at, {outcome_expr}, {lifecycle_expr} "
+                    "FROM processed_updates_legacy_lifecycle"
+                )
+                self._conn.execute("DROP TABLE processed_updates_legacy_lifecycle")
+            if need_failures:
+                old_cols = {
+                    r["name"]
+                    for r in self._conn.execute("PRAGMA table_info(update_failures)")
+                }
+                self._conn.execute(
+                    "ALTER TABLE update_failures RENAME TO update_failures_legacy_lifecycle"
+                )
+                self._conn.execute(
+                    "CREATE TABLE update_failures ("
+                    " update_id INTEGER NOT NULL,"
+                    " outcome TEXT NOT NULL,"
+                    " reason TEXT,"
+                    " failed_at TEXT NOT NULL,"
+                    " lifecycle INTEGER NOT NULL DEFAULT 0,"
+                    " PRIMARY KEY (update_id, lifecycle)"
+                    ")"
+                )
+                lifecycle_expr = "COALESCE(lifecycle, 0)" if "lifecycle" in old_cols else "0"
+                self._conn.execute(
+                    "INSERT INTO update_failures"
+                    "(update_id, outcome, reason, failed_at, lifecycle) "
+                    f"SELECT update_id, outcome, reason, failed_at, {lifecycle_expr} "
+                    "FROM update_failures_legacy_lifecycle"
+                )
+                self._conn.execute("DROP TABLE update_failures_legacy_lifecycle")
+            if need_resolutions:
+                old_cols = {
+                    r["name"]
+                    for r in self._conn.execute("PRAGMA table_info(update_resolutions)")
+                }
+                self._conn.execute("DROP INDEX IF EXISTS idx_update_resolutions_once")
+                self._conn.execute(
+                    "ALTER TABLE update_resolutions RENAME TO update_resolutions_legacy_lifecycle"
+                )
+                self._conn.execute(
+                    "CREATE TABLE update_resolutions ("
+                    " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                    " update_id INTEGER NOT NULL,"
+                    " action TEXT NOT NULL CHECK (action IN ('skip')),"
+                    " prior_outcome TEXT NOT NULL,"
+                    " reason TEXT NOT NULL,"
+                    " actor_id INTEGER NOT NULL,"
+                    " created_at TEXT NOT NULL,"
+                    " lifecycle INTEGER NOT NULL DEFAULT 0"
+                    ")"
+                )
+                lifecycle_expr = "COALESCE(lifecycle, 0)" if "lifecycle" in old_cols else "0"
+                self._conn.execute(
+                    "INSERT INTO update_resolutions"
+                    "(id, update_id, action, prior_outcome, reason, actor_id, created_at, lifecycle) "
+                    "SELECT id, update_id, action, prior_outcome, reason, actor_id, created_at, "
+                    f"{lifecycle_expr} FROM update_resolutions_legacy_lifecycle"
+                )
+                self._conn.execute("DROP TABLE update_resolutions_legacy_lifecycle")
+                self._conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_update_resolutions_once "
+                    "ON update_resolutions(update_id, action, lifecycle)"
+                )
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
 
     # ------------------------------------------------- attachment batches (OHB2-P0-A0)
     def create_attachment_batch(
@@ -4660,16 +4864,20 @@ class Database:
     # `update_id` فريد على مستوى تيليجرام، فالإدراج ذرّي (`INSERT OR IGNORE`) بيخلّي أول
     # معالج يفوز والبقية تُرفض قبل أي عملية خارجية. ده **كشف تكرار**، مش ضمان exactly-once
     # خارجي (نفس عقد المشروع: at-most-once + تسوية يدوية للنتائج الغامضة).
-    def update_is_processed(self, update_id: int) -> bool:
-        """هل التحديث مسجّل «معالَج» بالفعل؟ (فحص قراءة فقط، بدون أي كتابة).
+    def update_is_processed(
+        self, update_id: int, lifecycle: int | None = None
+    ) -> bool:
+        """هل التحديث مسجّل «معالَج» **في دورة الحياة المطلوبة**؟ (قراءة فقط).
 
-        P1: الحاجز بقى **فحص قراءة** — التسجيل نفسه بيحصل **ذرّيًا مع كتابة السجل الدائم**
-        جوه معاملة `add_or_group_outbox`/`add_creation_job`. كده مايحصلش أبدًا إن تحديث
-        يتسجّل «معالَج» من غير ما يكون سجله الدائم اتكتب: إما الاتنين يتكتبوا مع بعض (نفس
-        المعاملة)، أو ولا واحد (لو العملية ماتت/فشلت قبل الـ commit) ⇒ إعادة التسليم بتنفّذ.
+        الهوية هي `(update_id, lifecycle)`. الافتراضي هو الدورة الحالية، لأن صفًا من
+        دورة سابقة لا يجعل رقمًا جديدًا «معالَجًا» في الدورة الجديدة.
         """
+        target = (
+            self.get_polling_lifecycle() if lifecycle is None else int(lifecycle)
+        )
         row = self._conn.execute(
-            "SELECT 1 FROM processed_updates WHERE update_id=?", (int(update_id),)
+            "SELECT 1 FROM processed_updates WHERE update_id=? AND lifecycle=?",
+            (int(update_id), target),
         ).fetchone()
         return row is not None
 
@@ -4680,10 +4888,13 @@ class Database:
         اختبارات الحاجز)؛ المسار الحقيقي في البوت بيسجّل ذرّيًا مع السجل الدائم عبر
         `_mark_processed_nocommit` جوه معاملة كتابة العملية.
         """
+        lifecycle = self.get_polling_lifecycle()
         cur = self._conn.execute(
-            "INSERT OR IGNORE INTO processed_updates(update_id, processed_at) VALUES(?, ?)",
-            (int(update_id), now),
+            "INSERT OR IGNORE INTO processed_updates(update_id, processed_at, lifecycle) "
+            "VALUES(?, ?, ?)",
+            (int(update_id), now, lifecycle),
         )
+        self._set_setting_nocommit(self.POLLING_LAST_ACTIVITY_AT_KEY, now)
         self._conn.commit()
         return cur.rowcount == 1
 
@@ -4700,13 +4911,17 @@ class Database:
         مسجّل قبل كده (مسار تكرار/تزامن)، بنرقّي النتيجة بـ COALESCE (مفيش clobber بقيمة
         NULL) من غير ما نلمس `processed_at`.
         """
+        self._set_setting_nocommit(self.POLLING_LAST_ACTIVITY_AT_KEY, now)
         if update_id is None:
             return
+        lifecycle = self._get_polling_lifecycle_in_txn(self._conn)
         self._conn.execute(
-            "INSERT INTO processed_updates(update_id, processed_at, outcome) VALUES(?, ?, ?) "
-            "ON CONFLICT(update_id) DO UPDATE SET "
-            "outcome=COALESCE(excluded.outcome, processed_updates.outcome)",
-            (int(update_id), now, outcome),
+            "INSERT INTO processed_updates(update_id, processed_at, outcome, lifecycle) "
+            "VALUES(?, ?, ?, ?) "
+            "ON CONFLICT(update_id, lifecycle) DO UPDATE SET "
+            "outcome=COALESCE(excluded.outcome, processed_updates.outcome) "
+            "WHERE processed_updates.lifecycle=excluded.lifecycle",
+            (int(update_id), now, outcome, lifecycle),
         )
 
     # ---------------------------------------------- OHB2-MANUAL-POLLING-OUTCOME
@@ -4735,11 +4950,15 @@ class Database:
         """
         from . import update_outcomes as _uo
 
+        lifecycle = self._get_polling_lifecycle_in_txn(self._conn)
+        self._set_setting_nocommit(self.POLLING_LAST_ACTIVITY_AT_KEY, now)
         if _uo.is_ack_eligible(outcome):
             self._conn.execute(
-                "INSERT INTO processed_updates(update_id, processed_at, outcome) VALUES(?, ?, ?) "
-                "ON CONFLICT(update_id) DO UPDATE SET outcome=excluded.outcome",
-                (int(update_id), now, outcome),
+                "INSERT INTO processed_updates(update_id, processed_at, outcome, lifecycle) "
+                "VALUES(?, ?, ?, ?) "
+                "ON CONFLICT(update_id, lifecycle) DO UPDATE SET outcome=excluded.outcome "
+                "WHERE processed_updates.lifecycle=excluded.lifecycle",
+                (int(update_id), now, outcome, lifecycle),
             )
         else:
             # **مهم**: الفشل **مايتكتبش** في `processed_updates` — الجدول ده هو مصدر
@@ -4747,51 +4966,83 @@ class Database:
             # تُرفض كتكرار ⇒ فقد التحديث. الفشل بيتسجّل في `update_failures` بس، فغياب
             # النتيجة في `processed_updates` = غير مؤهّل (fail-closed) + إعادة التسليم تنفّذ.
             self._conn.execute(
-                "INSERT INTO update_failures(update_id, outcome, reason, failed_at) "
-                "VALUES(?, ?, ?, ?) "
+                "INSERT INTO update_failures(update_id, outcome, reason, failed_at, lifecycle) "
+                "VALUES(?, ?, ?, ?, ?) "
                 # OHB2-F01/N1: سبب `NULL` **مايمحوش** سببًا محفوظًا؛ سبب أحدث غير `NULL`
                 # يستبدل القديم (آخر تشخيص معروف هو الأنفع للمشغّل).
-                "ON CONFLICT(update_id) DO UPDATE SET "
+                "ON CONFLICT(update_id, lifecycle) DO UPDATE SET "
                 "outcome=excluded.outcome, "
                 "reason=COALESCE(excluded.reason, update_failures.reason), "
-                "failed_at=excluded.failed_at",
-                (int(update_id), outcome, reason, now),
+                "failed_at=excluded.failed_at "
+                "WHERE update_failures.lifecycle=excluded.lifecycle",
+                (int(update_id), outcome, reason, now, lifecycle),
             )
         if commit:
             self._conn.commit()
 
-    def update_outcome(self, update_id: int) -> str | None:
-        """فئة نتيجة التحديث كما هي مسجّلة **بثبات**.
+    def update_outcome(self, update_id: int, lifecycle: int | None = None) -> str | None:
+        """فئة نتيجة التحديث في دورة الحياة المطلوبة (الافتراضي: الحالية).
 
-        بتقرا `processed_updates.outcome` الأول (دليل الإقرار)، وترجع لـ
-        `update_failures.outcome` لو التحديث مسجّل فشل بس (للرصد). `None` لو مالوش أي
-        نتيجة مسجّلة (⇒ غير مؤهّل، fail-closed).
-
-        OHB2-F01-L2: صف قديم بـ`outcome IS NULL` بيدّي `legacy_null`، أو `operator_skipped`
-        لو المشغّل حسمه صراحةً — القرار في `update_resolutions`، والعمود نفسه بيفضل NULL.
+        - الصفوف الحالية: نفس دلالات outcome/legacy/operator-skip السابقة.
+        - الصفوف من دورة سابقة لا تُترجم إلى `duplicate_completed`. ترجع
+          `previous_lifecycle_resolved` للمكتمل/المحسوم، أو
+          `previous_lifecycle_unresolved` للفشل/legacy NULL. الاتنين غير مؤهّلين
+          للحدّ الحالي، فلا يرفعان watermark ولا يُقرّان تلقائيًا.
         """
         from . import update_outcomes as _uo
 
+        target = self.get_polling_lifecycle() if lifecycle is None else int(lifecycle)
+        resolution = self._conn.execute(
+            "SELECT 1 FROM update_resolutions "
+            "WHERE update_id=? AND action=? AND lifecycle=? LIMIT 1",
+            (int(update_id), self.SKIP_RESOLUTION_ACTION, target),
+        ).fetchone()
+        if resolution is not None:
+            return _uo.OPERATOR_SKIPPED
         row = self._conn.execute(
-            "SELECT outcome FROM processed_updates WHERE update_id=?", (int(update_id),)
+            "SELECT outcome FROM processed_updates WHERE update_id=? AND lifecycle=?",
+            (int(update_id), target),
         ).fetchone()
         if row is not None:
             if row["outcome"] is not None:
                 return row["outcome"]
-            return self._legacy_outcome_in_txn(update_id)
-        # OHB2-F01-L2/B: الصف اتقلّم بعد ما الحدّ عدّاه — القرار المسجّل في
-        # `update_resolutions` (append-only) لسه بيمثّل الحالة المحسومة. من غير كده كان
-        # الحسم بيضيع من العرض بعد التقليم.
-        if self._legacy_resolution_in_txn(update_id):
-            return _uo.OPERATOR_SKIPPED
-        return self.update_failure(update_id)
-
-    def update_failure(self, update_id: int) -> str | None:
-        """فئة فشل التحديث من `update_failures` (None لو مفيش فشل مسجّل)."""
-        row = self._conn.execute(
-            "SELECT outcome FROM update_failures WHERE update_id=?", (int(update_id),)
+            return self._legacy_outcome_in_txn(update_id, target)
+        failure = self._conn.execute(
+            "SELECT outcome FROM update_failures WHERE update_id=? AND lifecycle=?",
+            (int(update_id), target),
         ).fetchone()
-        return row["outcome"] if row else None
+        if failure is not None:
+            return failure["outcome"]
+        if lifecycle is None:
+            previous = self._previous_lifecycle_state_in_txn(self._conn, update_id)
+            if previous == "resolved":
+                return _uo.PREVIOUS_LIFECYCLE_RESOLVED
+            if previous == "unresolved":
+                return _uo.PREVIOUS_LIFECYCLE_UNRESOLVED
+        return None
+
+    def update_failure(self, update_id: int, lifecycle: int | None = None) -> str | None:
+        """فئة الفشل الأصلية (بلا تحويل إلى duplicate).
+
+        للدورة الحالية، أو لأحدث صف فشل في دورة سابقة عند طلبه بدون lifecycle. هذا
+        يحافظ على outcome/reason/timestamp للصف القديم ظاهرًا للمشغّل.
+        """
+        target = self.get_polling_lifecycle() if lifecycle is None else int(lifecycle)
+        row = self._conn.execute(
+            "SELECT outcome FROM update_failures WHERE update_id=? AND lifecycle=?",
+            (int(update_id), target),
+        ).fetchone()
+        if row is not None:
+            return row["outcome"]
+        if lifecycle is None:
+            row = self._conn.execute(
+                "SELECT outcome FROM update_failures WHERE update_id=? "
+                "ORDER BY lifecycle DESC LIMIT 1",
+                (int(update_id),),
+            ).fetchone()
+            if row is not None:
+                return row["outcome"]
+        return None
 
     # ------------------------------------------------- OHB2-F01: قرار المشغّل
     # رموز نتيجة `record_operator_skip` (حتمية، بيستخدمها الـ handler للرسائل).
@@ -4836,34 +5087,48 @@ class Database:
         conn = self._conn
         conn.execute("BEGIN IMMEDIATE")
         try:
-            row = conn.execute(
-                "SELECT value FROM settings WHERE key=?", (self.ACK_BOUNDARY_KEY,)
-            ).fetchone()
-            boundary = (
-                int(row["value"]) if row is not None and row["value"] is not None else None
-            )
+            current = self._get_polling_lifecycle_in_txn(conn)
+            boundary, boundary_lifecycle = self._boundary_and_lifecycle_in_txn(conn)
+            # A completed row in either lifecycle means the operator has nothing to
+            # skip here. Previous-lifecycle NULL/failure rows are handled below with
+            # their original lifecycle identity.
             if conn.execute(
-                "SELECT 1 FROM processed_updates WHERE update_id=?", (int(update_id),)
+                "SELECT 1 FROM processed_updates WHERE update_id=? AND lifecycle=?",
+                (int(update_id), current),
             ).fetchone():
                 conn.rollback()
                 return self.SKIP_ALREADY_RESOLVED
-            if boundary is not None and int(update_id) <= boundary:
-                conn.rollback()
-                return self.SKIP_ALREADY_ACKNOWLEDGED
             failure = conn.execute(
-                "SELECT outcome FROM update_failures WHERE update_id=?", (int(update_id),)
+                "SELECT outcome, lifecycle FROM update_failures "
+                "WHERE update_id=? AND lifecycle=?",
+                (int(update_id), current),
             ).fetchone()
+            if failure is None:
+                failure = conn.execute(
+                    "SELECT outcome, lifecycle FROM update_failures "
+                    "WHERE update_id=? ORDER BY lifecycle DESC LIMIT 1",
+                    (int(update_id),),
+                ).fetchone()
             if failure is None:
                 conn.rollback()
                 return self.SKIP_UNKNOWN_UPDATE
+            failure_lifecycle = int(failure["lifecycle"])
             prior = failure["outcome"]
             if prior not in self._SKIPPABLE_OUTCOMES:
                 conn.rollback()
                 return self.SKIP_NOT_SKIPPABLE
+            if failure_lifecycle == current:
+                if (
+                    boundary is not None
+                    and boundary_lifecycle == current
+                    and int(update_id) <= boundary
+                ):
+                    conn.rollback()
+                    return self.SKIP_ALREADY_ACKNOWLEDGED
             cur = conn.execute(
                 "INSERT OR IGNORE INTO update_resolutions("
-                "update_id, action, prior_outcome, reason, actor_id, created_at) "
-                "VALUES(?, ?, ?, ?, ?, ?)",
+                "update_id, action, prior_outcome, reason, actor_id, created_at, lifecycle) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?)",
                 (
                     int(update_id),
                     self.SKIP_RESOLUTION_ACTION,
@@ -4871,18 +5136,22 @@ class Database:
                     reason,
                     int(actor_id),
                     now,
+                    failure_lifecycle,
                 ),
             )
             if cur.rowcount != 1:
-                # الفهرس الفريد رفض الإدخال ⇒ قرار سابق بنفس (update_id, action).
                 conn.rollback()
                 return self.SKIP_ALREADY_RESOLVED
-            conn.execute(
-                "INSERT INTO processed_updates(update_id, processed_at, outcome) "
-                "VALUES(?, ?, ?) "
-                "ON CONFLICT(update_id) DO UPDATE SET outcome=excluded.outcome",
-                (int(update_id), now, _uo.OPERATOR_SKIPPED),
-            )
+            if failure_lifecycle == current:
+                conn.execute(
+                    "INSERT INTO processed_updates"
+                    "(update_id, processed_at, outcome, lifecycle) "
+                    "VALUES(?, ?, ?, ?) "
+                    "ON CONFLICT(update_id, lifecycle) DO UPDATE SET outcome=excluded.outcome "
+                    "WHERE processed_updates.lifecycle=excluded.lifecycle",
+                    (int(update_id), now, _uo.OPERATOR_SKIPPED, current),
+                )
+            self._set_setting_nocommit(self.POLLING_LAST_ACTIVITY_AT_KEY, now)
             conn.commit()
             return self.SKIP_OK
         except Exception:
@@ -4890,22 +5159,45 @@ class Database:
             raise
 
     # -------------------------------------------- OHB2-F01-L2: صفوف قديمة (NULL)
-    def _legacy_resolution_in_txn(self, update_id: int) -> bool:
-        """فيه قرار مشغّل مسجّل (append-only) للتحديث ده؟
+    def _legacy_resolution_in_txn(
+        self, update_id: int, lifecycle: int | None = None
+    ) -> bool:
+        """فيه قرار مشغّل مسجّل (append-only) في الدورة المطلوبة؟
 
         المصدر الدائم للحالة المحسومة هو `update_resolutions` نفسه — **مش** الصف في
         `processed_updates` (الصف ممكن يتقلّم بعد ما الحدّ يعدّيه). عشان كده الفحص ما
         بيعتمدش على وجود الصف (OHB2-F01-L2/B).
         """
+        target = self.get_polling_lifecycle() if lifecycle is None else int(lifecycle)
         return (
             self._conn.execute(
-                "SELECT 1 FROM update_resolutions WHERE update_id=? AND action=? LIMIT 1",
-                (int(update_id), self.SKIP_RESOLUTION_ACTION),
+                "SELECT 1 FROM update_resolutions "
+                "WHERE update_id=? AND action=? AND lifecycle=? LIMIT 1",
+                (int(update_id), self.SKIP_RESOLUTION_ACTION, target),
             ).fetchone()
             is not None
         )
 
-    def _legacy_outcome_in_txn(self, update_id: int) -> str:
+    def _legacy_resolution_lifecycle_in_txn(
+        self, update_id: int, lifecycle: int | None = None
+    ) -> int | None:
+        target = self.get_polling_lifecycle() if lifecycle is None else int(lifecycle)
+        row = self._conn.execute(
+            "SELECT lifecycle FROM update_resolutions "
+            "WHERE update_id=? AND action=? AND lifecycle=? LIMIT 1",
+            (int(update_id), self.SKIP_RESOLUTION_ACTION, target),
+        ).fetchone()
+        return int(row["lifecycle"]) if row is not None else None
+
+    def _any_resolution_lifecycle_in_txn(self, update_id: int) -> int | None:
+        row = self._conn.execute(
+            "SELECT lifecycle FROM update_resolutions "
+            "WHERE update_id=? AND action=? ORDER BY lifecycle DESC LIMIT 1",
+            (int(update_id), self.SKIP_RESOLUTION_ACTION),
+        ).fetchone()
+        return int(row["lifecycle"]) if row is not None else None
+
+    def _legacy_outcome_in_txn(self, update_id: int, lifecycle: int) -> str:
         """نتيجة صف قديم (بلا نتيجة في `processed_updates`) — بأسبقية صريحة:
 
         1. قرار مشغّل مسجّل ⇒ `operator_skipped` (مؤهّل).
@@ -4919,10 +5211,11 @@ class Database:
         """
         from . import update_outcomes as _uo
 
-        if self._legacy_resolution_in_txn(update_id):
+        if self._legacy_resolution_in_txn(update_id, lifecycle):
             return _uo.OPERATOR_SKIPPED
         row = self._conn.execute(
-            "SELECT outcome FROM update_failures WHERE update_id=?", (int(update_id),)
+            "SELECT outcome FROM update_failures WHERE update_id=? AND lifecycle=?",
+            (int(update_id), int(lifecycle)),
         ).fetchone()
         if row is not None and row["outcome"] not in (
             _uo.PARTIAL_OR_UNKNOWN,
@@ -4956,28 +5249,38 @@ class Database:
         conn = self._conn
         conn.execute("BEGIN IMMEDIATE")
         try:
-            row = conn.execute(
-                "SELECT value FROM settings WHERE key=?", (self.ACK_BOUNDARY_KEY,)
-            ).fetchone()
-            boundary = (
-                int(row["value"]) if row is not None and row["value"] is not None else None
-            )
+            current = self._get_polling_lifecycle_in_txn(conn)
+            boundary, boundary_lifecycle = self._boundary_and_lifecycle_in_txn(conn)
             processed = conn.execute(
-                "SELECT outcome FROM processed_updates WHERE update_id=?", (int(update_id),)
+                "SELECT outcome, lifecycle FROM processed_updates "
+                "WHERE update_id=? AND lifecycle=?",
+                (int(update_id), current),
             ).fetchone()
+            if processed is None:
+                processed = conn.execute(
+                    "SELECT outcome, lifecycle FROM processed_updates "
+                    "WHERE update_id=? ORDER BY lifecycle DESC LIMIT 1",
+                    (int(update_id),),
+                ).fetchone()
             if processed is None:
                 conn.rollback()
                 return self.SKIP_UNKNOWN_UPDATE
+            row_lifecycle = int(processed["lifecycle"])
             if processed["outcome"] is not None:
                 conn.rollback()
                 return self.LEGACY_SKIP_NOT_LEGACY
-            if boundary is not None and int(update_id) <= boundary:
+            if (
+                row_lifecycle == current
+                and boundary is not None
+                and boundary_lifecycle == current
+                and int(update_id) <= boundary
+            ):
                 conn.rollback()
                 return self.SKIP_ALREADY_ACKNOWLEDGED
             cur = conn.execute(
                 "INSERT OR IGNORE INTO update_resolutions("
-                "update_id, action, prior_outcome, reason, actor_id, created_at) "
-                "VALUES(?, ?, ?, ?, ?, ?)",
+                "update_id, action, prior_outcome, reason, actor_id, created_at, lifecycle) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?)",
                 (
                     int(update_id),
                     self.SKIP_RESOLUTION_ACTION,
@@ -4985,15 +5288,18 @@ class Database:
                     reason,
                     int(actor_id),
                     now,
+                    row_lifecycle,
                 ),
             )
             if cur.rowcount != 1:
                 conn.rollback()
                 return self.SKIP_ALREADY_RESOLVED
             conn.execute(
-                "UPDATE update_failures SET outcome=? WHERE update_id=? AND outcome=?",
-                (_uo.LEGACY_NULL, int(update_id), _uo.PARTIAL_OR_UNKNOWN),
+                "UPDATE update_failures SET outcome=? "
+                "WHERE update_id=? AND outcome=? AND lifecycle=?",
+                (_uo.LEGACY_NULL, int(update_id), _uo.PARTIAL_OR_UNKNOWN, row_lifecycle),
             )
+            self._set_setting_nocommit(self.POLLING_LAST_ACTIVITY_AT_KEY, now)
             conn.commit()
             return self.LEGACY_SKIP_OK
         except Exception:
@@ -5006,34 +5312,45 @@ class Database:
         بترجّع `update_id` + وقت التسجيل + فئة/سبب الفشل المشتقّ (لو موجود). مفيش أي
         محتوى رسائل ولا معرّفات مستخدمين.
         """
+        current = self.get_polling_lifecycle()
         sql = (
-            "SELECT p.update_id AS update_id, p.processed_at AS processed_at, "
+            "SELECT p.update_id AS update_id, p.lifecycle AS lifecycle, "
+            "       p.processed_at AS processed_at, "
             "       f.outcome AS failure_outcome, f.reason AS failure_reason "
             "FROM processed_updates p "
-            "LEFT JOIN update_failures f ON f.update_id = p.update_id "
+            "LEFT JOIN update_failures f "
+            "  ON f.update_id = p.update_id AND f.lifecycle = p.lifecycle "
             "WHERE p.outcome IS NULL "
             "  AND NOT EXISTS ("
-            "    SELECT 1 FROM update_resolutions r WHERE r.update_id = p.update_id"
+            "    SELECT 1 FROM update_resolutions r "
+            "    WHERE r.update_id = p.update_id AND r.action = 'skip' "
+            "      AND r.lifecycle = p.lifecycle"
             "  )"
         )
         params: list = []
         if boundary is not None:
-            sql += " AND p.update_id > ?"
-            params.append(int(boundary))
+            sql += " AND (p.lifecycle<>? OR p.update_id > ?)"
+            params.extend([current, int(boundary)])
         sql += " ORDER BY p.update_id ASC LIMIT ?"
         params.append(int(limit))
         return list(self._conn.execute(sql, params).fetchall())
 
     def count_legacy_null_rows(self, boundary: int | None) -> int:
-        """عدد الصفوف القديمة غير المحسومة بعد الحدّ (قراءة فقط)."""
+        """عدد الصفوف القديمة غير المحسومة (الحالية بعد الحدّ + السابقة)."""
+        current = self.get_polling_lifecycle()
         sql = (
-            "SELECT COUNT(*) AS n FROM processed_updates p WHERE p.outcome IS NULL "
-            "AND NOT EXISTS (SELECT 1 FROM update_resolutions r WHERE r.update_id = p.update_id)"
+            "SELECT COUNT(*) AS n FROM processed_updates p "
+            "WHERE p.outcome IS NULL "
+            "AND NOT EXISTS ("
+            "  SELECT 1 FROM update_resolutions r "
+            "  WHERE r.update_id = p.update_id AND r.action = 'skip' "
+            "    AND r.lifecycle = p.lifecycle"
+            ")"
         )
         params: list = []
         if boundary is not None:
-            sql += " AND p.update_id > ?"
-            params.append(int(boundary))
+            sql += " AND (p.lifecycle<>? OR p.update_id > ?)"
+            params.extend([current, int(boundary)])
         return int(self._conn.execute(sql, params).fetchone()["n"])
 
     def _classify_legacy_null_failures_nocommit(self) -> int:
@@ -5045,11 +5362,11 @@ class Database:
         """
         from . import update_outcomes as _uo
 
-        # فحص قراءة أولًا: الفتح ما بياخدش قفل كتابة إلا لو فيه حاجة فعلية للتصنيف
-        # (قاعدة سليمة = صفر كتابة، ومفيش انتظار لقفل حد تاني).
+        # كل الدورات: الفشل المشتقّ لصف NULL في **نفس** الدورة. لا نلمس دورة أخرى.
         pending = self._conn.execute(
             "SELECT 1 FROM update_failures f "
-            "JOIN processed_updates p ON p.update_id = f.update_id "
+            "JOIN processed_updates p "
+            "  ON p.update_id = f.update_id AND p.lifecycle = f.lifecycle "
             "WHERE f.outcome=? AND p.outcome IS NULL LIMIT 1",
             (_uo.PARTIAL_OR_UNKNOWN,),
         ).fetchone()
@@ -5057,8 +5374,11 @@ class Database:
             return 0
         cur = self._conn.execute(
             "UPDATE update_failures SET outcome=? "
-            "WHERE outcome=? AND update_id IN ("
-            "  SELECT update_id FROM processed_updates WHERE outcome IS NULL"
+            "WHERE outcome=? AND EXISTS ("
+            "  SELECT 1 FROM processed_updates p "
+            "  WHERE p.update_id = update_failures.update_id "
+            "    AND p.lifecycle = update_failures.lifecycle "
+            "    AND p.outcome IS NULL"
             ")",
             (_uo.LEGACY_NULL, _uo.PARTIAL_OR_UNKNOWN),
         )
@@ -5082,11 +5402,14 @@ class Database:
     # تاني (أو اختبار قديم) يفضل شايف نفس السلوك السابق.
     _NOT_OUTSTANDING_SQL = (
         " AND NOT EXISTS ("
-        "   SELECT 1 FROM update_resolutions r WHERE r.update_id = update_failures.update_id"
+        "   SELECT 1 FROM update_resolutions r "
+        "   WHERE r.update_id = update_failures.update_id "
+        "     AND r.lifecycle = update_failures.lifecycle"
         " )"
         " AND NOT EXISTS ("
         "   SELECT 1 FROM processed_updates p"
         "   WHERE p.update_id = update_failures.update_id AND p.outcome IS NULL"
+        "     AND p.lifecycle = update_failures.lifecycle"
         " )"
     )
 
@@ -5094,13 +5417,25 @@ class Database:
         self, boundary: int | None, limit: int = 20, *, outstanding_only: bool = False
     ) -> list:
         """صفوف الفشل **بعد** الحدّ (مرتّبة بالمعرّف) — قراءة فقط، بدون أي محتوى رسائل."""
+        current = self.get_polling_lifecycle()
         sql = (
-            "SELECT update_id, outcome, reason, failed_at FROM update_failures WHERE 1=1"
+            "SELECT update_id, lifecycle, outcome, reason, failed_at "
+            "FROM update_failures WHERE ("
+            " (lifecycle=?"
         )
-        params: list = []
+        params: list = [current]
         if boundary is not None:
             sql += " AND update_id > ?"
             params.append(int(boundary))
+        sql += (
+            ") OR (lifecycle<>? AND NOT EXISTS ("
+            "  SELECT 1 FROM update_resolutions r "
+            "  WHERE r.update_id = update_failures.update_id "
+            "    AND r.action = 'skip' "
+            "    AND r.lifecycle = update_failures.lifecycle"
+            ")))"
+        )
+        params.append(current)
         if outstanding_only:
             sql += self._NOT_OUTSTANDING_SQL
         sql += " ORDER BY update_id ASC LIMIT ?"
@@ -5110,22 +5445,35 @@ class Database:
     def count_outstanding_update_failures(
         self, boundary: int | None, *, outstanding_only: bool = False
     ) -> int:
-        """عدد صفوف الفشل بعد الحدّ (قراءة فقط)."""
-        sql = "SELECT COUNT(*) AS n FROM update_failures WHERE 1=1"
-        params: list = []
+        """عدد صفوف الفشل (الحالية بعد الحدّ + السابقة غير المحسومة)."""
+        current = self.get_polling_lifecycle()
+        sql = (
+            "SELECT COUNT(*) AS n FROM update_failures WHERE ("
+            " (lifecycle=?"
+        )
+        params: list = [current]
         if boundary is not None:
             sql += " AND update_id > ?"
             params.append(int(boundary))
+        sql += (
+            ") OR (lifecycle<>? AND NOT EXISTS ("
+            "  SELECT 1 FROM update_resolutions r "
+            "  WHERE r.update_id = update_failures.update_id "
+            "    AND r.action = 'skip' "
+            "    AND r.lifecycle = update_failures.lifecycle"
+            ")))"
+        )
+        params.append(current)
         if outstanding_only:
             sql += self._NOT_OUTSTANDING_SQL
         row = self._conn.execute(sql, tuple(params)).fetchone()
         return int(row["n"]) if row is not None else 0
 
     def list_recent_update_resolutions(self, limit: int = 5) -> list:
-        """آخر قرارات المشغّل (الأحدث أولًا) — قراءة فقط."""
+        """آخر قرارات المشغّل (كل الدورات) — قراءة فقط."""
         return list(
             self._conn.execute(
-                "SELECT update_id, action, prior_outcome, created_at, actor_id "
+                "SELECT update_id, lifecycle, action, prior_outcome, created_at, actor_id "
                 "FROM update_resolutions ORDER BY id DESC LIMIT ?",
                 (int(limit),),
             ).fetchall()
@@ -5149,7 +5497,11 @@ class Database:
         return _uo.acknowledgment_boundary(received_ids, outcomes)
 
     def commit_batch_outcomes(
-        self, outcomes: list[tuple[int, str]], now: str
+        self,
+        outcomes: list[tuple[int, str]],
+        now: str,
+        *,
+        lifecycle: int | None = None,
     ) -> int | None:
         """يثبّت نتائج دفعة **و** الحدّ المحلي **في معاملة واحدة** (ذرّي/restart-safe).
 
@@ -5169,60 +5521,125 @@ class Database:
         conn = self._conn
         conn.execute("BEGIN IMMEDIATE")
         try:
+            current_lifecycle = self._get_polling_lifecycle_in_txn(conn)
+            if lifecycle is not None and int(lifecycle) != current_lifecycle:
+                # A reset happened while this batch was being processed. Do not write the
+                # old batch into the new lifecycle; leave the offset untouched so Telegram
+                # redelivers it and the normal dedupe path decides under the new lifecycle.
+                conn.rollback()
+                log.warning(
+                    "R2-F01: دفعة تخص دورة حياة %s ≠ الحالية %s — مفيش تثبيت "
+                    "(هتُعاد التسليم بأمان)",
+                    lifecycle, current_lifecycle,
+                )
+                return None
+            previous_outcomes = {
+                _uo.PREVIOUS_LIFECYCLE_RESOLVED,
+                _uo.PREVIOUS_LIFECYCLE_UNRESOLVED,
+            }
             for update_id, outcome in outcomes:
+                if outcome in previous_outcomes:
+                    # دورة سابقة: لا تُكتب في الدورة الحالية ولا تشارك في حدّها.
+                    continue
                 if _uo.is_ack_eligible(outcome):
                     # OHB2-F01-L2: صف قديم حسمه المشغّل ⇒ القرار مسجّل في
                     # `update_resolutions` بس، و`processed_updates.outcome` بيفضل **NULL**
                     # (دليل تاريخي). بنعدّيه كمؤهّل للحدّ من غير أي كتابة على الصف —
                     # كتابة `operator_skipped` هنا كانت هتمحو حقيقة NULL.
                     if outcome == _uo.OPERATOR_SKIPPED and self._legacy_resolution_in_txn(
-                        update_id
+                        update_id, current_lifecycle
                     ):
                         continue
                     conn.execute(
-                        "INSERT INTO processed_updates(update_id, processed_at, outcome) "
-                        "VALUES(?, ?, ?) "
-                        "ON CONFLICT(update_id) DO UPDATE SET outcome=excluded.outcome",
-                        (int(update_id), now, outcome),
+                        "INSERT INTO processed_updates"
+                        "(update_id, processed_at, outcome, lifecycle) "
+                        "VALUES(?, ?, ?, ?) "
+                        "ON CONFLICT(update_id, lifecycle) DO UPDATE SET outcome=excluded.outcome "
+                        "WHERE processed_updates.lifecycle=excluded.lifecycle",
+                        (int(update_id), now, outcome, current_lifecycle),
+                    )
+                    self._delete_update_claim_in_txn(
+                        conn, current_lifecycle, update_id
                     )
                 else:
+                    # If another owner still holds a valid processing claim, this batch
+                    # must not invent a failure row for its work in progress. The
+                    # ineligible outcome still blocks the boundary.
+                    if outcome == _uo.PARTIAL_OR_UNKNOWN and self._claim_exists_in_txn(
+                        conn, current_lifecycle, update_id, now
+                    ):
+                        continue
                     # نفس قرار `mark_update_outcome`: الفشل **مايدخلش** `processed_updates`
                     # (مصدر الديدَب) ⇒ إعادة التسليم تنفّذ + الحدّ يتوقف عنده (fail-closed).
                     conn.execute(
-                        "INSERT INTO update_failures(update_id, outcome, reason, failed_at) "
-                        "VALUES(?, ?, ?, ?) "
+                        "INSERT INTO update_failures"
+                        "(update_id, outcome, reason, failed_at, lifecycle) "
+                        "VALUES(?, ?, ?, ?, ?) "
                         # OHB2-F01/N1: هنا بنوصل بـ `reason=None` عمدًا (النتيجة نفسها مش
                         # بتشيل سبب). من غير `COALESCE` كان السبب اللي سجّله
                         # `record_update_failure` بيتمحى في نفس الدفعة ⇒ فقد دليل تشخيصي.
-                        "ON CONFLICT(update_id) DO UPDATE SET "
+                        "ON CONFLICT(update_id, lifecycle) DO UPDATE SET "
                         "outcome=excluded.outcome, "
                         "reason=COALESCE(excluded.reason, update_failures.reason), "
-                        "failed_at=excluded.failed_at",
-                        (int(update_id), outcome, None, now),
+                        "failed_at=excluded.failed_at "
+                        "WHERE update_failures.lifecycle=excluded.lifecycle",
+                        (int(update_id), outcome, None, now, current_lifecycle),
                     )
+            current_outcomes = [
+                (uid, outcome)
+                for uid, outcome in outcomes
+                if outcome not in previous_outcomes
+            ]
             boundary = _uo.acknowledgment_boundary(
-                [uid for uid, _ in outcomes],
-                {uid: self._outcome_in_txn(uid) for uid, _ in outcomes},
+                [uid for uid, _ in current_outcomes],
+                {uid: self._outcome_in_txn(uid) for uid, _ in current_outcomes},
             )
             if boundary is not None:
-                # OHB2-STAGE2 (D4/monotonicity): حارس مونوتونية — الحدّ **مايتراجعش أبدًا**.
-                # بنقرا القيمة الحالية **جوه نفس المعاملة** (`BEGIN IMMEDIATE` ⇒ مفيش كتابة
-                # متزامنة)، وبنكتب بس لو الحدّ الجديد **أعلى** من المحفوظ. مساواة/أقل ⇒ no-op
-                # (الحدّ القديم محفوظ). النتيجة + الحدّ بيتثبّتوا معًا (نفس المعاملة) ⇒ ذرّي.
-                row = conn.execute(
-                    "SELECT value FROM settings WHERE key=?", (self.ACK_BOUNDARY_KEY,)
-                ).fetchone()
-                current = (
-                    int(row["value"]) if row is not None and row["value"] is not None else None
+                unresolved = self._previous_unresolved_ids_in_txn(conn, boundary)
+                if unresolved:
+                    # Telegram has one offset: advancing past an unresolved old id would
+                    # either lose its retry or skip a future lower new id. Fail closed.
+                    self._record_polling_diagnostic_in_txn(
+                        conn,
+                        "previous_unresolved_collision",
+                        int(unresolved[0]),
+                        "دورة سابقة unresolved عند/قبل الحدّ؛ الحدّ مااتقدّمش. "
+                        "حلّ الصف القديم أو استخدم إجراء تدوير آمن قبل المتابعة.",
+                        now,
+                    )
+                    log.warning(
+                        "R2-F01: unresolved previous-lifecycle update %s يمنع تقديم الحدّ "
+                        "إلى %s — fail-closed (راجع /updates_status).",
+                        unresolved[0],
+                        boundary,
+                    )
+                    boundary = None
+            effective_boundary = boundary
+            if boundary is not None:
+                # OHB2-STAGE2 (D4/monotonicity): الحدّ **مايتراجعش داخل نفس الدورة**.
+                # بعد reset الحدّ القديم مالوش دورة حياة حالية ⇒ يبدأ حدّ جديد من الأقل.
+                current_boundary, current_boundary_lifecycle = (
+                    self._boundary_and_lifecycle_in_txn(conn)
                 )
-                if current is None or int(boundary) > current:
+                if current_boundary_lifecycle != current_lifecycle:
+                    current_boundary = None
+                if current_boundary is None or int(boundary) > current_boundary:
                     conn.execute(
                         "INSERT INTO settings(key, value) VALUES(?, ?) "
                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                         (self.ACK_BOUNDARY_KEY, str(int(boundary))),
                     )
+                    conn.execute(
+                        "INSERT INTO settings(key, value) VALUES(?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        (self.ACK_BOUNDARY_LIFECYCLE_KEY, str(current_lifecycle)),
+                    )
+                    effective_boundary = boundary
+                else:
+                    effective_boundary = current_boundary
+            self._set_setting_nocommit(self.POLLING_LAST_ACTIVITY_AT_KEY, now)
             conn.commit()
-            return boundary
+            return effective_boundary
         except Exception:
             conn.rollback()
             raise
@@ -5230,22 +5647,67 @@ class Database:
     def _outcome_in_txn(self, update_id: int) -> str | None:
         from . import update_outcomes as _uo
 
-        row = self._conn.execute(
-            "SELECT outcome FROM processed_updates WHERE update_id=?", (int(update_id),)
+        current = self._get_polling_lifecycle_in_txn(self._conn)
+        resolution = self._conn.execute(
+            "SELECT 1 FROM update_resolutions "
+            "WHERE update_id=? AND action=? AND lifecycle=? LIMIT 1",
+            (int(update_id), self.SKIP_RESOLUTION_ACTION, current),
         ).fetchone()
-        if row is None:
-            # OHB2-F01-L2/B: صف متقلّم + قرار مشغّل مسجّل ⇒ الحالة المحسومة محفوظة.
-            return _uo.OPERATOR_SKIPPED if self._legacy_resolution_in_txn(update_id) else None
-        if row["outcome"] is not None:
-            return row["outcome"]
-        # OHB2-F01-L2: صف قديم بلا نتيجة ⇒ `legacy_null` (غير مؤهّل)، أو `operator_skipped`
-        # لو المشغّل حسمه. **مفيش** أي كتابة على العمود (الدليل التاريخي بيفضل NULL).
-        return self._legacy_outcome_in_txn(update_id)
+        if resolution is not None:
+            return _uo.OPERATOR_SKIPPED
+        row = self._conn.execute(
+            "SELECT outcome FROM processed_updates WHERE update_id=? AND lifecycle=?",
+            (int(update_id), current),
+        ).fetchone()
+        if row is not None:
+            if row["outcome"] is not None:
+                return row["outcome"]
+            return self._legacy_outcome_in_txn(update_id, current)
+        failure = self._conn.execute(
+            "SELECT outcome FROM update_failures WHERE update_id=? AND lifecycle=?",
+            (int(update_id), current),
+        ).fetchone()
+        if failure is not None:
+            return failure["outcome"]
+        previous = self._previous_lifecycle_state_in_txn(self._conn, update_id)
+        if previous == "resolved":
+            return _uo.PREVIOUS_LIFECYCLE_RESOLVED
+        if previous == "unresolved":
+            return _uo.PREVIOUS_LIFECYCLE_UNRESOLVED
+        return None
 
     def get_acknowledgment_boundary(self) -> int | None:
-        """الحدّ المحلي المُثبَّت (None لو مفيش). ده **مش** إقرار تيليجرام."""
+        """الحدّ المحلي المُثبَّت **لدورة الحياة الحالية** (None لو مفيش).
+
+        الحدّ من دورة حياة قديمة **مش** صالح للدورة الجديدة: بنتجاهله (ونسجّل تحذير)
+        عشان أول تحديث برقم أقل بعد reset يقدر يتقدّم. الصفوف القديمة نفسها تفضل
+        بلوكليست في `processed_updates`/`update_failures`/`update_resolutions`.
+        """
         raw = self.get_setting(self.ACK_BOUNDARY_KEY)
-        return int(raw) if raw is not None else None
+        if raw is None:
+            return None
+        try:
+            boundary = int(raw)
+        except (TypeError, ValueError):
+            log.warning("R2-F01: حدّ الإقرار المحفوظ تالف — بيتجاهل (فشل آمن)")
+            return None
+        lifecycle_raw = self.get_setting(self.ACK_BOUNDARY_LIFECYCLE_KEY)
+        try:
+            boundary_lifecycle = (
+                int(lifecycle_raw) if lifecycle_raw is not None else 0
+            )
+        except (TypeError, ValueError):
+            log.warning("R2-F01: دورة حياة حدّ الإقرار تالفة — الحدّ بيتجاهل (فشل آمن)")
+            return None
+        current = self.get_polling_lifecycle()
+        if boundary_lifecycle != current:
+            log.warning(
+                "R2-F01: حدّ الإقرار (%s) تابع لدورة حياة %s ≠ الحالية %s — "
+                "بيتجاهل لحد ما الدورة الجديدة تثبت حدّها",
+                boundary, boundary_lifecycle, current,
+            )
+            return None
+        return boundary
 
     def prune_processed_updates(
         self, keep: int | None = None, boundary: int | None = None
@@ -5264,20 +5726,25 @@ class Database:
         """
         if boundary is None:
             return 0
+        lifecycle = self.get_polling_lifecycle()
         # بنرتّب بـ (processed_at, update_id): update_id هو الترتيب الطبيعي للتحديثات،
         # وبنضمّه مع الوقت لتفادي أي التباس لو الساعة اتأخّرت.
+        # صفوف الدورات السابقة **ما تتقلّمش**: هي البلوكليست اللي بيمنع إعادة تنفيذ
+        # تحديث قديم لو تيليجرام أعاد رقمًا قديمًا بعد reset.
         if keep is None:
             cur = self._conn.execute(
-                "DELETE FROM processed_updates WHERE update_id <= ?",
-                (int(boundary),),
+                "DELETE FROM processed_updates WHERE update_id <= ? AND lifecycle=?",
+                (int(boundary), lifecycle),
             )
         else:
             cur = self._conn.execute(
-                "DELETE FROM processed_updates WHERE update_id <= ? AND update_id NOT IN ("
-                "  SELECT update_id FROM processed_updates WHERE update_id <= ? "
+                "DELETE FROM processed_updates WHERE update_id <= ? AND lifecycle=? "
+                "AND update_id NOT IN ("
+                "  SELECT update_id FROM processed_updates "
+                "  WHERE update_id <= ? AND lifecycle=? "
                 "  ORDER BY processed_at DESC, update_id DESC LIMIT ?"
                 ")",
-                (int(boundary), int(boundary), int(keep)),
+                (int(boundary), lifecycle, int(boundary), lifecycle, int(keep)),
             )
         self._conn.commit()
         return cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
@@ -7205,6 +7672,246 @@ class Database:
     NOTIFICATIONS_KEY = "notifications_enabled"
     # OHB2-MANUAL-POLLING-OUTCOME: مفتاح الحدّ المحلي للإقرار (مش إقرار تيليجرام).
     ACK_BOUNDARY_KEY = "acknowledgment_boundary"
+    # OHB2-R2-F01: دورة حياة الاستطلاع. تيليجرام بيختار update_id عشوائيًا بعد أسبوع
+    # بلا تحديثات، فممكن يجي رقم أقل من الحدّ القديم. بنفصل الحالة (الحدّ + آخر مدخل +
+    # سجل الديدَب) بدورة حياة جديدة بدل تخفيض الحدّ داخل نفس الدورة.
+    POLLING_LIFECYCLE_KEY = "polling_lifecycle"
+    ACK_BOUNDARY_LIFECYCLE_KEY = "acknowledgment_boundary_lifecycle"
+    POLLING_LIFECYCLE_STARTED_AT_KEY = "polling_lifecycle_started_at"
+    POLLING_LIFECYCLE_PREVIOUS_BOUNDARY_KEY = "polling_lifecycle_previous_boundary"
+    # آخر نشاط معالجة **حقيقي** (مش تحديث عرض الرد). مصدر قرار إعادة الضبط.
+    POLLING_LAST_ACTIVITY_AT_KEY = "polling_last_activity_at"
+    POLLING_IDLE_RESET = timedelta(days=7)
+    TOKEN_FINGERPRINT_KEY = "telegram_token_fingerprint"
+
+    @staticmethod
+    def fingerprint_token(token: str) -> str:
+        """SHA-256 of the token for change verification; the token itself is never stored."""
+        return hashlib.sha256(str(token).encode("utf-8")).hexdigest()
+
+    def get_token_fingerprint(self) -> str | None:
+        return self.get_setting(self.TOKEN_FINGERPRINT_KEY)
+
+    def record_token_fingerprint(self, token: str) -> None:
+        """Record the first token fingerprint; never overwrite a different one.
+
+        Preserving the old fingerprint is deliberate: if the bot starts with a new
+        token before the owner runs the rotation tool, the tool can still prove that
+        the token changed. Overwriting would destroy that evidence.
+        """
+        if not token:
+            return
+        fingerprint = self.fingerprint_token(token)
+        stored = self.get_token_fingerprint()
+        if stored is None:
+            self.set_setting(self.TOKEN_FINGERPRINT_KEY, fingerprint)
+        elif stored != fingerprint:
+            log.warning(
+                "R2-F01: بصمة توكن البوت الحالية مختلفة عن المحفوظة — "
+                "البصمة القديمة محفوظة للتحقق؛ استخدم أداة reset قبل أي clear-seen."
+            )
+
+    def set_token_fingerprint_verified(self, fingerprint: str) -> None:
+        """Update the fingerprint only after an audited token-change operation."""
+        if fingerprint:
+            self.set_setting(self.TOKEN_FINGERPRINT_KEY, str(fingerprint))
+
+    # ------------------------------------------------ polling owner lease
+    POLLER_LEASE_KEY = "poller"
+
+    def acquire_polling_lease(
+        self, owner_id: str, now: str, ttl_seconds: float
+    ) -> bool:
+        """Atomically acquire/renew the single poller-owner lease.
+
+        Returns False while another owner's lease is still valid. An expired lease is
+        reclaimable, which is the crash-recovery path.
+        """
+        now_dt = _parse_iso(now)
+        if now_dt is None or not owner_id:
+            return False
+        expires = (now_dt + timedelta(seconds=float(ttl_seconds))).isoformat()
+        conn = self._conn
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                "SELECT owner_id, acquired_at, expires_at FROM polling_owner_lease "
+                "WHERE lease_key=?",
+                (self.POLLER_LEASE_KEY,),
+            ).fetchone()
+            if row is not None and row["owner_id"] != owner_id:
+                current_expiry = _parse_iso(row["expires_at"])
+                if current_expiry is not None and current_expiry > now_dt:
+                    conn.rollback()
+                    return False
+            acquired_at = (
+                row["acquired_at"] if row is not None and row["owner_id"] == owner_id else now
+            )
+            conn.execute(
+                "INSERT INTO polling_owner_lease"
+                "(lease_key, owner_id, acquired_at, heartbeat_at, expires_at) "
+                "VALUES(?, ?, ?, ?, ?) "
+                "ON CONFLICT(lease_key) DO UPDATE SET "
+                "owner_id=excluded.owner_id, acquired_at=excluded.acquired_at, "
+                "heartbeat_at=excluded.heartbeat_at, expires_at=excluded.expires_at",
+                (self.POLLER_LEASE_KEY, owner_id, acquired_at, now, expires),
+            )
+            conn.commit()
+            return True
+        except Exception:
+            conn.rollback()
+            raise
+
+    def renew_polling_lease(
+        self, owner_id: str, now: str, ttl_seconds: float
+    ) -> bool:
+        now_dt = _parse_iso(now)
+        if now_dt is None or not owner_id:
+            return False
+        expires = (now_dt + timedelta(seconds=float(ttl_seconds))).isoformat()
+        cur = self._conn.execute(
+            "UPDATE polling_owner_lease SET heartbeat_at=?, expires_at=? "
+            "WHERE lease_key=? AND owner_id=?",
+            (now, expires, self.POLLER_LEASE_KEY, owner_id),
+        )
+        self._conn.commit()
+        return cur.rowcount == 1
+
+    def release_polling_lease(self, owner_id: str) -> bool:
+        cur = self._conn.execute(
+            "DELETE FROM polling_owner_lease WHERE lease_key=? AND owner_id=?",
+            (self.POLLER_LEASE_KEY, owner_id),
+        )
+        self._conn.commit()
+        return cur.rowcount == 1
+
+    def get_polling_lease(self) -> dict | None:
+        row = self._conn.execute(
+            "SELECT * FROM polling_owner_lease WHERE lease_key=?",
+            (self.POLLER_LEASE_KEY,),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def clear_polling_lease(self) -> int:
+        """Operator-only cleanup after the bot is stopped (token rotation/reset)."""
+        cur = self._conn.execute(
+            "DELETE FROM polling_owner_lease WHERE lease_key=?",
+            (self.POLLER_LEASE_KEY,),
+        )
+        self._conn.commit()
+        return cur.rowcount
+
+    # ------------------------------------------------ per-update claim
+    CLAIM_ACQUIRED = "claimed"
+    CLAIM_BUSY = "busy"
+    CLAIM_FINAL = "final"
+    CLAIM_PREVIOUS_LIFECYCLE = "previous"
+
+    def claim_update_processing(
+        self,
+        lifecycle: int,
+        update_id: int,
+        owner_id: str,
+        now: str,
+        ttl_seconds: float,
+    ) -> str:
+        """Claim one update for execution without marking it completed.
+
+        A claim is only "in progress"; it expires after a crash and never becomes an
+        acknowledgement by itself. Current processed/resolved rows are final; current
+        failure rows remain retryable. Previous-lifecycle ids are blocked for automatic
+        dispatch.
+        """
+        now_dt = _parse_iso(now)
+        if now_dt is None or not owner_id:
+            return self.CLAIM_BUSY
+        expires = (now_dt + timedelta(seconds=float(ttl_seconds))).isoformat()
+        conn = self._conn
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            current = self._get_polling_lifecycle_in_txn(conn)
+            target = int(lifecycle)
+            if target != current:
+                conn.rollback()
+                return self.CLAIM_PREVIOUS_LIFECYCLE
+            processed = conn.execute(
+                "SELECT outcome FROM processed_updates WHERE update_id=? AND lifecycle=?",
+                (int(update_id), target),
+            ).fetchone()
+            resolved = conn.execute(
+                "SELECT 1 FROM update_resolutions "
+                "WHERE update_id=? AND action=? AND lifecycle=? LIMIT 1",
+                (int(update_id), self.SKIP_RESOLUTION_ACTION, target),
+            ).fetchone()
+            if resolved is not None or processed is not None:
+                # Any current durable processed row (including legacy NULL) is final:
+                # a duplicate worker wakeup must not execute the handler again.
+                conn.rollback()
+                return self.CLAIM_FINAL
+            if self._previous_lifecycle_state_in_txn(conn, update_id) is not None:
+                conn.rollback()
+                return self.CLAIM_PREVIOUS_LIFECYCLE
+            row = conn.execute(
+                "SELECT owner_id, expires_at FROM update_processing_claims "
+                "WHERE lifecycle=? AND update_id=?",
+                (target, int(update_id)),
+            ).fetchone()
+            if row is not None and row["owner_id"] != owner_id:
+                existing_expiry = _parse_iso(row["expires_at"])
+                if existing_expiry is not None and existing_expiry > now_dt:
+                    conn.rollback()
+                    return self.CLAIM_BUSY
+            conn.execute(
+                "INSERT INTO update_processing_claims"
+                "(lifecycle, update_id, owner_id, claimed_at, expires_at) "
+                "VALUES(?, ?, ?, ?, ?) "
+                "ON CONFLICT(lifecycle, update_id) DO UPDATE SET "
+                "owner_id=excluded.owner_id, claimed_at=excluded.claimed_at, "
+                "expires_at=excluded.expires_at",
+                (target, int(update_id), owner_id, now, expires),
+            )
+            conn.commit()
+            return self.CLAIM_ACQUIRED
+        except Exception:
+            conn.rollback()
+            raise
+
+    def release_update_claim(
+        self, lifecycle: int, update_id: int, owner_id: str
+    ) -> bool:
+        cur = self._conn.execute(
+            "DELETE FROM update_processing_claims "
+            "WHERE lifecycle=? AND update_id=? AND owner_id=?",
+            (int(lifecycle), int(update_id), owner_id),
+        )
+        self._conn.commit()
+        return cur.rowcount == 1
+
+    def delete_update_claim(self, lifecycle: int, update_id: int) -> None:
+        self._conn.execute(
+            "DELETE FROM update_processing_claims WHERE lifecycle=? AND update_id=?",
+            (int(lifecycle), int(update_id)),
+        )
+        self._conn.commit()
+
+    def get_update_claim(self, lifecycle: int, update_id: int) -> dict | None:
+        row = self._conn.execute(
+            "SELECT * FROM update_processing_claims WHERE lifecycle=? AND update_id=?",
+            (int(lifecycle), int(update_id)),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def prune_expired_update_claims(self, now: str) -> int:
+        now_dt = _parse_iso(now)
+        if now_dt is None:
+            return 0
+        cur = self._conn.execute(
+            "DELETE FROM update_processing_claims WHERE expires_at <= ?",
+            (now,),
+        )
+        self._conn.commit()
+        return cur.rowcount
+
     # آخر شات فتحه/اختاره المالك فعلًا. المفتاح لكل telegram_id عشان العزل.
     LAST_ACCESSED_CONVERSATION_KEY_PREFIX = "last_accessed_conversation:"
     _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
@@ -7230,6 +7937,382 @@ class Database:
     def set_setting(self, key: str, value: str) -> None:
         self._set_setting_nocommit(key, value)
         self._conn.commit()
+
+    # ------------------------------------------------ OHB2-R2-F01: polling lifecycle
+    def get_polling_lifecycle(self) -> int:
+        """دورة حياة الاستطلاع الحالية (0 لو لسه مفيش إعادة ضبط)."""
+        return self._get_polling_lifecycle_in_txn(self._conn)
+
+    def _get_polling_lifecycle_in_txn(self, conn) -> int:
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key=?", (self.POLLING_LIFECYCLE_KEY,)
+        ).fetchone()
+        try:
+            return max(0, int(row["value"])) if row is not None and row["value"] is not None else 0
+        except (TypeError, ValueError):
+            return 0
+
+    def get_polling_lifecycle_started_at(self) -> str | None:
+        return self.get_setting(self.POLLING_LIFECYCLE_STARTED_AT_KEY)
+
+    def _read_polling_last_activity(self, conn) -> str | None:
+        """آخر نشاط معالجة موثوق — **مش** `agent_response_display.updated_at`.
+
+        الأولوية: الإعداد الصريح `polling_last_activity_at` (يتكتب مع أي معالجة/مدخل
+        مقبول/إعادة ضبط). لو المفتاح **مفقود** (ترقية من نسخة قديمة) بنستخدم أقصى وقت
+        معالجة/فشل/آخر مدخل مالك. لو المفتاح موجود لكن تالف ⇒ None (فشل آمن: مفيش reset
+        تلقائي) — ممنوع تفسير قيمة تالفة كسكون.
+        """
+        raw = conn.execute(
+            "SELECT value FROM settings WHERE key=?", (self.POLLING_LAST_ACTIVITY_AT_KEY,)
+        ).fetchone()
+        if raw is not None:
+            value = raw["value"]
+            return value if _parse_iso(value) is not None else None
+        candidates: list[str] = []
+        row = conn.execute("SELECT MAX(processed_at) AS ts FROM processed_updates").fetchone()
+        if row is not None and row["ts"]:
+            candidates.append(row["ts"])
+        row = conn.execute("SELECT MAX(failed_at) AS ts FROM update_failures").fetchone()
+        if row is not None and row["ts"]:
+            candidates.append(row["ts"])
+        row = conn.execute(
+            "SELECT MAX(last_input_at) AS ts FROM agent_response_display"
+        ).fetchone()
+        if row is not None and row["ts"]:
+            candidates.append(row["ts"])
+        parsed = [(ts, _parse_iso(ts)) for ts in candidates if _parse_iso(ts) is not None]
+        if not parsed:
+            return None
+        return max(parsed, key=lambda pair: pair[1])[0]
+
+    def get_polling_last_activity_at(self) -> str | None:
+        return self._read_polling_last_activity(self._conn)
+
+    def _boundary_and_lifecycle_in_txn(self, conn) -> tuple[int | None, int | None]:
+        boundary_row = conn.execute(
+            "SELECT value FROM settings WHERE key=?", (self.ACK_BOUNDARY_KEY,)
+        ).fetchone()
+        lifecycle_row = conn.execute(
+            "SELECT value FROM settings WHERE key=?", (self.ACK_BOUNDARY_LIFECYCLE_KEY,)
+        ).fetchone()
+        try:
+            boundary = (
+                int(boundary_row["value"])
+                if boundary_row is not None and boundary_row["value"] is not None
+                else None
+            )
+        except (TypeError, ValueError):
+            boundary = None
+        try:
+            boundary_lifecycle = (
+                int(lifecycle_row["value"])
+                if lifecycle_row is not None and lifecycle_row["value"] is not None
+                else 0
+            )
+        except (TypeError, ValueError):
+            boundary_lifecycle = None
+        return boundary, boundary_lifecycle
+
+    def maybe_reset_polling_lifecycle(self, now: str) -> bool:
+        """Reset the polling lifecycle automatically after >=7 days of real inactivity.
+
+        The reset is only considered when a current-lifecycle acknowledgement boundary
+        exists and an authoritative activity timestamp proves the idle gap. Missing or
+        malformed evidence is a fail-safe no-op. The actual reset is atomic; it increments
+        the lifecycle, clears the boundary, and records the reset time as the new activity
+        anchor so a restart does not reset again.
+        """
+        now_dt = _parse_iso(now)
+        if now_dt is None:
+            log.warning("R2-F01: وقت إعادة الضبط غير صالح — تخطّي الفحص (فشل آمن)")
+            return False
+        boundary = self.get_acknowledgment_boundary()
+        if boundary is None:
+            return False
+        activity_raw = self.get_polling_last_activity_at()
+        activity = _parse_iso(activity_raw)
+        if activity is None:
+            log.warning(
+                "R2-F01: مفيش وقت نشاط موثوق لإعادة ضبط دورة الاستطلاع — "
+                "تخطّي تلقائي (فشل آمن؛ راجع إجراء المشغّل)"
+            )
+            return False
+        if now_dt - activity < self.POLLING_IDLE_RESET:
+            return False
+        return self._reset_polling_lifecycle(
+            now, force=False, reason="idle>=7d", evidence="idle>=7d"
+        )
+
+    def reset_polling_lifecycle(
+        self,
+        now: str,
+        *,
+        force: bool = True,
+        reason: str = "operator",
+        clear_seen: bool = False,
+        confirm_token_change: bool = False,
+        token_fingerprint_before: str | None = None,
+        token_fingerprint_after: str | None = None,
+        evidence: str | None = None,
+    ) -> bool:
+        """Explicit owner-controlled lifecycle reset (same atomic mechanism).
+
+        The default is non-destructive: old processed/failure/resolution rows remain
+        visible and lifecycle-scoped. `clear_seen=True` is accepted only with an
+        explicit token-change confirmation and two different non-empty SHA-256
+        fingerprints (before/after). A same-token or unverifiable request returns
+        False without deleting anything. The token itself is never stored.
+        """
+        if clear_seen:
+            if not confirm_token_change:
+                log.warning(
+                    "R2-F01: clear_seen مرفوض — مفيش تأكيد صريح لتغيّر التوكن؛ "
+                    "مفيش أي حذف"
+                )
+                return False
+            if (
+                not token_fingerprint_before
+                or not token_fingerprint_after
+                or token_fingerprint_before == token_fingerprint_after
+            ):
+                log.warning(
+                    "R2-F01: clear_seen مرفوض — بصمات التوكن غير كافية/متطابقة؛ "
+                    "مفيش أي حذف"
+                )
+                return False
+        return self._reset_polling_lifecycle(
+            now,
+            force=force,
+            reason=reason,
+            clear_seen=clear_seen,
+            token_fingerprint_before=token_fingerprint_before,
+            token_fingerprint_after=token_fingerprint_after,
+            evidence=evidence,
+        )
+
+    def _reset_polling_lifecycle(
+        self,
+        now: str,
+        *,
+        force: bool,
+        reason: str,
+        clear_seen: bool = False,
+        token_fingerprint_before: str | None = None,
+        token_fingerprint_after: str | None = None,
+        evidence: str | None = None,
+    ) -> bool:
+        now_dt = _parse_iso(now)
+        if now_dt is None:
+            log.warning("R2-F01: وقت إعادة الضبط غير صالح — مفيش تغيير")
+            return False
+        conn = self._conn
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            current = self._get_polling_lifecycle_in_txn(conn)
+            boundary, boundary_lifecycle = self._boundary_and_lifecycle_in_txn(conn)
+            activity_raw = self._read_polling_last_activity(conn)
+            activity = _parse_iso(activity_raw)
+            if not force:
+                if boundary is None or boundary_lifecycle != current:
+                    conn.rollback()
+                    return False
+                if activity is None or (now_dt - activity) < self.POLLING_IDLE_RESET:
+                    conn.rollback()
+                    return False
+            new_lifecycle = current + 1
+            self._set_setting_nocommit(self.POLLING_LIFECYCLE_KEY, str(new_lifecycle))
+            self._set_setting_nocommit(self.POLLING_LIFECYCLE_STARTED_AT_KEY, now)
+            self._set_setting_nocommit(self.POLLING_LAST_ACTIVITY_AT_KEY, now)
+            if boundary is not None:
+                self._set_setting_nocommit(
+                    self.POLLING_LIFECYCLE_PREVIOUS_BOUNDARY_KEY, str(boundary)
+                )
+            self._delete_setting_nocommit(self.ACK_BOUNDARY_KEY)
+            self._delete_setting_nocommit(self.ACK_BOUNDARY_LIFECYCLE_KEY)
+            if clear_seen:
+                # Token rotation only, after explicit fingerprint verification. Old ids
+                # are not valid for the new token; this is the only destructive path.
+                conn.execute("DELETE FROM update_resolutions")
+                conn.execute("DELETE FROM update_failures")
+                conn.execute("DELETE FROM processed_updates")
+                conn.execute("DELETE FROM update_processing_claims")
+                conn.execute("DELETE FROM polling_lifecycle_diagnostics")
+                self._set_setting_nocommit(
+                    self.TOKEN_FINGERPRINT_KEY, str(token_fingerprint_after)
+                )
+            conn.execute(
+                "INSERT INTO polling_lifecycle_resets"
+                "(reset_at, reason, lifecycle_before, lifecycle_after, clear_seen, "
+                " token_fingerprint_before, token_fingerprint_after, evidence) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    now,
+                    str(reason)[:200],
+                    current,
+                    new_lifecycle,
+                    1 if clear_seen else 0,
+                    token_fingerprint_before,
+                    token_fingerprint_after,
+                    None if evidence is None else str(evidence)[:300],
+                ),
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        idle_seconds = (
+            int((now_dt - activity).total_seconds()) if activity is not None else None
+        )
+        log.info(
+            "R2-F01: إعادة ضبط دورة الاستطلاع (%s): %s → %s، الحدّ القديم=%s، "
+            "السكون=%sث",
+            reason, current, new_lifecycle, boundary, idle_seconds,
+        )
+        return True
+
+    def update_seen_in_previous_lifecycle(self, update_id: int) -> bool:
+        """هل الـ update_id اتشاهد في دورة حياة **سابقة**؟ (بلوكليست دائم)."""
+        return self._previous_lifecycle_seen_in_txn(self._conn, int(update_id))
+
+    def _previous_lifecycle_seen_in_txn(self, conn, update_id: int) -> bool:
+        current = self._get_polling_lifecycle_in_txn(conn)
+        row = conn.execute(
+            "SELECT 1 FROM processed_updates WHERE update_id=? AND lifecycle<>? "
+            "UNION ALL SELECT 1 FROM update_failures WHERE update_id=? AND lifecycle<>? "
+            "UNION ALL SELECT 1 FROM update_resolutions WHERE update_id=? AND lifecycle<>? "
+            "LIMIT 1",
+            (
+                int(update_id), current,
+                int(update_id), current,
+                int(update_id), current,
+            ),
+        ).fetchone()
+        return row is not None
+
+    def _previous_lifecycle_state_in_txn(self, conn, update_id: int) -> str | None:
+        """Classify any previous-lifecycle record: resolved | unresolved | None.
+
+        A previous row is resolved only when it was completed/acknowledged or an
+        operator skip exists. Failures, legacy NULLs, and any non-ack outcome stay
+        unresolved. This never converts them into duplicate_completed.
+        """
+        current = self._get_polling_lifecycle_in_txn(conn)
+        resolution = conn.execute(
+            "SELECT 1 FROM update_resolutions "
+            "WHERE update_id=? AND action=? AND lifecycle<>? LIMIT 1",
+            (int(update_id), self.SKIP_RESOLUTION_ACTION, current),
+        ).fetchone()
+        if resolution is not None:
+            return "resolved"
+        row = conn.execute(
+            "SELECT outcome FROM processed_updates "
+            "WHERE update_id=? AND lifecycle<>? ORDER BY lifecycle DESC LIMIT 1",
+            (int(update_id), current),
+        ).fetchone()
+        if row is not None:
+            if row["outcome"] is not None and update_outcomes.is_ack_eligible(
+                row["outcome"]
+            ):
+                return "resolved"
+            return "unresolved"
+        failure = conn.execute(
+            "SELECT 1 FROM update_failures WHERE update_id=? AND lifecycle<>? LIMIT 1",
+            (int(update_id), current),
+        ).fetchone()
+        return "unresolved" if failure is not None else None
+
+    def _previous_unresolved_ids_in_txn(self, conn, boundary: int) -> list[int]:
+        """Previous-lifecycle unresolved ids at or below a proposed current boundary."""
+        current = self._get_polling_lifecycle_in_txn(conn)
+        ack_values = tuple(sorted(update_outcomes._ACK_ELIGIBLE))
+        placeholders = ",".join("?" for _ in ack_values)
+        params: list = [current, int(boundary)]
+        params.extend(ack_values)
+        params.extend([current, int(boundary)])
+        params.extend(ack_values)
+        rows = conn.execute(
+            "SELECT update_id FROM ("
+            "  SELECT p.update_id AS update_id FROM processed_updates p "
+            "  WHERE p.lifecycle<>? AND p.update_id<=? "
+            f"    AND (p.outcome IS NULL OR p.outcome NOT IN ({placeholders})) "
+            "    AND NOT EXISTS ("
+            "      SELECT 1 FROM update_resolutions r "
+            "      WHERE r.update_id=p.update_id AND r.action='skip' "
+            "        AND r.lifecycle=p.lifecycle"
+            "    ) "
+            "  UNION ALL "
+            "  SELECT f.update_id AS update_id FROM update_failures f "
+            "  WHERE f.lifecycle<>? AND f.update_id<=? "
+            "    AND NOT EXISTS ("
+            "      SELECT 1 FROM update_resolutions r "
+            "      WHERE r.update_id=f.update_id AND r.action='skip' "
+            "        AND r.lifecycle=f.lifecycle"
+            "    )"
+            "    AND NOT EXISTS ("
+            "      SELECT 1 FROM processed_updates p2 "
+            "      WHERE p2.update_id=f.update_id AND p2.lifecycle=f.lifecycle "
+            f"        AND p2.outcome IN ({placeholders})"
+            "    )"
+            ") ORDER BY update_id ASC LIMIT 10",
+            tuple(params),
+        ).fetchall()
+        return [int(r["update_id"]) for r in rows]
+
+    def _claim_exists_in_txn(
+        self, conn, lifecycle: int, update_id: int, now: str
+    ) -> bool:
+        row = conn.execute(
+            "SELECT expires_at FROM update_processing_claims "
+            "WHERE lifecycle=? AND update_id=?",
+            (int(lifecycle), int(update_id)),
+        ).fetchone()
+        if row is None:
+            return False
+        expires = _parse_iso(row["expires_at"])
+        now_dt = _parse_iso(now)
+        return expires is not None and now_dt is not None and expires > now_dt
+
+    def _delete_update_claim_in_txn(
+        self, conn, lifecycle: int, update_id: int
+    ) -> None:
+        conn.execute(
+            "DELETE FROM update_processing_claims WHERE lifecycle=? AND update_id=?",
+            (int(lifecycle), int(update_id)),
+        )
+
+    def _record_polling_diagnostic_in_txn(
+        self,
+        conn,
+        kind: str,
+        update_id: int | None,
+        detail: str,
+        now: str,
+    ) -> None:
+        conn.execute(
+            "INSERT INTO polling_lifecycle_diagnostics"
+            "(kind, update_id, detail, created_at) VALUES(?, ?, ?, ?) "
+            "ON CONFLICT(kind, update_id) DO UPDATE SET "
+            "detail=excluded.detail, created_at=excluded.created_at",
+            (str(kind), None if update_id is None else int(update_id), str(detail), now),
+        )
+
+    def record_polling_diagnostic(
+        self, kind: str, update_id: int | None, detail: str, now: str
+    ) -> None:
+        with self._conn:
+            self._record_polling_diagnostic_in_txn(
+                self._conn, kind, update_id, detail, now
+            )
+
+    def list_polling_diagnostics(self, limit: int = 5) -> list:
+        return list(
+            self._conn.execute(
+                "SELECT kind, update_id, detail, created_at "
+                "FROM polling_lifecycle_diagnostics ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        )
 
     def get_last_accessed_conversation(self, telegram_id: int) -> str | None:
         """آخر شات فتحه/اختاره المالك ده، أو None لو مفيش سجل صالح."""
@@ -7554,12 +8637,16 @@ class Database:
         """
         if not isinstance(update_id, int) or isinstance(update_id, bool):
             return False
-        if self.update_is_processed(update_id):
+        current = self.get_polling_lifecycle()
+        if self.update_is_processed(update_id, current):
             return True
         failure = self._conn.execute(
-            "SELECT 1 FROM update_failures WHERE update_id=?", (update_id,)
+            "SELECT 1 FROM update_failures WHERE update_id=? AND lifecycle=?",
+            (update_id, current),
         ).fetchone()
         if failure is not None:
+            return True
+        if self._previous_lifecycle_state_in_txn(self._conn, update_id) is not None:
             return True
         boundary = self.get_acknowledgment_boundary()
         if boundary is not None and update_id <= boundary:
@@ -7581,45 +8668,68 @@ class Database:
         update is already processed/acknowledged or older than the chat's last input.
 
         Durable evidence used: `processed_updates` (durable processing boundary),
-        `update_failures` (already attempted), `acknowledgment_boundary`, and the
-        per-chat `last_input_update_id`. Telegram normally increases `update_id`
-        sequentially, but after at least a week without updates Telegram may choose
-        the next id randomly. A lower id is accepted as a new lifecycle only when the
-        stored last-input timestamp is at least seven days old; otherwise it is
-        treated as stale. Token rotation/reinitialization should reset polling state
-        operationally (see runbook), because old processed ids may collide.
+        `update_failures` (already attempted), `acknowledgment_boundary` (current
+        lifecycle only), and the per-chat `last_input_update_id` (current lifecycle
+        only). Telegram normally increases `update_id` sequentially, but after at least
+        a week without updates Telegram may choose the next id randomly. The poller
+        performs the lifecycle reset before fetching; within one lifecycle a lower id is
+        still stale. Token rotation uses the same reset mechanism
+        (`Database.reset_polling_lifecycle` / `tools/reset_polling_lifecycle.py`).
         """
         conn = self._conn
         conn.execute("BEGIN IMMEDIATE")
         try:
+            current_lifecycle = self._get_polling_lifecycle_in_txn(conn)
             row = conn.execute(
                 "SELECT generation, message_ids, last_input_update_id, last_input_at, "
-                "updated_at FROM agent_response_display WHERE chat_id=?",
+                "lifecycle, updated_at FROM agent_response_display WHERE chat_id=?",
                 (chat_id,),
             ).fetchone()
             if isinstance(update_id, int) and not isinstance(update_id, bool):
                 processed = conn.execute(
-                    "SELECT 1 FROM processed_updates WHERE update_id=?",
-                    (int(update_id),),
+                    "SELECT 1 FROM processed_updates "
+                    "WHERE update_id=? AND lifecycle=?",
+                    (int(update_id), current_lifecycle),
                 ).fetchone()
                 failed = conn.execute(
-                    "SELECT 1 FROM update_failures WHERE update_id=?",
-                    (int(update_id),),
+                    "SELECT 1 FROM update_failures "
+                    "WHERE update_id=? AND lifecycle=?",
+                    (int(update_id), current_lifecycle),
                 ).fetchone()
-                boundary_row = conn.execute(
-                    "SELECT value FROM settings WHERE key=?",
-                    (self.ACK_BOUNDARY_KEY,),
+                resolved = conn.execute(
+                    "SELECT 1 FROM update_resolutions "
+                    "WHERE update_id=? AND action=? AND lifecycle=? LIMIT 1",
+                    (int(update_id), self.SKIP_RESOLUTION_ACTION, current_lifecycle),
                 ).fetchone()
-                boundary = (
-                    int(boundary_row["value"])
-                    if boundary_row is not None and boundary_row["value"] is not None
-                    else None
+                boundary, boundary_lifecycle = self._boundary_and_lifecycle_in_txn(conn)
+                acknowledged = (
+                    boundary is not None
+                    and boundary_lifecycle == current_lifecycle
+                    and int(update_id) <= boundary
                 )
-                acknowledged = boundary is not None and int(update_id) <= boundary
+                previous = self._previous_lifecycle_state_in_txn(conn, update_id)
+                if (
+                    processed is not None
+                    or failed is not None
+                    or resolved is not None
+                    or previous is not None
+                ):
+                    if previous is not None:
+                        log.warning(
+                            "R2-F01: update_id=%s موجود في دورة سابقة (%s) — "
+                            "مرفوض للـdispatch التلقائي؛ الحالة محفوظة للمشغّل",
+                            update_id, previous,
+                        )
+                    conn.rollback()
+                    return None
                 last_input = row["last_input_update_id"] if row is not None else None
                 last_is_int = isinstance(last_input, int) and not isinstance(last_input, bool)
                 stale_by_order = False
-                if last_is_int:
+                if (
+                    last_is_int
+                    and row is not None
+                    and int(row["lifecycle"]) == current_lifecycle
+                ):
                     if int(update_id) == int(last_input):
                         stale_by_order = True
                     elif int(update_id) < int(last_input):
@@ -7630,15 +8740,10 @@ class Database:
                         reset_gap = (
                             last_at is not None
                             and now_at is not None
-                            and (now_at - last_at) >= timedelta(days=7)
+                            and (now_at - last_at) >= self.POLLING_IDLE_RESET
                         )
                         stale_by_order = not reset_gap
-                if (
-                    processed is not None
-                    or failed is not None
-                    or acknowledged
-                    or stale_by_order
-                ):
+                if acknowledged or stale_by_order:
                     conn.rollback()
                     return None
             generation = (int(row["generation"]) if row else 0) + 1
@@ -7646,14 +8751,16 @@ class Database:
             conn.execute(
                 "INSERT INTO agent_response_display"
                 "(chat_id, generation, message_ids, last_input_update_id, last_input_at, "
-                "updated_at) VALUES(?,?, '[]', ?, ?, ?) "
+                "lifecycle, updated_at) VALUES(?,?, '[]', ?, ?, ?, ?) "
                 "ON CONFLICT(chat_id) DO UPDATE SET "
                 "generation=excluded.generation, message_ids='[]', "
                 "last_input_update_id=excluded.last_input_update_id, "
                 "last_input_at=excluded.last_input_at, "
+                "lifecycle=excluded.lifecycle, "
                 "updated_at=excluded.updated_at",
-                (chat_id, generation, update_id, now, now),
+                (chat_id, generation, update_id, now, current_lifecycle, now),
             )
+            self._set_setting_nocommit(self.POLLING_LAST_ACTIVITY_AT_KEY, now)
             conn.commit()
             return generation, old_ids
         except Exception:
@@ -7667,25 +8774,45 @@ class Database:
 
         أول عرض في شات مالهوش صف ⇒ الجيل الحالي = 0، والصف بيتعمل هنا.
         """
-        with self._conn:
-            row = self._conn.execute(
-                "SELECT generation, message_ids FROM agent_response_display WHERE chat_id=?",
+        conn = self._conn
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                "SELECT generation, message_ids, lifecycle "
+                "FROM agent_response_display WHERE chat_id=?",
                 (chat_id,),
             ).fetchone()
             current = int(row["generation"]) if row else 0
+            current_lifecycle = self._get_polling_lifecycle_in_txn(conn)
+            if row is not None and int(row["lifecycle"]) != current_lifecycle:
+                conn.rollback()
+                return False
             if current != generation:
+                conn.rollback()
                 return False
             ids = list(_decode_telegram_message_ids(row["message_ids"])) if row else []
             if message_id not in ids:
                 ids.append(message_id)
-            self._conn.execute(
-                "INSERT INTO agent_response_display(chat_id, generation, message_ids, updated_at) "
-                "VALUES(?,?,?,?) "
+            conn.execute(
+                "INSERT INTO agent_response_display"
+                "(chat_id, generation, message_ids, lifecycle, updated_at) "
+                "VALUES(?,?,?,?,?) "
                 "ON CONFLICT(chat_id) DO UPDATE SET "
-                "message_ids=excluded.message_ids, updated_at=excluded.updated_at",
-                (chat_id, current, _encode_telegram_message_ids(tuple(ids)), now),
+                "message_ids=excluded.message_ids, lifecycle=excluded.lifecycle, "
+                "updated_at=excluded.updated_at",
+                (
+                    chat_id,
+                    current,
+                    _encode_telegram_message_ids(tuple(ids)),
+                    current_lifecycle,
+                    now,
+                ),
             )
-        return True
+            conn.commit()
+            return True
+        except Exception:
+            conn.rollback()
+            raise
 
     def note_response_delete_error(self, chat_id: int, note: str, now: str) -> None:
         """يسجّل فشل حذف (بلا ادّعاء نجاح). ملاحظة قصيرة، بلا أي محتوى حسّاس."""

@@ -332,6 +332,9 @@ def build_application(config: Config) -> Application:
     )
     client = OpenHandsClient(config.openhands_base_url, config.openhands_api_key)
     db = Database(config.db_path)
+    # Record a token fingerprint (not the token) for the audited rotation tool. A
+    # different current token never overwrites the stored fingerprint.
+    db.record_token_fingerprint(config.telegram_bot_token)
     # One store owns the staging files; the handlers and outbox worker share it.
     attachment_store = StagingStore(
         db,

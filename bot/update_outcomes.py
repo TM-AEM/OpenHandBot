@@ -44,6 +44,11 @@ PARTIAL_OR_UNKNOWN = "partial_or_unknown"
 # دليل يثبت أي منهم. الحسم اليدوي `/updates_skip_legacy` بيسجّل قرار المشغّل في
 # `update_resolutions` **من غير** ما يكتب `processed_updates.outcome` (بيفضل NULL كدليل).
 LEGACY_NULL = "legacy_null"
+# OHB2-F01-LIFECYCLE-ACK: صف من دورة حياة سابقة. دورة الحياة الجديدة لا تستخدمه كدليل
+# إقرار؛ resolved يعني إنه مكتمل/محسوم ولا يحتاج retry، وunresolved يعني إنه فشل/غامض
+# ولسه محتاج قرار مشغّل. الاتنين **غير مؤهّلين** للحدّ الحالي.
+PREVIOUS_LIFECYCLE_RESOLVED = "previous_lifecycle_resolved"
+PREVIOUS_LIFECYCLE_UNRESOLVED = "previous_lifecycle_unresolved"
 
 # الفئات المؤهّلة للإقرار: ليها دليل دائم في القاعدة (أو قرار تجاهل/رفض صريح مُوثَّق).
 _ACK_ELIGIBLE = frozenset(
@@ -59,7 +64,16 @@ _ACK_ELIGIBLE = frozenset(
 
 # الفئات غير المؤهّلة صراحةً (fail-closed). بنعدّها هنا للتوثيق والاختبار.
 _INELIGIBLE = frozenset(
-    {FAILED_TRANSIENT, FAILED_PERMANENT, PARTIAL_OR_UNKNOWN, LEGACY_NULL, None, ""}
+    {
+        FAILED_TRANSIENT,
+        FAILED_PERMANENT,
+        PARTIAL_OR_UNKNOWN,
+        LEGACY_NULL,
+        PREVIOUS_LIFECYCLE_RESOLVED,
+        PREVIOUS_LIFECYCLE_UNRESOLVED,
+        None,
+        "",
+    }
 )
 
 
