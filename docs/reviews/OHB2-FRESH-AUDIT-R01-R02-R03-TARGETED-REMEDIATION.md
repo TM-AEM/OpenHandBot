@@ -186,6 +186,11 @@ current update and is not claimed as one.
 
 ## 10. Git status after implementation
 
+**Session vs containing commit (F-03):** the "no staging/commit/push" statements in this
+report describe the remediation session that authored it. They do not mean this report is
+uncommitted: it is contained in `7c4f798b1cae356ccbf1ffce6c493bc225c0d58d`, created after
+that session. The remediation session itself did not stage, commit, or push.
+
 ```
 $ git status --porcelain
  M .agent/PROGRESS.md

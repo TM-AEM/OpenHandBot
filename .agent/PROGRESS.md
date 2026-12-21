@@ -1,3 +1,69 @@
+# PROGRESS — OHB2-7C4F798-REVIEW-FINDINGS-TARGETED-REMEDIATION (2026-12-21)
+
+## Stage 1 — Baseline and acceptance criteria
+
+| Field | Value |
+|---|---|
+| Task ID | `OHB2-7C4F798-REVIEW-FINDINGS-TARGETED-REMEDIATION` |
+| Branch / HEAD | `main` / `b7c052bf67f90e5f828161c0b6e340026752b62b` |
+| Target commit contained | `7c4f798b1cae356ccbf1ffce6c493bc225c0d58d` (ancestor) |
+| Baseline working tree | clean |
+| In scope | F-01 timeout diagnostics, F-02 explicit completion dispatch, F-03 session-vs-commit wording, F-04 exhausted-lease renewal test |
+| Out of scope | F-05 exactly-once delivery, schema migration, CI thresholds, commit/push, independent review, owner acceptance |
+
+### Acceptance criteria
+
+1. Both task waits in the concurrent completion test raise actionable `AssertionError`
+   diagnostics containing task state and `send_calls`; a regression test proves it.
+2. `CompletionWorker` explicitly dispatches outbox and creation; unknown kinds raise a
+   fail-closed error and never call creation handling.
+3. Documentation distinguishes remediation-session activity from the commit containing the
+   report, without changing historical facts.
+4. A test proves renewal is rejected for an exhausted row with a matching unexpired lease,
+   and fails if `AND exhausted=0` is removed.
+5. Focused/related tests, py_compile, quality gates, and `git diff --check` pass; no commit/push.
+
+## Stage 2 — Targeted changes
+
+- `tests/test_fresh_audit_remediation.py`: added `_wait_with_diagnostics`; both task waits and
+  the pre-send wait now report task state and `send_calls`; added a diagnostic regression test.
+- `bot/outbox.py`: explicit `outbox`/`creation` dispatch; unknown `ref_kind` raises
+  `UnsupportedCompletionKindError` instead of falling through to creation.
+- `tests/test_fresh_audit_remediation.py`: added unknown-kind fail-closed coverage and the
+  exhausted-row/unexpired-lease renewal regression.
+- R-05 reports: added session-vs-containing-commit wording. No DB CHECK migration was added.
+
+## Stage 3 — Verification
+
+| Check | Result |
+|---|---|
+| Focused file | 15 passed, exit 0 |
+| Related completion/outbox suite (9 files) | 211 passed, exit 0 |
+| Full suite | 3640 passed, 60 subtests passed, exit 0 |
+| `py_compile` (affected files) | exit 0 |
+| `pyflakes` (affected files) | exit 0 |
+| Bandit high severity (affected file) | exit 0 |
+| Doc parity | 16 passed, exit 0 |
+| Quality gates | OK, exit 0 |
+| `git diff --check` | exit 0 |
+| Coverage measurement | 10013/11290 (88.689%); ratchet still below 8307/9321 (89.121%) |
+
+Mutation checks in disposable copies: F-01 raw `TimeoutError` failed the diagnostic test;
+F-02 creation fall-through failed the unknown-kind test; F-04 removing `AND exhausted=0`
+failed the exhausted-lease test.
+
+## Stage 4 — Status and limits
+
+- Local implementation: `DONE (LOCAL)` for F-01..F-04; F-05 remains an architectural
+  limitation and is not claimed fixed.
+- Coverage ratchet: **FAIL**, pre-existing at target CI (`10007/11287` vs `8307/9321`);
+  unrelated to the four findings, and no threshold/CI change was made.
+- Notion: **NOT UPDATED** (no token/client available).
+- No commit, push, merge, PR, deployment, or tag.
+- Owner acceptance, independent-review PASS, and project closure are not granted.
+
+---
+
 # PROGRESS — OHB2-7C4F798-R05-DOCUMENTATION-CORRECTION-AND-REVIEW-HANDOFF (2026-12-21)
 
 ## Stage 1 — Baseline and scope

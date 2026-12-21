@@ -65,6 +65,28 @@ def _future(seconds: int = 30) -> str:
     return (datetime.fromisoformat(outbox.now_iso()) + timedelta(seconds=seconds)).isoformat()
 
 
+async def _wait_with_diagnostics(
+    awaitable,
+    label: str,
+    *,
+    timeout: float,
+    send_calls: list[tuple[int, str]],
+    task: asyncio.Task | None = None,
+):
+    """Await with a bounded timeout and a failure that identifies the stuck path."""
+    try:
+        return await asyncio.wait_for(awaitable, timeout=timeout)
+    except asyncio.TimeoutError:
+        state = (
+            f"task_done={task.done()}, task_cancelled={task.cancelled()}"
+            if task is not None
+            else "task=not_applicable"
+        )
+        raise AssertionError(
+            f"{label} timed out after {timeout}s; {state}; send_calls={send_calls}"
+        ) from None
+
+
 def test_cleanup_forbidden_chat_not_found_is_not_success(tmp_path):
     db = _db(tmp_path)
     try:
@@ -133,19 +155,31 @@ def test_concurrent_creation_completion_sends_one_notice(tmp_path):
             first = asyncio.create_task(outbox._complete_creation(db, bot, item))
             second = None
             try:
-                try:
-                    await asyncio.wait_for(send_started.wait(), timeout=2.0)
-                except asyncio.TimeoutError:  # pragma: no cover - failure path
-                    raise AssertionError(
-                        "creation completion did not claim the row before sending "
-                        f"(first_done={first.done()}, send_calls={bot.send_calls})"
-                    ) from None
+                await _wait_with_diagnostics(
+                    send_started.wait(),
+                    "creation completion did not claim the row before sending",
+                    timeout=2.0,
+                    send_calls=bot.send_calls,
+                    task=first,
+                )
                 second = asyncio.create_task(outbox._complete_creation(db, bot, item))
-                await asyncio.wait_for(second, timeout=2.0)
+                await _wait_with_diagnostics(
+                    second,
+                    "second completion path did not finish",
+                    timeout=2.0,
+                    send_calls=bot.send_calls,
+                    task=second,
+                )
                 # The second path must not send while the first path owns the lease.
                 assert bot.send_calls == [(OWNER, "بدأ الشات")]
                 release.set()
-                await asyncio.wait_for(first, timeout=2.0)
+                await _wait_with_diagnostics(
+                    first,
+                    "first completion path did not finish after release",
+                    timeout=2.0,
+                    send_calls=bot.send_calls,
+                    task=first,
+                )
             finally:
                 release.set()
                 pending = [t for t in (first, second) if t is not None and not t.done()]
@@ -160,6 +194,34 @@ def test_concurrent_creation_completion_sends_one_notice(tmp_path):
         assert db.get_completion_pending(outbox.COMPLETION_KIND_CREATION, 8) is None
     finally:
         db.close()
+
+
+def test_wait_diagnostics_include_task_state_and_send_calls():
+    """F-01: a bounded wait failure must identify the path and its observed state."""
+
+    async def scenario():
+        task = asyncio.create_task(asyncio.sleep(10))
+        try:
+            try:
+                await _wait_with_diagnostics(
+                    task,
+                    "second completion path did not finish",
+                    timeout=0.01,
+                    send_calls=[(OWNER, "observed")],
+                    task=task,
+                )
+            except AssertionError as exc:
+                message = str(exc)
+                assert "second completion path did not finish timed out" in message
+                assert "task_done=True" in message
+                assert "send_calls=[(4242, 'observed')]" in message
+            else:
+                raise AssertionError("expected a diagnostic timeout")
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(scenario())
 
 
 def test_stale_completion_owner_cannot_clear_newer_lease(tmp_path):
@@ -312,6 +374,83 @@ def test_completion_renewal_rejects_caller_own_expired_lease(tmp_path):
         ) is False
         row = db.get_completion_pending(outbox.COMPLETION_KIND_OUTBOX, 12)
         assert row is not None and row.next_attempt_at == boundary
+    finally:
+        db.close()
+
+
+def test_completion_renewal_rejects_exhausted_row_with_unexpired_lease(tmp_path):
+    """F-04: exhaustion is a separate renewal fence from lease expiry."""
+    db = _db(tmp_path)
+    try:
+        db.add_completion_pending(
+            outbox.COMPLETION_KIND_OUTBOX, 13, OWNER, CID, outbox.now_iso(),
+            title="شات", notice_text=EXACT,
+        )
+        claim = db.claim_completion_by_id(
+            outbox.COMPLETION_KIND_OUTBOX, 13, outbox.now_iso(), _future(30)
+        )
+        assert claim is not None
+        db._conn.execute(
+            "UPDATE completion_pending SET exhausted=1 WHERE ref_kind=? AND ref_id=?",
+            (outbox.COMPLETION_KIND_OUTBOX, 13),
+        )
+        db._conn.commit()
+        exhausted = db.get_completion_pending(outbox.COMPLETION_KIND_OUTBOX, 13)
+        assert exhausted is not None
+        assert exhausted.exhausted == 1
+        assert exhausted.next_attempt_at == claim.next_attempt_at
+
+        assert db.renew_completion_claim(
+            outbox.COMPLETION_KIND_OUTBOX,
+            13,
+            exhausted.next_attempt_at,
+            outbox.now_iso(),
+            _future(300),
+        ) is False
+        assert db.completion_claim_is_current(
+            outbox.COMPLETION_KIND_OUTBOX,
+            13,
+            exhausted.next_attempt_at,
+            outbox.now_iso(),
+        ) is False
+        row = db.get_completion_pending(outbox.COMPLETION_KIND_OUTBOX, 13)
+        assert row is not None
+        assert row.next_attempt_at == exhausted.next_attempt_at
+        assert row.exhausted == 1
+    finally:
+        db.close()
+
+
+def test_unknown_completion_kind_fails_closed(tmp_path, monkeypatch):
+    """F-02: an unknown ref_kind must never be dispatched as creation work."""
+    db = _db(tmp_path)
+    try:
+        db.add_completion_pending(
+            "unsupported", 31, OWNER, CID, outbox.now_iso(),
+            title="شات", notice_text="نص",
+        )
+        item = db.get_completion_pending("unsupported", 31)
+        assert item is not None
+        called: list[str] = []
+
+        async def fake_outbox(*args, **kwargs):
+            called.append("outbox")
+
+        async def fake_creation(*args, **kwargs):
+            called.append("creation")
+
+        monkeypatch.setattr(outbox, "_complete_outbox", fake_outbox)
+        monkeypatch.setattr(outbox, "_complete_creation", fake_creation)
+        bot = RecordingBot()
+        worker = outbox.CompletionWorker(None, db, bot)
+        asyncio.run(worker._process(item))
+
+        assert called == []
+        assert bot.send_calls == []
+        row = db.get_completion_pending("unsupported", 31)
+        assert row is not None
+        assert row.attempts == 1
+        assert row.last_error == "UnsupportedCompletionKindError"
     finally:
         db.close()
 

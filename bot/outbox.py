@@ -40,6 +40,11 @@ log = logging.getLogger(__name__)
 COMPLETION_KIND_OUTBOX = "outbox"
 COMPLETION_KIND_CREATION = "creation"
 
+
+class UnsupportedCompletionKindError(ValueError):
+    """A persisted completion row has a kind this worker cannot dispatch."""
+
+
 # فشل مؤكّد (4xx) مش هينجح بإعادة المحاولة؛ غيره (شبكة/مهلة/5xx/429) ممكن يتعاود لو الإرسال مابدأش.
 PERMANENT_STATUS = 400
 # OHB2-N10-05: 429 (rate limit) **مش** رفض دائم — هو إشارة إعادة محاولة (`errors.describe_status`
@@ -2107,9 +2112,13 @@ class CompletionWorker(_BaseWorker):
                     self._db, self._bot, item, self._base_url,
                     on_sent=self._on_sent, claimed=True,
                 )
-            else:
+            elif item.ref_kind == COMPLETION_KIND_CREATION:
                 await _complete_creation(
                     self._db, self._bot, item, self._base_url, claimed=True
+                )
+            else:
+                raise UnsupportedCompletionKindError(
+                    f"unsupported completion kind: {item.ref_kind!r}"
                 )
         except Exception as exc:  # noqa: BLE001
             # فشل خطوة التسجيل المحلي (مش الإشعار) ⇒ جدولة إعادة محاولة وزيادة العدّاد.

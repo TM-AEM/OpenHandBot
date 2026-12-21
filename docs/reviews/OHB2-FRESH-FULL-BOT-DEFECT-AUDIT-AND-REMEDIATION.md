@@ -233,6 +233,12 @@ post-fix full run is 3631 passed (six new tests). These are local E4 results, no
 
 ## 10. Final Git status and changed files
 
+**Session vs containing commit (F-03):** statements below about staging, committing, and
+pushing describe the remediation session that authored this report. They do not mean the
+report is uncommitted: the report is contained in commit
+`7c4f798b1cae356ccbf1ffce6c493bc225c0d58d`, created after that session. The remediation
+session itself did not stage, commit, or push its working-tree edits.
+
 Delivery-record correction (R-05): this section originally said "no commit". That is true
 only for the remediation session itself: the remediation edits were made on a working tree
 and no commit was created while that session ran. The snapshot that was later handed to the
