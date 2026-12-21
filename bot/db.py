@@ -7465,6 +7465,40 @@ class Database:
         self._conn.commit()
         return cur.rowcount == 1
 
+    def renew_completion_claim(
+        self,
+        ref_kind: str,
+        ref_id: int,
+        lease_until: str,
+        now: str,
+        new_lease_until: str,
+    ) -> bool:
+        """Extend only the caller's still-current, unexpired completion lease.
+
+        The lease value is the ownership token: a newer owner has a different
+        `next_attempt_at`, so an older worker cannot extend or revive its lease.
+        """
+        cur = self._conn.execute(
+            "UPDATE completion_pending SET next_attempt_at=?, updated_at=? "
+            "WHERE ref_kind=? AND ref_id=? AND next_attempt_at=? "
+            "AND next_attempt_at > ? AND exhausted=0",
+            (new_lease_until, now, ref_kind, ref_id, lease_until, now),
+        )
+        self._conn.commit()
+        return cur.rowcount == 1
+
+    def completion_claim_is_current(
+        self, ref_kind: str, ref_id: int, lease_until: str, now: str
+    ) -> bool:
+        """True only while this exact lease value owns an unexpired row."""
+        row = self._conn.execute(
+            "SELECT 1 FROM completion_pending "
+            "WHERE ref_kind=? AND ref_id=? AND next_attempt_at=? "
+            "AND next_attempt_at > ? AND exhausted=0",
+            (ref_kind, ref_id, lease_until, now),
+        ).fetchone()
+        return row is not None
+
     def claim_completion_due(self, now: str, lease_until: str) -> CompletionPending | None:
         """يحجز **ذرّياً** أقدم عنصر إكمال مؤهّل (غير مستنفد وموعد محاولته حان) وياخده.
 
@@ -7496,29 +7530,63 @@ class Database:
         error: str | None = None,
         next_attempt_at: str | None = None,
         max_attempts: int | None = None,
+        lease_until: str | None = None,
     ) -> int:
         """يزوّد عدّاد المحاولات/الفشل، يجدول إعادة المحاولة، ويرجّع عدد المحاولات الجديد
         (0 لو الصف اتشال).
 
         لو `max_attempts` اتحدّد ووصلنا له ⇒ نعلّم الصف `exhausted=1` (حالة ظاهرة للمشغّل،
         مايتشالش). الفشل مش بيتحوّل لنجاح أبدًا.
+
+        `lease_until` (اختياري) = قيمة الإجارة التي يملكها المستدعي. عند تمريرها، لا
+        تُكتب المحاولة إلا لو الإجارة ما زالت مطابقة وغير منتهية؛ العامل القديم لا يجدول
+        أو يستنفد صفًا استولى عليه مالك أحدث.
         """
-        row = self._conn.execute(
-            "UPDATE completion_pending SET attempts=attempts+1, failures=failures+1, "
-            "last_error=?, next_attempt_at=?, updated_at=?, "
-            "exhausted=CASE WHEN ? IS NOT NULL AND attempts+1 >= ? THEN 1 ELSE exhausted END "
-            "WHERE ref_kind=? AND ref_id=? RETURNING attempts",
-            (error, next_attempt_at, now, max_attempts, max_attempts, ref_kind, ref_id),
-        ).fetchone()
+        if lease_until is None:
+            row = self._conn.execute(
+                "UPDATE completion_pending SET attempts=attempts+1, failures=failures+1, "
+                "last_error=?, next_attempt_at=?, updated_at=?, "
+                "exhausted=CASE WHEN ? IS NOT NULL AND attempts+1 >= ? THEN 1 ELSE exhausted END "
+                "WHERE ref_kind=? AND ref_id=? RETURNING attempts",
+                (error, next_attempt_at, now, max_attempts, max_attempts, ref_kind, ref_id),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                "UPDATE completion_pending SET attempts=attempts+1, failures=failures+1, "
+                "last_error=?, next_attempt_at=?, updated_at=?, "
+                "exhausted=CASE WHEN ? IS NOT NULL AND attempts+1 >= ? THEN 1 ELSE exhausted END "
+                "WHERE ref_kind=? AND ref_id=? AND next_attempt_at=? "
+                "AND next_attempt_at > ? RETURNING attempts",
+                (
+                    error, next_attempt_at, now, max_attempts, max_attempts,
+                    ref_kind, ref_id, lease_until, now,
+                ),
+            ).fetchone()
         self._conn.commit()
         return int(row["attempts"]) if row else 0
 
-    def clear_completion_pending(self, ref_kind: str, ref_id: int) -> None:
-        self._conn.execute(
-            "DELETE FROM completion_pending WHERE ref_kind=? AND ref_id=?",
-            (ref_kind, ref_id),
-        )
+    def clear_completion_pending(
+        self, ref_kind: str, ref_id: int, lease_until: str | None = None
+    ) -> bool:
+        """Delete a completion row, optionally only while the caller owns the lease.
+
+        Production completion paths pass their lease value. A stale worker whose lease
+        expired and was replaced cannot delete the newer owner's row; the no-lease form
+        remains for legacy/admin/test callers.
+        """
+        if lease_until is None:
+            cur = self._conn.execute(
+                "DELETE FROM completion_pending WHERE ref_kind=? AND ref_id=?",
+                (ref_kind, ref_id),
+            )
+        else:
+            cur = self._conn.execute(
+                "DELETE FROM completion_pending WHERE ref_kind=? AND ref_id=? "
+                "AND next_attempt_at=?",
+                (ref_kind, ref_id, lease_until),
+            )
         self._conn.commit()
+        return cur.rowcount == 1
 
     def rearm_completion_pending(self, ref_kind: str, ref_id: int, now: str) -> bool:
         """يعيد تأهيل عنصر مستنفد (يرجّعه مؤهّل للمحاولة) — تدخّل المشغّل الصريح.

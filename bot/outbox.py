@@ -96,6 +96,7 @@ _TARGET_UNCERTAIN_NOTICE = (
 # OHB2-R3: تأكيد نجاح واحد لكل دفعة — رسالة عابرة بتتحذف فور إرسالها. النص **ثابت
 # بالعقد**: أي تغيير فيه بيكسر قبول R3 (لازم يفضل "تم الإرسال بنجاح" حرفيًا).
 _OUTBOX_SENT_NOTICE = "تم الإرسال بنجاح"
+_LEGACY_SENT_NOTICE = "اتبعت ✅"
 _CREATION_DONE_LINK_TEMPLATE = "بدأ الشات ✅\n{link}"
 
 # OHB2-TELEGRAM-MESSAGE-CLEANUP: مرحلتان متتاليتان بعد نجاح التسليم.
@@ -270,12 +271,12 @@ async def _delete_message_for_cleanup(bot, chat_id: int, message_id: int) -> boo
         await bot.delete_message(chat_id=chat_id, message_id=message_id)
         return True
     except TelegramError as exc:
-        text = str(exc).lower()
-        if "not found" in text or "message to delete not found" in text:
+        outcome = classify_delete_error(exc)
+        if outcome == "already_gone":
             return True
         log.info(
-            "تعذّر حذف رسالة تيليجرام %s/%s (%s) — سيُعاد المحاولة",
-            chat_id, message_id, type(exc).__name__,
+            "تعذّر حذف رسالة تيليجرام %s/%s (%s، %s) — سيُعاد المحاولة",
+            chat_id, message_id, outcome, type(exc).__name__,
         )
         return False
     except Exception as exc:  # noqa: BLE001 — cleanup failure never changes delivery
@@ -485,6 +486,40 @@ async def get_conversation(client, conversation_id: str) -> dict:
 
 
 # ------------------------------------------------------------- F02 completion
+COMPLETION_LEASE_RENEW_SECONDS = 10.0
+
+
+async def _renew_completion_lease(
+    db,
+    ref_kind: str,
+    ref_id: int,
+    lease_state: list[str],
+    lease_lost: asyncio.Event,
+) -> None:
+    """Renew the current completion lease while a Telegram send is in flight."""
+    while not lease_lost.is_set():
+        await asyncio.sleep(COMPLETION_LEASE_RENEW_SECONDS)
+        now = now_iso()
+        new_lease = (
+            datetime.fromisoformat(now)
+            + timedelta(seconds=COMPLETION_CLAIM_LEASE_SECONDS)
+        ).isoformat()
+        try:
+            renewed = db.renew_completion_claim(
+                ref_kind, ref_id, lease_state[0], now, new_lease
+            )
+        except Exception as exc:  # noqa: BLE001 — ownership loss must be explicit
+            log.warning(
+                "تعذّر تجديد إجارة الإكمال %s/%s (%s)",
+                ref_kind, ref_id, type(exc).__name__,
+            )
+            renewed = False
+        if not renewed:
+            lease_lost.set()
+            return
+        lease_state[0] = new_lease
+
+
 async def _complete_outbox(
     db, bot, item, base_url: str = "", on_sent=None, *, claimed: bool = False
 ) -> None:
@@ -528,6 +563,13 @@ async def _complete_outbox(
         item = claimed_item
         if db.is_deleted(item.conversation_id):
             return
+    lease_state = [getattr(item, "next_attempt_at", None)]
+    if not lease_state[0]:
+        log.warning(
+            "إكمال %s: مفيش إجارة صالحة للصف — مفيش إرسال بلا ملكية",
+            item.ref_id,
+        )
+        return
     if on_sent is not None:
         try:
             on_sent(item.conversation_id, item.chat_id)
@@ -536,24 +578,56 @@ async def _complete_outbox(
                 "تعذّر جدولة تحديث العرض بعد تسليم %s (%s)",
                 item.ref_id, type(exc).__name__,
             )
+    if not db.completion_claim_is_current(
+        COMPLETION_KIND_OUTBOX, item.ref_id, lease_state[0], now_iso()
+    ):
+        log.warning(
+            "إكمال %s: الإجارة انتهت/اتبدّلت قبل الإرسال — مفيش إرسال",
+            item.ref_id,
+        )
+        return
     # R3 contract: the confirmation text is always the canonical constant. Legacy
     # persisted rows may still contain the old text; ignore that field at delivery.
     notice = _OUTBOX_SENT_NOTICE
-    delivered, confirmation = await safe_send_checked_message(bot, item.chat_id, notice)
+    lease_lost = asyncio.Event()
+    renewer = asyncio.create_task(
+        _renew_completion_lease(
+            db, COMPLETION_KIND_OUTBOX, item.ref_id, lease_state, lease_lost
+        )
+    )
+    try:
+        delivered, confirmation = await safe_send_checked_message(
+            bot, item.chat_id, notice
+        )
+    finally:
+        renewer.cancel()
+        try:
+            await renewer
+        except asyncio.CancelledError:
+            pass
+    lease_until = lease_state[0]
+    item.next_attempt_at = lease_until
     if not delivered:
-        # Send failed; release our own lease (CAS on the lease value) so the normal
-        # worker retry/backoff path can claim the row immediately after restart.
-        lease_token = getattr(item, "next_attempt_at", None)
-        if lease_token:
+        # The worker still owns this row and will record the retry with a lease CAS.
+        # Inline callers release immediately so the normal retry path can claim it.
+        if not claimed:
             try:
                 db.release_completion_claim(
-                    COMPLETION_KIND_OUTBOX, item.ref_id, lease_token
+                    COMPLETION_KIND_OUTBOX, item.ref_id, lease_until
                 )
             except Exception as exc:  # noqa: BLE001 — lease expiry still recovers
                 log.warning(
                     "تعذّر تحرير إجارة إكمال الإشعار للسجل %s (%s)",
                     item.ref_id, type(exc).__name__,
                 )
+    elif lease_lost.is_set() or not db.completion_claim_is_current(
+        COMPLETION_KIND_OUTBOX, item.ref_id, lease_until, now_iso()
+    ):
+        log.warning(
+            "إكمال %s: الإجارة اتبدّلت أثناء الإرسال — مفيش كتابة محلية",
+            item.ref_id,
+        )
+        return
     # R3: الوصول هنا معناه إن التسليم **اتأكد خارجيًا** (السجل 'sent' + نيّة إكمال).
     # ⇒ رسائل المالك الأصلية بتتحذف بعد التأكيد ده **دايمًا**، حتى لو إشعار التأكيد نفسه
     # فشل: فشل الإشعار مش دليل إن البرومت ماتقبلش، وممنوع يخلّي رسائل المالك تفضل.
@@ -599,7 +673,14 @@ async def _complete_outbox(
             confirmation_delete_error=confirmation_delete_error,
         )
         if delivered:
-            db.clear_completion_pending(COMPLETION_KIND_OUTBOX, item.ref_id)
+            cleared = db.clear_completion_pending(
+                COMPLETION_KIND_OUTBOX, item.ref_id, lease_until=lease_until
+            )
+            if not cleared:
+                log.warning(
+                    "إكمال %s: الصف مابقاش مملوكًا لنا عند المسح — مفيش ادّعاء نجاح",
+                    item.ref_id,
+                )
         schedule_delivery_cleanup(
             bot,
             item.chat_id,
@@ -617,7 +698,9 @@ async def _complete_outbox(
         )
 
 
-async def _complete_creation(db, bot, item, base_url: str = "") -> None:
+async def _complete_creation(
+    db, bot, item, base_url: str = "", *, claimed: bool = False
+) -> None:
     """إكمال الأثر المحلي لطلب الشات الجديد (إشعار الرابط).
 
     زي `_complete_outbox` بالظبط: idempotent، بيسيب العمل المعلّق لو الإشعار فشل،
@@ -630,10 +713,73 @@ async def _complete_creation(db, bot, item, base_url: str = "") -> None:
         return
     if db.is_deleted(item.conversation_id):
         return
+    if not claimed:
+        now = now_iso()
+        lease_until = (
+            datetime.fromisoformat(now)
+            + timedelta(seconds=COMPLETION_CLAIM_LEASE_SECONDS)
+        ).isoformat()
+        claimed_item = db.claim_completion_by_id(
+            COMPLETION_KIND_CREATION, item.ref_id, now, lease_until
+        )
+        if claimed_item is None:
+            return
+        item = claimed_item
+        if db.is_deleted(item.conversation_id):
+            return
+    lease_state = [getattr(item, "next_attempt_at", None)]
+    if not lease_state[0]:
+        log.warning(
+            "إكمال إنشاء %s: مفيش إجارة صالحة للصف — مفيش إرسال بلا ملكية",
+            item.ref_id,
+        )
+        return
     notice = item.notice_text or _creation_done_notice(base_url, item.conversation_id)
-    delivered = await safe_send_checked(bot, item.chat_id, notice)
-    if delivered:
-        db.clear_completion_pending(COMPLETION_KIND_CREATION, item.ref_id)
+    if notice.strip() == _LEGACY_SENT_NOTICE:
+        notice = _OUTBOX_SENT_NOTICE
+    lease_lost = asyncio.Event()
+    renewer = asyncio.create_task(
+        _renew_completion_lease(
+            db, COMPLETION_KIND_CREATION, item.ref_id, lease_state, lease_lost
+        )
+    )
+    try:
+        delivered = await safe_send_checked(bot, item.chat_id, notice)
+    finally:
+        renewer.cancel()
+        try:
+            await renewer
+        except asyncio.CancelledError:
+            pass
+    lease_until = lease_state[0]
+    item.next_attempt_at = lease_until
+    if not delivered:
+        if not claimed:
+            try:
+                db.release_completion_claim(
+                    COMPLETION_KIND_CREATION, item.ref_id, lease_until
+                )
+            except Exception as exc:  # noqa: BLE001 — lease expiry still recovers
+                log.warning(
+                    "تعذّر تحرير إجارة إكمال إنشاء %s (%s)",
+                    item.ref_id, type(exc).__name__,
+                )
+        return
+    if lease_lost.is_set() or not db.completion_claim_is_current(
+        COMPLETION_KIND_CREATION, item.ref_id, lease_until, now_iso()
+    ):
+        log.warning(
+            "إكمال إنشاء %s: الإجارة اتبدّلت أثناء الإرسال — مفيش كتابة محلية",
+            item.ref_id,
+        )
+        return
+    if not db.clear_completion_pending(
+        COMPLETION_KIND_CREATION, item.ref_id, lease_until=lease_until
+    ):
+        log.warning(
+            "إكمال إنشاء %s: الصف مابقاش مملوكًا لنا عند المسح — مفيش ادّعاء نجاح",
+            item.ref_id,
+        )
 
 
 async def wait_running(client, conversation_id: str, interval: float, timeout: float) -> str:
@@ -1950,7 +2096,9 @@ class CompletionWorker(_BaseWorker):
                     on_sent=self._on_sent, claimed=True,
                 )
             else:
-                await _complete_creation(self._db, self._bot, item, self._base_url)
+                await _complete_creation(
+                    self._db, self._bot, item, self._base_url, claimed=True
+                )
         except Exception as exc:  # noqa: BLE001
             # فشل خطوة التسجيل المحلي (مش الإشعار) ⇒ جدولة إعادة محاولة وزيادة العدّاد.
             self._record_failure(item, type(exc).__name__)
@@ -1968,7 +2116,10 @@ class CompletionWorker(_BaseWorker):
             error=error,
             next_attempt_at=_completion_retry_at(now, item.attempts + 1),
             max_attempts=COMPLETION_MAX_ATTEMPTS,
+            lease_until=getattr(item, "next_attempt_at", None),
         )
+        if attempts == 0:
+            return
         self._last_failure_at = now
         if attempts >= COMPLETION_MAX_ATTEMPTS:
             log.warning(
