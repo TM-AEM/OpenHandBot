@@ -1,3 +1,122 @@
+# PROGRESS — OHB2-7C4F798-R05-DOCUMENTATION-CORRECTION-AND-REVIEW-HANDOFF (2026-12-21)
+
+## Stage 1 — Baseline and scope
+
+| Field | Value |
+|---|---|
+| Task ID | `OHB2-7C4F798-R05-DOCUMENTATION-CORRECTION-AND-REVIEW-HANDOFF` |
+| Type | documentation correction and review handoff only |
+| Branch / HEAD | `main` / `7c4f798b1cae356ccbf1ffce6c493bc225c0d58d` |
+| Parent | `f465ed9d3f0b70089231b78a33306f0eb001a8e6` |
+| Baseline working tree | 3 modified documentation files + 1 untracked readiness report; no source/test changes |
+| Stash | `stash@{0}` preserved |
+| In scope | R-05 chronology, review-status accuracy, residual-risk visibility, external handoff |
+| Out of scope | application behavior, tests, dependencies, independent review, owner acceptance, closure |
+
+## Stage 2 — Evidence-backed chronology
+
+1. **Historical snapshot and findings:** `f465ed9` is the historical baseline
+   (`2026-12-21T01:27:42Z`, tree `74088ad072f7a6d69c8e28db7c0e1d53869f00c3`). The
+   R-01/R-02/R-03 findings and historical mutation evidence are recorded in the targeted
+   remediation report; they are not the later `7c4f798` review.
+2. **Remediation:** `7c4f798` is the remediation target commit
+   (`2026-12-21T02:43:37Z`, tree `6e5e359e8e9e614e6462957a082ba25e7b5dc4f2`).
+3. **Blocked independent-review attempt:** the attempt for `7c4f798` was blocked before
+   source inspection. It produced no review session, findings, or commit.
+4. **Subsequent review of `7c4f798`:** performed against a disposable archive copy of the
+   target commit. It inspected R-01/R-02/R-03/R-05 and reran focused/related/full tests,
+   static checks, and mutations.
+5. **Independence limitation:** same runtime, UID, and host as the implementation session;
+   no independently controlled identity, VM, or container. The verdict is
+   `INDEPENDENT_REVIEW_PARTIAL`, not `INDEPENDENT_REVIEW_PASS`.
+6. **Acceptance status:** owner acceptance has not been granted; project closure has not
+   been granted.
+
+## Stage 3 — Corrections
+
+- Clarified that `f465ed9` is the parent/historical baseline and `7c4f798` is the
+  remediation target.
+- Distinguished historical mutation evidence from the later `7c4f798` review.
+- Preserved `INDEPENDENT_REVIEW_PARTIAL`; no independent PASS is claimed.
+- Recorded R-01/R-02/R-03 as locally accepted and R-05 as failed in the target commit.
+- Added residual risks: slow/stalled-send duplicate window, raw `TimeoutError` paths in
+  R-03, B-03 test-name overstatement, and unestablished multi-process concurrency.
+- Rewrote the external handoff to state target tree, parent, scope, evidence, open findings,
+  independence limits, required evidence, and prohibited claims.
+- Notion: **NOT UPDATED — NOTION_UNAVAILABLE**.
+
+## Stage 4 — Status
+
+- Local implementation: R-01/R-02/R-03 locally verified; R-05 documentation corrected in
+  the working tree only.
+- Independent review: `INDEPENDENT_REVIEW_PARTIAL`.
+- Owner acceptance: **NOT GRANTED**.
+- Project closure: **NOT GRANTED**.
+- No commit, push, merge, PR, deployment, CI, or production call.
+
+---
+
+# PROGRESS — OHB2-7C4F798-FINAL-DEFECT-VERIFICATION-AND-REPAIR (2026-12-21)
+
+> Historical task record. Current status and verdict are in the top
+> `OHB2-7C4F798-R05-DOCUMENTATION-CORRECTION-AND-REVIEW-HANDOFF` section. The historical
+> `INDEPENDENT_REVIEW_BLOCKED` line below is not the current review verdict.
+
+## Stage 1 — Task intake and baseline
+
+| Field | Value |
+|---|---|
+| Task ID | `OHB2-7C4F798-FINAL-DEFECT-VERIFICATION-AND-REPAIR` |
+| Type | defect re-verification and targeted documentation repair |
+| Baseline | `main` at `7c4f798b1cae356ccbf1ffce6c493bc225c0d58d`, parent `f465ed9` |
+| Working tree before edits | no staged/modified/deleted files; one unrelated untracked readiness report from the prior blocked handoff task; existing stash preserved |
+| In scope | R-01/R-02/R-03/R-05 source/test/documentation verification; disposable-copy mutations; progress and report corrections |
+| Out of scope | independent review, owner acceptance, publication, CI, deployment, commits/pushes |
+
+### Findings
+
+- R-01: `renew_completion_claim` retains `AND next_attempt_at > ?` and `exhausted=0`; the
+  committed regression test exercises an expired caller-owned lease and the exact boundary.
+- R-02: `_complete_creation` has a `completion_claim_is_current` guard before the Telegram
+  send, with no await between the guard and `safe_send_checked`; current, expired,
+  superseded, vanished, and unclaimed paths are covered.
+- R-03: the concurrency test uses bounded `asyncio.wait_for` waits, an explicit diagnostic
+  assertion, and `finally` cleanup. It no longer depends on the 60-second pytest timeout.
+- R-05: no code defect found; the historical report's wording still implied a review
+  session even though the independent-review attempt was blocked before source inspection.
+  Corrected additively without rewriting historical results.
+
+## Stage 2 — Verification evidence
+
+| Class | Command | Result |
+|---|---|---|
+| E3 | `pytest -q tests/test_fresh_audit_remediation.py` | 12 passed, exit 0 |
+| E3 | related completion/outbox suite (9 files) | 208 passed, exit 0 |
+| E4 | `pytest -q` (one complete invocation) | 3637 passed, 60 subtests passed, exit 0 |
+| E1 | `compileall`, `pyflakes`, `bandit -lll`, `check_quality_gates.py`, `git diff --check` | all exit 0 |
+| E3 | `tests/test_doc_code_parity.py` | 16 passed, exit 0 |
+
+## Stage 3 — Mutation evidence (disposable copies only)
+
+- R-01: removed `AND next_attempt_at > ?` and its binding; focused test failed with
+  `AssertionError: assert True is False`, exit 1.
+- R-02: removed the pre-send ownership guard; expired and superseded tests both failed
+  because `send_calls` contained an unauthorized delivery, exit 1.
+- R-03: disabled the creation claim block; concurrency test failed with
+  `AssertionError: creation completion did not claim the row before sending
+  (first_done=True, send_calls=[])`, exit 1, about 2.5s (bounded, not pytest-timeout).
+
+## Stage 4 — Delivery status
+
+- Status: `DONE (LOCAL)` for defect verification and documentation correction.
+- No code or test change was required; the three known code/test findings were already
+  correct and mutation-sensitive.
+- No commit, push, merge, PR, deployment, CI trigger, or production API call.
+- Independent review and owner acceptance remain pending. Notion is unavailable in this
+  runtime; no update was claimed.
+
+---
+
 # PROGRESS — OHB2-FRESH-AUDIT-R01-R02-R03-TARGETED-REMEDIATION (2026-12-21)
 
 ## Stage 1 — Task intake and requirements contract

@@ -9,6 +9,28 @@
   disposable-copy mutation checks). This is not CI, not independent review, not owner
   acceptance, and not publication. No commit, push, PR, deploy or production call was made.
 
+## 1.1 Review-status and chronology correction
+
+This section is a documentation correction; it does not change the historical test results.
+
+- **Historical baseline:** `f465ed9d3f0b70089231b78a33306f0eb001a8e6`
+  (`2026-12-21T01:27:42Z`, tree `74088ad072f7a6d69c8e28db7c0e1d53869f00c3`) is the
+  parent/historical snapshot for the R-01/R-02/R-03 findings.
+- **Remediation target:** `7c4f798b1cae356ccbf1ffce6c493bc225c0d58d`
+  (`2026-12-21T02:43:37Z`, tree `6e5e359e8e9e614e6462957a082ba25e7b5dc4f2`) is the
+  commit that contains the R-01/R-02/R-03 remediation.
+- **Historical mutation evidence:** the MUT3 statement below is historical evidence recorded
+  for the earlier remediation. It is not the later `7c4f798` review and is not an independent
+  PASS.
+- **Blocked independent-review attempt:** the attempt for `7c4f798` was blocked before source
+  inspection. It produced no review session, findings, or commit.
+- **Subsequent review:** `7c4f798` was reviewed against a disposable archive copy. The review
+  was not independently isolated by identity or infrastructure. Its verdict is
+  **`INDEPENDENT_REVIEW_PARTIAL`**, not `INDEPENDENT_REVIEW_PASS`.
+- **Outcome:** R-01, R-02, and R-03 were accepted locally based on the available code, tests,
+  and mutations. R-05 failed in the target commit because the documentation was inconsistent.
+- **Owner acceptance / closure:** not granted.
+
 ## 2. Baseline
 
 | Item | Value |
@@ -18,7 +40,7 @@
 | HEAD | `f465ed9d3f0b70089231b78a33306f0eb001a8e6` |
 | HEAD timestamp | 2026-12-21 01:27:42 +0000 |
 | HEAD subject | `fix(ohb2): harden completion leases, cleanup, and legacy notices` |
-| Reviewed snapshot | same commit (verified by `git rev-parse HEAD`) |
+| Historical reviewed snapshot (parent) | same commit (verified by `git rev-parse HEAD`) |
 | Working tree before edits | clean: staged 0 / modified 0 / untracked 0 / deleted 0 / ignored 0 |
 | Diff before edits | empty (`git diff --shortstat` produced no output) |
 | Python used | 3.12.3 in a dedicated virtualenv built from `requirements-dev.txt` |
@@ -34,7 +56,8 @@ was needed and no pre-existing user change had to be preserved.
 (`next_attempt_at=?`) and expiry (`next_attempt_at > ?`). The only committed renewal test handed
 in a lease value that no longer matched the row, so the equality predicate alone rejected it and
 the expiry predicate was never exercised. Removing `AND next_attempt_at > ?` therefore kept the
-suite green (independent reviewer, MUT3).
+suite green in the historical MUT3 mutation evidence. This is historical remediation evidence,
+not the later `7c4f798` review and not an independent PASS.
 
 ### R-02 — creation send had no pre-send ownership check
 `bot/outbox.py::_complete_creation` verified the lease was non-null and checked ownership only
@@ -53,7 +76,8 @@ failed only because `pytest.ini` sets a 60 s timeout, not because of an assertio
 
 ### R-05 — inaccurate delivery record
 `docs/reviews/OHB2-FRESH-FULL-BOT-DEFECT-AUDIT-AND-REMEDIATION.md` §10 said "no commit", which
-reads as "no commit exists". The reviewed snapshot is an existing public commit `f465ed9`.
+reads as "no commit exists". The historical reviewed snapshot is an existing public commit
+`f465ed9`; the later remediation target is `7c4f798`.
 
 ## 4. Changes made
 
@@ -108,7 +132,7 @@ coverage ratchet (no coverage claim made), Node/frontend tests (no frontend chan
 
 Each mutation was applied to a **disposable copy** (`mut-r01r02r03/<name>`) of the edited tree
 with an exact-text patch that asserts exactly one occurrence matched. The working tree was never
-mutated, and the independent reviewer's artifacts were not touched.
+mutated, and the historical review artifacts were not touched.
 
 | Mutation | Target | Detector | Exit | Result |
 |---|---|---|---|---|
@@ -130,7 +154,21 @@ global 60 s `pytest-timeout` is not the assertion mechanism.
   (`bot/db.py:7568`). Callers check ownership first. R-04 from the review remains OPEN by design;
   it was out of scope for this task.
 - **Single-process assumption.** Ownership safety relies on SQLite conditional writes inside one
-  process; multi-process writers were not exercised here.
+  process; multi-process writers were not exercised here. Multi-process concurrency has not
+  been established by the available tests.
+- **R-02 slow/stalled send.** Lease renewal is best-effort every 10 seconds against a 30-second
+  lease. If the send is slow or stalled and renewal fails or is delayed, another worker can
+  claim the row after expiry. The pre-send guard does not close this window; a duplicate
+  confirmation remains possible. No exactly-once Telegram guarantee is claimed.
+- **R-03 timeout diagnostics.** The first bounded wait converts a timeout to a diagnostic
+  `AssertionError`; the second and final waits can still raise a raw `TimeoutError` without the
+  same diagnostic context. The test still catches the claim-removal mutation, but those two
+  paths are a low-severity diagnostic gap.
+- **B-03 test-name overstatement.**
+  `test_creation_delivery_rejected_when_claim_disappears_before_send` removes the row before
+  invoking `_complete_creation`; it exercises the initial row-presence check, not a
+  disappearance between the pre-send guard and the send. The expired and superseded tests cover
+  the pre-send guard.
 - **Environment:** Python 3.12.3 only. CI (Python 3.11/3.13) was not run.
 - **Not done here:** independent review (E6), owner acceptance (E7), publication (E8).
 
@@ -141,6 +179,10 @@ The OpenHandBot tracker page «قائمة» was searched for the exact Task ID
 one tracker section was appended with the status, changed files, test evidence, mutation results
 and limitations. Notion was updated through the existing integration in the `notion_dao-pyroid`
 account (workspace «مساحة عمل TY TY»). This is a tracker record only, not independent acceptance.
+
+**Current status (2026-12-21):** `NOT UPDATED — NOTION_UNAVAILABLE`. No usable Notion
+token, client, or CLI is available in this runtime; the historical update above is not a
+current update and is not claimed as one.
 
 ## 10. Git status after implementation
 
@@ -169,5 +211,35 @@ report.
 
 No commit, push, merge, pull request, deployment, CI invocation, production Telegram or
 OpenHands call, production database access, or secret access occurred. Mutation testing used
-disposable copies only. The independent reviewer's evidence directory was read-only for this task
-and was not modified.
+disposable copies only. The historical review evidence directory was read-only for this task
+and was not modified. No independent PASS is claimed.
+
+## 12. Addendum — 2026-12-21 verification of `7c4f798`
+
+- Re-verified the committed implementation at `7c4f798b1cae356ccbf1ffce6c493bc225c0d58d`
+  (parent `f465ed9`) with the actual source and tests, not this report.
+- R-01: `renew_completion_claim` retains `AND next_attempt_at > ?` and `exhausted=0`; the
+  expired-lease and exact-boundary tests pass. Removing the expiry predicate in a
+  disposable copy fails the focused test with `AssertionError: assert True is False`.
+- R-02: `_complete_creation` checks `completion_claim_is_current` before
+  `safe_send_checked`, with no intervening await. Current, expired, superseded, vanished,
+  and unclaimed paths pass. Removing the guard in a disposable copy causes unauthorized
+  sends and fails both expired and superseded tests.
+- R-03: the concurrency test uses bounded waits and explicit diagnostics. Disabling the
+  creation claim in a disposable copy fails in about 2.5s with a diagnostic `AssertionError`,
+  not the 60-second pytest timeout.
+- Verification: 12 focused tests passed; 208 related tests passed; full suite 3637 passed
+  with 60 subtests; compileall, pyflakes, Bandit, quality gates, doc parity, and
+  `git diff --check` passed.
+- R-05: corrected the historical report additively to state that the later independent-review
+  attempt was blocked before source inspection, produced no review session/findings/commit,
+  and therefore is not evidence of acceptance. The target commit itself still contains the
+  pre-correction wording; this correction is in the working tree only.
+- **Verdict of the `7c4f798` review:** `INDEPENDENT_REVIEW_PARTIAL`. R-01/R-02/R-03 were
+  accepted locally; R-05 failed in the target commit. The review used a disposable archive
+  copy but was not independently isolated by identity or infrastructure.
+- **Acceptance/closure:** owner acceptance has not been granted; project closure has not been
+  granted.
+- No source or test change was required by this verification. No commit, push, CI, or
+  deployment occurred. Notion was not updated during this verification because no Notion
+  integration is available.

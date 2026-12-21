@@ -9,6 +9,20 @@
   the local required gates passed. This is not a CI result, not owner acceptance, and not
   publication.
 
+## 1.1 Post-review documentation status
+
+- `f465ed9d3f0b70089231b78a33306f0eb001a8e6` is the historical baseline.
+- `7c4f798b1cae356ccbf1ffce6c493bc225c0d58d` is the later remediation target commit.
+- The independent-review attempt for `7c4f798` was blocked before source inspection and
+  produced no review session, findings, or commit.
+- A subsequent review used a disposable archive copy but was not independently isolated by
+  identity or infrastructure. Its verdict is `INDEPENDENT_REVIEW_PARTIAL`, not
+  `INDEPENDENT_REVIEW_PASS`.
+- R-01/R-02/R-03 were accepted locally; R-05 failed in the target commit because the
+  documentation was inconsistent.
+- Owner acceptance and project closure have not been granted.
+- Current Notion status: `NOT UPDATED — NOTION_UNAVAILABLE`.
+
 ## 2. Initial baseline
 
 | Item | Value |
@@ -222,15 +236,20 @@ post-fix full run is 3631 passed (six new tests). These are local E4 results, no
 Delivery-record correction (R-05): this section originally said "no commit". That is true
 only for the remediation session itself: the remediation edits were made on a working tree
 and no commit was created while that session ran. The snapshot that was later handed to the
-independent reviewer **is** an existing public commit,
+independent-review attempt **is** an existing public commit,
 `f465ed9d3f0b70089231b78a33306f0eb001a8e6` ("fix(ohb2): harden completion leases, cleanup,
-and legacy notices"), created after this report was written and before the review started.
-The review session itself created no commit. So the accurate statement is:
+and legacy notices"), created after this report was written and before the blocked
+independent-review attempt. No review-session commit exists. So the accurate statement is:
 
 - Source snapshot: existing commit `f465ed9d3f0b70089231b78a33306f0eb001a8e6` on `main`.
 - Commit created during remediation execution: none (the edits below were uncommitted at the
   time this report was written).
-- Commit created during independent review: none.
+- Commit created by the blocked review attempt: none.
+- Process correction (2026-12-21): the later independent-review attempt for `7c4f798` was
+  blocked at the environment gate before source inspection. It produced no review session,
+  findings, or commit. "No review commit" therefore remains true, but it must not be read
+  as evidence that an independent review occurred or accepted the snapshot. A later
+  disposable-copy review was `INDEPENDENT_REVIEW_PARTIAL`; it did not create a commit.
 
 The working tree at the end of the remediation session contained only these intended changes:
 
@@ -251,7 +270,11 @@ operation, or destructive Git command was performed. No branch was changed. Exis
 worktrees and review artifacts were preserved.
 
 After that session, the reviewed snapshot was published as an existing commit
-`f465ed9d3f0b70089231b78a33306f0eb001a8e6` on `main`. That commit existed before the
-independent review started, and the review created no commit of its own. This statement is
-corrected here (R-05) so that "no new commit during execution" is not read as "no commit
-exists".
+`f465ed9d3f0b70089231b78a33306f0eb001a8e6` on `main`. The later independent-review attempt
+for `7c4f798` was blocked before source inspection; no review session started and no review
+commit exists. A subsequent review of `7c4f798` used a disposable archive copy but was not
+independently isolated by identity or infrastructure, so its verdict is
+`INDEPENDENT_REVIEW_PARTIAL`, not `INDEPENDENT_REVIEW_PASS`. This statement is corrected here
+(R-05) so that "no new commit during execution" is not read as "no commit exists", and so that
+the blocked attempt is not misread as an independent review. Owner acceptance and project
+closure have not been granted.
