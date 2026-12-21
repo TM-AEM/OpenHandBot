@@ -26,9 +26,10 @@ class FakeMessage:
 
 
 class RecordingBot:
-    def __init__(self, *, send_gate=None, delete_error=None):
+    def __init__(self, *, send_gate=None, delete_error=None, on_send_start=None):
         self.send_gate = send_gate
         self.delete_error = delete_error
+        self.on_send_start = on_send_start
         self.sent: list[tuple[int, str]] = []
         self.send_calls: list[tuple[int, str]] = []
         self.deleted: list[tuple[int, int]] = []
@@ -36,6 +37,8 @@ class RecordingBot:
 
     async def send_message(self, chat_id=None, text=None, **kw):
         self.send_calls.append((chat_id, text))
+        if self.on_send_start is not None:
+            self.on_send_start()
         if self.send_gate is not None:
             await self.send_gate.wait()
         self.sent.append((chat_id, text))
@@ -104,6 +107,12 @@ def test_legacy_creation_notice_is_normalized(tmp_path):
 
 
 def test_concurrent_creation_completion_sends_one_notice(tmp_path):
+    """R-03: bounded, assertion-based concurrency check for creation completion.
+
+    The waits are explicit and short: if the first path never reaches a send, the test
+    fails with a diagnostic `AssertionError` (for example when the claim mechanism is
+    removed) instead of hanging until the global pytest timeout.
+    """
     db = _db(tmp_path)
     try:
         db.add_completion_pending(
@@ -119,22 +128,31 @@ def test_concurrent_creation_completion_sends_one_notice(tmp_path):
 
         async def scenario():
             release = asyncio.Event()
-            bot = RecordingBot(send_gate=release)
-            second_started = asyncio.Event()
-
-            async def second_path():
-                second_started.set()
-                await outbox._complete_creation(db, bot, item)
-
+            send_started = asyncio.Event()
+            bot = RecordingBot(send_gate=release, on_send_start=send_started.set)
             first = asyncio.create_task(outbox._complete_creation(db, bot, item))
-            while not bot.send_calls:
-                await asyncio.sleep(0)
-            second = asyncio.create_task(second_path())
-            await second_started.wait()
-            await asyncio.sleep(0)
-            assert bot.send_calls == [(OWNER, "بدأ الشات")]
-            release.set()
-            await asyncio.gather(first, second)
+            second = None
+            try:
+                try:
+                    await asyncio.wait_for(send_started.wait(), timeout=2.0)
+                except asyncio.TimeoutError:  # pragma: no cover - failure path
+                    raise AssertionError(
+                        "creation completion did not claim the row before sending "
+                        f"(first_done={first.done()}, send_calls={bot.send_calls})"
+                    ) from None
+                second = asyncio.create_task(outbox._complete_creation(db, bot, item))
+                await asyncio.wait_for(second, timeout=2.0)
+                # The second path must not send while the first path owns the lease.
+                assert bot.send_calls == [(OWNER, "بدأ الشات")]
+                release.set()
+                await asyncio.wait_for(first, timeout=2.0)
+            finally:
+                release.set()
+                pending = [t for t in (first, second) if t is not None and not t.done()]
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
             return bot
 
         bot = asyncio.run(scenario())
@@ -238,5 +256,171 @@ def test_stale_completion_owner_cannot_bump_newer_lease(tmp_path):
         row = db.get_completion_pending(outbox.COMPLETION_KIND_OUTBOX, 10)
         assert row is not None and row.next_attempt_at == second.next_attempt_at
         assert row.attempts == 0
+    finally:
+        db.close()
+
+
+def test_completion_renewal_rejects_caller_own_expired_lease(tmp_path):
+    """R-01: renewal is fenced by `next_attempt_at > now`, not only by lease equality.
+
+    The existing renewal test hands in a value that no longer matches the row, so the
+    equality predicate alone already rejects it. Here the caller presents the exact
+    value stored in the row, but that lease has expired: renewing it would extend a
+    claim that another worker is already eligible to take.
+    """
+    db = _db(tmp_path)
+    try:
+        db.add_completion_pending(
+            outbox.COMPLETION_KIND_OUTBOX, 12, OWNER, CID, outbox.now_iso(),
+            title="شات", notice_text=EXACT,
+        )
+        claim = db.claim_completion_by_id(
+            outbox.COMPLETION_KIND_OUTBOX, 12, outbox.now_iso(), _future(30)
+        )
+        assert claim is not None
+        expired_at = "2000-01-01T00:00:00+00:00"
+        db._conn.execute(
+            "UPDATE completion_pending SET next_attempt_at=? WHERE ref_kind=? AND ref_id=?",
+            (expired_at, outbox.COMPLETION_KIND_OUTBOX, 12),
+        )
+        db._conn.commit()
+        expired_claim = db.get_completion_pending(outbox.COMPLETION_KIND_OUTBOX, 12)
+        assert expired_claim is not None
+        # The caller owns the stored value, yet the lease is expired: renewal must fail.
+        assert db.renew_completion_claim(
+            outbox.COMPLETION_KIND_OUTBOX,
+            12,
+            expired_claim.next_attempt_at,
+            outbox.now_iso(),
+            _future(300),
+        ) is False
+        assert db.completion_claim_is_current(
+            outbox.COMPLETION_KIND_OUTBOX, 12, expired_claim.next_attempt_at, outbox.now_iso()
+        ) is False
+        row = db.get_completion_pending(outbox.COMPLETION_KIND_OUTBOX, 12)
+        assert row is not None and row.next_attempt_at == expired_at
+
+        # Boundary: a lease that expires exactly at `now` is already not renewable.
+        boundary = outbox.now_iso()
+        db._conn.execute(
+            "UPDATE completion_pending SET next_attempt_at=? WHERE ref_kind=? AND ref_id=?",
+            (boundary, outbox.COMPLETION_KIND_OUTBOX, 12),
+        )
+        db._conn.commit()
+        assert db.renew_completion_claim(
+            outbox.COMPLETION_KIND_OUTBOX, 12, boundary, boundary, _future(300)
+        ) is False
+        row = db.get_completion_pending(outbox.COMPLETION_KIND_OUTBOX, 12)
+        assert row is not None and row.next_attempt_at == boundary
+    finally:
+        db.close()
+
+
+def _creation_pending(db, ref_id: int, notice: str = "بدأ الشات"):
+    db.add_completion_pending(
+        outbox.COMPLETION_KIND_CREATION, ref_id, OWNER, CID, outbox.now_iso(),
+        title="شات", notice_text=notice,
+    )
+    return db.get_completion_pending(outbox.COMPLETION_KIND_CREATION, ref_id)
+
+
+def _expire_creation_claim(db, ref_id: int) -> None:
+    db._conn.execute(
+        "UPDATE completion_pending SET next_attempt_at=? WHERE ref_kind=? AND ref_id=?",
+        ("2000-01-01T00:00:00+00:00", outbox.COMPLETION_KIND_CREATION, ref_id),
+    )
+    db._conn.commit()
+
+
+def test_creation_delivery_allowed_for_current_claim(tmp_path):
+    """R-02: a valid, current claim still authorizes exactly one delivery."""
+    db = _db(tmp_path)
+    try:
+        _creation_pending(db, 20)
+        claim = db.claim_completion_by_id(
+            outbox.COMPLETION_KIND_CREATION, 20, outbox.now_iso(), _future(30)
+        )
+        assert claim is not None
+        bot = RecordingBot()
+        asyncio.run(outbox._complete_creation(db, bot, claim, claimed=True))
+        assert bot.sent == [(OWNER, "بدأ الشات")]
+        assert db.get_completion_pending(outbox.COMPLETION_KIND_CREATION, 20) is None
+    finally:
+        db.close()
+
+
+def test_creation_delivery_rejected_for_expired_claim(tmp_path):
+    """R-02: an expired claim must not authorize a Telegram send."""
+    db = _db(tmp_path)
+    try:
+        _creation_pending(db, 21)
+        assert db.claim_completion_by_id(
+            outbox.COMPLETION_KIND_CREATION, 21, outbox.now_iso(), _future(30)
+        ) is not None
+        _expire_creation_claim(db, 21)
+        stale = db.get_completion_pending(outbox.COMPLETION_KIND_CREATION, 21)
+        bot = RecordingBot()
+        asyncio.run(outbox._complete_creation(db, bot, stale, claimed=True))
+        assert bot.send_calls == []
+        assert bot.sent == []
+        row = db.get_completion_pending(outbox.COMPLETION_KIND_CREATION, 21)
+        assert row is not None and row.next_attempt_at == "2000-01-01T00:00:00+00:00"
+        assert row.attempts == 0 and row.exhausted == 0
+    finally:
+        db.close()
+
+
+def test_creation_delivery_rejected_for_superseded_claim(tmp_path):
+    """R-02: after a takeover, the previous owner cannot deliver."""
+    db = _db(tmp_path)
+    try:
+        _creation_pending(db, 22)
+        stale_claim = db.claim_completion_by_id(
+            outbox.COMPLETION_KIND_CREATION, 22, outbox.now_iso(), _future(30)
+        )
+        assert stale_claim is not None
+        _expire_creation_claim(db, 22)
+        new_owner = db.claim_completion_by_id(
+            outbox.COMPLETION_KIND_CREATION, 22, outbox.now_iso(), _future(60)
+        )
+        assert new_owner is not None
+        bot = RecordingBot()
+        asyncio.run(outbox._complete_creation(db, bot, stale_claim, claimed=True))
+        assert bot.send_calls == []
+        row = db.get_completion_pending(outbox.COMPLETION_KIND_CREATION, 22)
+        assert row is not None and row.next_attempt_at == new_owner.next_attempt_at
+    finally:
+        db.close()
+
+
+def test_creation_delivery_rejected_when_claim_disappears_before_send(tmp_path):
+    """R-02: a claim removed from the store before the send cannot authorize it."""
+    db = _db(tmp_path)
+    try:
+        _creation_pending(db, 23)
+        claim = db.claim_completion_by_id(
+            outbox.COMPLETION_KIND_CREATION, 23, outbox.now_iso(), _future(30)
+        )
+        assert claim is not None
+        assert db.clear_completion_pending(
+            outbox.COMPLETION_KIND_CREATION, 23, lease_until=claim.next_attempt_at
+        ) is True
+        bot = RecordingBot()
+        asyncio.run(outbox._complete_creation(db, bot, claim, claimed=True))
+        assert bot.send_calls == []
+        assert db.get_completion_pending(outbox.COMPLETION_KIND_CREATION, 23) is None
+    finally:
+        db.close()
+
+
+def test_unclaimed_creation_caller_still_claims_and_delivers(tmp_path):
+    """R-02: legitimate unclaimed callers keep working (claim taken inside)."""
+    db = _db(tmp_path)
+    try:
+        item = _creation_pending(db, 24)
+        bot = RecordingBot()
+        asyncio.run(outbox._complete_creation(db, bot, item))
+        assert bot.sent == [(OWNER, "بدأ الشات")]
+        assert db.get_completion_pending(outbox.COMPLETION_KIND_CREATION, 24) is None
     finally:
         db.close()

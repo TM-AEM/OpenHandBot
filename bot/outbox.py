@@ -734,6 +734,18 @@ async def _complete_creation(
             item.ref_id,
         )
         return
+    # R-02: حرس الملكية **قبل** الإرسال الخارجي (نفس نمط `_complete_outbox`).
+    # `claimed=True` معناه إن المستدعي ماسك الصف؛ لكن الإجارة ممكن تكون انتهت أو اتبدّلت
+    # لمالك أحدث، فلازم نتأكد إنها سارية بنفس القيمة قبل أي إرسال. مفيش `await` بين
+    # الفحص و`send_message`، فمفيش فجوة time-of-check/time-of-use.
+    if not db.completion_claim_is_current(
+        COMPLETION_KIND_CREATION, item.ref_id, lease_state[0], now_iso()
+    ):
+        log.warning(
+            "إكمال إنشاء %s: الإجارة مش سارية قبل الإرسال — مفيش إرسال",
+            item.ref_id,
+        )
+        return
     notice = item.notice_text or _creation_done_notice(base_url, item.conversation_id)
     if notice.strip() == _LEGACY_SENT_NOTICE:
         notice = _OUTBOX_SENT_NOTICE

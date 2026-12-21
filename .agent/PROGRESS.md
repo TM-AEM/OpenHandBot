@@ -1,3 +1,32 @@
+# PROGRESS — OHB2-FRESH-AUDIT-R01-R02-R03-TARGETED-REMEDIATION (2026-12-21)
+
+## Stage 1 — Task intake and requirements contract
+| Field | Value |
+|---|---|
+| Task ID | `OHB2-FRESH-AUDIT-R01-R02-R03-TARGETED-REMEDIATION` |
+| Type | defect remediation (narrow, review findings R-01/R-02/R-03/R-05) |
+| Objective | Add the missing renewal-expiry regression test, fence the creation send with a current-claim check, make the concurrent creation test fail by assertion instead of timeout, and correct the delivery record in the previous report. |
+| In scope | `bot/outbox.py` (pre-send guard), `tests/test_fresh_audit_remediation.py`, `docs/reviews/OHB2-FRESH-FULL-BOT-DEFECT-AUDIT-AND-REMEDIATION.md` (wording), this file, the new remediation report. |
+| Out of scope | Re-implementing F-02/F-03/F-05, schema or migration changes, CI, deploy, commit/push, independent review, owner acceptance. |
+
+### Acceptance criteria
+| # | Criterion | Evidence class |
+|---|---|---|
+| 1 | A regression test fails when `AND next_attempt_at > ?` is removed from `renew_completion_claim`, and passes otherwise. | E3 + mutation |
+| 2 | `_complete_creation` refuses to send under an expired, superseded, or missing claim, and still sends under a current claim and for unclaimed callers. | E3 + mutation |
+| 3 | The concurrent creation test fails with a diagnostic assertion (not a timeout) when the claim is removed. | E3 + mutation |
+| 4 | Previous report distinguishes snapshot commit, remediation-session commit, and review-session commit. | E0 |
+| 5 | Full suite, compileall, pyflakes, bandit, `git diff --check`, quality gates pass. | E1 + E4 |
+
+### Baseline Git state (before edits)
+- Branch `main`, HEAD `f465ed9d3f0b70089231b78a33306f0eb001a8e6` (2026-12-21 01:27:42 +0000), equals `origin/main` and the reviewed snapshot.
+- Working tree clean: staged 0 / modified 0 / untracked 0 / deleted 0 / ignored 0; `git diff --shortstat` empty.
+
+## Stage 2-5 — Change, tests, verification
+See `docs/reviews/OHB2-FRESH-AUDIT-R01-R02-R03-TARGETED-REMEDIATION.md` for the full evidence matrix, mutation results, and remaining limits.
+
+---
+
 # PROGRESS — OHB2-FILE-SENDING-RISK-ACCEPTED-IMPLEMENTATION (2026-12-11)
 
 ## Stage 1 — Task intake and requirements contract
