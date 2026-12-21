@@ -97,9 +97,10 @@ target commit.
   lease. If a send is slow or stalled and renewal is delayed or fails, another worker can claim
   the row after expiry. A duplicate confirmation remains possible; there is no exactly-once
   Telegram guarantee.
-- **R-03 timeout diagnostics:** the first bounded wait converts timeout to a diagnostic
-  `AssertionError`; the second and final waits can still raise a raw `TimeoutError` without the
-  same diagnostic context.
+- **R-03 timeout diagnostics:** this was a limitation of the historical `7c4f798` target:
+  the first bounded wait had a diagnostic `AssertionError`, while the second and final waits
+  could still raise a raw `TimeoutError`. It was corrected in `dfd1140`; all three relevant
+  waits now use `_wait_with_diagnostics` and include task state plus `send_calls`.
 - **B-03:** `test_creation_delivery_rejected_when_claim_disappears_before_send` removes the row
   before invoking `_complete_creation`; it exercises the initial row-presence check, not a
   disappearance between the pre-send guard and the send. Expired and superseded tests cover the

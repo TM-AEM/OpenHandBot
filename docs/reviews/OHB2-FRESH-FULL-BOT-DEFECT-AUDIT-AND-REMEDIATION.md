@@ -11,8 +11,10 @@
 
 ## 1.1 Post-review documentation status
 
-- `f465ed9d3f0b70089231b78a33306f0eb001a8e6` is the historical baseline.
-- `7c4f798b1cae356ccbf1ffce6c493bc225c0d58d` is the later remediation target commit.
+- `f465ed9d3f0b70089231b78a33306f0eb001a8e6` is the historical baseline and the first
+  commit containing this report.
+- `7c4f798b1cae356ccbf1ffce6c493bc225c0d58d` is the later remediation target commit and a
+  subsequent amendment commit for this report.
 - The independent-review attempt for `7c4f798` was blocked before source inspection and
   produced no review session, findings, or commit.
 - A subsequent review used a disposable archive copy but was not independently isolated by
@@ -205,7 +207,7 @@ working. No schema migration was added.
 | Related completion/cleanup tests | `python -m pytest -q tests/test_fresh_audit_remediation.py tests/test_prompt_cleanup.py tests/test_telegram_prompt_cleanup_durable.py tests/test_r3_prompt_batch_lifecycle.py tests/test_stabilization_f02_f06.py tests/test_audit_remediation_f01_f07.py tests/test_resurrection_fix.py tests/test_outbox.py tests/test_conversation_deletion.py -p no:cacheprovider` | **PASS** — 201 passed |
 | Documentation parity | `python -m pytest -q tests/test_doc_code_parity.py -p no:cacheprovider` | **PASS** — 16 passed |
 | Full suite | `python -m pytest -q -p no:cacheprovider` | **PASS** — 3631 passed, 60 subtests passed |
-| Full suite + coverage | `python -m pytest -q --cov=bot --cov=main --cov-report=term -p no:cacheprovider` | **PASS** — 3631 passed, 60 subtests passed; TOTAL 89% |
+| Full suite + coverage | `python -m pytest -q --cov=bot --cov=main --cov-report=term -p no:cacheprovider` | **PASS (tests only)** — 3631 passed, 60 subtests passed; TOTAL 89%. This is a historical local run, not a CI coverage-ratchet result. |
 | Compile | `python -m compileall -q bot automation tools main.py tests` | **PASS** — exit 0 |
 | Pyflakes | `python -m pyflakes bot/ automation/ tools/ main.py tests/` | **PASS** — exit 0 |
 | Bandit | `python -m bandit -r bot/ automation/ tools/ main.py -lll -s B613` | **PASS** — exit 0; 0 high-severity findings |
@@ -235,9 +237,10 @@ post-fix full run is 3631 passed (six new tests). These are local E4 results, no
 
 **Session vs containing commit (F-03):** statements below about staging, committing, and
 pushing describe the remediation session that authored this report. They do not mean the
-report is uncommitted: the report is contained in commit
-`7c4f798b1cae356ccbf1ffce6c493bc225c0d58d`, created after that session. The remediation
-session itself did not stage, commit, or push its working-tree edits.
+report is uncommitted: the report was first committed in
+`f465ed9d3f0b70089231b78a33306f0eb001a8e6` and subsequently amended in
+`7c4f798b1cae356ccbf1ffce6c493bc225c0d58d` and later commits. The remediation session
+itself did not stage, commit, or push its working-tree edits.
 
 Delivery-record correction (R-05): this section originally said "no commit". That is true
 only for the remediation session itself: the remediation edits were made on a working tree
@@ -276,10 +279,12 @@ operation, or destructive Git command was performed. No branch was changed. Exis
 worktrees and review artifacts were preserved.
 
 After that session, the reviewed snapshot was published as an existing commit
-`f465ed9d3f0b70089231b78a33306f0eb001a8e6` on `main`. The later independent-review attempt
-for `7c4f798` was blocked before source inspection; no review session started and no review
-commit exists. A subsequent review of `7c4f798` used a disposable archive copy but was not
-independently isolated by identity or infrastructure, so its verdict is
+`f465ed9d3f0b70089231b78a33306f0eb001a8e6` on `main`; that commit also first contained this
+report. The report was subsequently amended in `7c4f798` and later commits. The later
+independent-review attempt for `7c4f798` was blocked before source inspection; no review
+session started and no review commit exists. A subsequent review of `7c4f798` used a
+disposable archive copy but was not independently isolated by identity or infrastructure,
+so its verdict is
 `INDEPENDENT_REVIEW_PARTIAL`, not `INDEPENDENT_REVIEW_PASS`. This statement is corrected here
 (R-05) so that "no new commit during execution" is not read as "no commit exists", and so that
 the blocked attempt is not misread as an independent review. Owner acceptance and project

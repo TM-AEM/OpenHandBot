@@ -160,10 +160,15 @@ global 60 s `pytest-timeout` is not the assertion mechanism.
   lease. If the send is slow or stalled and renewal fails or is delayed, another worker can
   claim the row after expiry. The pre-send guard does not close this window; a duplicate
   confirmation remains possible. No exactly-once Telegram guarantee is claimed.
-- **R-03 timeout diagnostics.** The first bounded wait converts a timeout to a diagnostic
-  `AssertionError`; the second and final waits can still raise a raw `TimeoutError` without the
-  same diagnostic context. The test still catches the claim-removal mutation, but those two
-  paths are a low-severity diagnostic gap.
+- **R-03 timeout diagnostics.** All three relevant bounded waits in
+  `test_concurrent_creation_completion_sends_one_notice` use `_wait_with_diagnostics`: the
+  pre-send event wait, the second completion task, and the first completion task after release.
+  The helper wraps the awaitable in `asyncio.wait_for(..., timeout=2.0)`; on timeout it raises
+  `AssertionError` with the path label, timeout value, task done/cancelled state (when a task is
+  supplied), and the observed `send_calls`. The test's `finally` block releases the send gate,
+  cancels any still-pending task, and gathers it, so cleanup remains bounded. The helper is
+  test-only; it does not change production timeout behavior, and its diagnostic is textual
+  state captured after `wait_for` cancellation rather than a preserved coroutine stack trace.
 - **B-03 test-name overstatement.**
   `test_creation_delivery_rejected_when_claim_disappears_before_send` removes the row before
   invoking `_complete_creation`; it exercises the initial row-presence check, not a
@@ -188,8 +193,10 @@ current update and is not claimed as one.
 
 **Session vs containing commit (F-03):** the "no staging/commit/push" statements in this
 report describe the remediation session that authored it. They do not mean this report is
-uncommitted: it is contained in `7c4f798b1cae356ccbf1ffce6c493bc225c0d58d`, created after
-that session. The remediation session itself did not stage, commit, or push.
+uncommitted: the full audit report was first committed in
+`f465ed9d3f0b70089231b78a33306f0eb001a8e6`, and this targeted report was added in
+`7c4f798b1cae356ccbf1ffce6c493bc225c0d58d`; later commits amended the documentation. The
+remediation session itself did not stage, commit, or push.
 
 ```
 $ git status --porcelain

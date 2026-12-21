@@ -1,3 +1,50 @@
+# PROGRESS — OHB2-D-R05-DOCUMENTATION-CORRECTION-AFTER-FRESH-REVIEW (2026-12-21)
+
+## Baseline and acceptance criteria
+
+| Field | Value |
+|---|---|
+| Task ID | `OHB2-D-R05-DOCUMENTATION-CORRECTION-AFTER-FRESH-REVIEW` |
+| Branch / HEAD | `main` / `dfd11404d2c29243a6f3d5fa8b3ce20b7c0b8ee5` |
+| Tree | `9286c2ef8d43d58cc30107a30ebfef47a2199434` |
+| Target commit ancestor | Yes |
+| Baseline working tree | clean |
+| Scope | documentation-only corrections for R05-1, R05-2, R05-3 |
+
+Acceptance criteria:
+
+1. Targeted report states all three bounded waits use `_wait_with_diagnostics`, with accurate
+   helper/diagnostic/cleanup wording and no stale raw-`TimeoutError` limitation.
+2. Coverage evidence separates Python 3.11 and 3.13 baselines, labels the independent 3.11.18
+   replay correctly, records failed Actions run `50824848378`, and does not invent a 3.13 value.
+3. Session wording records `f465ed9` as the first containing commit for the full audit report
+   and `7c4f798` as a subsequent amendment.
+4. Documentation checks pass; no production code, tests, schema, CI, or coverage configuration
+   changes; no commit or push.
+
+## Corrections applied
+
+- R05-1: replaced the stale R-03 raw-`TimeoutError` residual-risk text with the current
+  `_wait_with_diagnostics` behavior and its test-only limitation.
+- R05-2: separated Python 3.11 baseline `8292/9321` (8896 bp) and Python 3.13 baseline
+  `8307/9321` (8912 bp); recorded independent Python 3.11.18 replay `9992/11290` (88.503%,
+  8850 bp), explicitly not the exact Actions log; recorded Actions run `50824848378` as
+  failed; recorded 3.13 as cancelled with current coverage unavailable.
+- R05-3: verified `f465ed9` first added the full audit report and `7c4f798` amended it;
+  corrected the session-versus-containing-commit wording in both affected documents.
+
+## Verification
+
+- `git diff --check`: exit 0.
+- Documentation parity: 16 passed.
+- Quality gates: OK.
+- Git history: `f465ed9` is the first commit containing the full audit report; `7c4f798`
+  and later commits amended it.
+- No full test suite rerun (documentation-only task).
+- Notion: `NOT UPDATED` — no supported connection available.
+
+---
+
 # PROGRESS — OHB2-7C4F798-REVIEW-FINDINGS-TARGETED-REMEDIATION (2026-12-21)
 
 ## Stage 1 — Baseline and acceptance criteria
@@ -46,7 +93,7 @@
 | Doc parity | 16 passed, exit 0 |
 | Quality gates | OK, exit 0 |
 | `git diff --check` | exit 0 |
-| Coverage measurement | 10013/11290 (88.689%); ratchet still below 8307/9321 (89.121%) |
+| Coverage evidence | Independent Python 3.11.18 replay: 9992/11290 (88.503%, 8850 bp), not an exact Actions log. Actions run 50824848378 failed; 3.11 job log: 9994/11290 (8852 bp). 3.13 job cancelled; current 3.13 coverage unavailable. |
 
 Mutation checks in disposable copies: F-01 raw `TimeoutError` failed the diagnostic test;
 F-02 creation fall-through failed the unknown-kind test; F-04 removing `AND exhausted=0`
@@ -56,8 +103,12 @@ failed the exhausted-lease test.
 
 - Local implementation: `DONE (LOCAL)` for F-01..F-04; F-05 remains an architectural
   limitation and is not claimed fixed.
-- Coverage ratchet: **FAIL**, pre-existing at target CI (`10007/11287` vs `8307/9321`);
-  unrelated to the four findings, and no threshold/CI change was made.
+- Coverage ratchet: **FAIL** in GitHub Actions run `50824848378`; test execution passed,
+  but the ratchet did not. Baselines: Python 3.11 `8292/9321` (8896 bp); Python 3.13
+  `8307/9321` (8912 bp). Independent Python 3.11.18 replay: `9992/11290` (88.503%, 8850 bp),
+  explicitly not the exact Actions log. The 3.11 job log records `9994/11290` (8852 bp);
+  the 3.13 job was cancelled, so its current coverage result is unavailable. No threshold,
+  baseline, or CI change was made.
 - Notion: **NOT UPDATED** (no token/client available).
 - No commit, push, merge, PR, deployment, or tag.
 - Owner acceptance, independent-review PASS, and project closure are not granted.
@@ -105,8 +156,10 @@ failed the exhausted-lease test.
 - Distinguished historical mutation evidence from the later `7c4f798` review.
 - Preserved `INDEPENDENT_REVIEW_PARTIAL`; no independent PASS is claimed.
 - Recorded R-01/R-02/R-03 as locally accepted and R-05 as failed in the target commit.
-- Added residual risks: slow/stalled-send duplicate window, raw `TimeoutError` paths in
-  R-03, B-03 test-name overstatement, and unestablished multi-process concurrency.
+- Added residual risks: slow/stalled-send duplicate window, B-03 test-name overstatement,
+  and unestablished multi-process concurrency. The historical R-03 raw-`TimeoutError` note
+  was later corrected in `dfd1140`; all three relevant waits now use
+  `_wait_with_diagnostics`.
 - Rewrote the external handoff to state target tree, parent, scope, evidence, open findings,
   independence limits, required evidence, and prohibited claims.
 - Notion: **NOT UPDATED — NOTION_UNAVAILABLE**.
