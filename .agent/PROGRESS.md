@@ -1,3 +1,94 @@
+# PROGRESS — OHB2-SOLID-R1-PHASE5-DATABASE-ISP01-ARENA (2026-12-22)
+
+Verdict: `IMPLEMENTED_AND_VERIFIED_LOCALLY` — smallest justified ISP slice:
+two new narrow ports, annotation-only; evidence + consumer matrix in
+`docs/reviews/OHB2-SOLID-R1-PHASE5-DATABASE-ISP01-REPORT.md`.
+No transaction, schema, SQL or wiring change; no commit/push/PR/merge/deploy
+(per task §2); no independent review initiated. Phase 4's uncommitted
+entries/report preserved untouched below.
+
+## Baseline
+
+| Item | Value |
+|---|---|
+| Task ID | `OHB2-SOLID-R1-PHASE5-DATABASE-ISP01-ARENA` |
+| `origin/main` (fetched this session) | `97fbe764e6f912451e010dd165d65b4eaa97edf9`, tree `e083c7329d71318ef4630d4dbb6a7d8cc3f58bc8` |
+| CI on `main` | run `51028889405` success (Python 3.11, 3.13, frontend) |
+| Session branch / HEAD | `arena/44ddc4ce-openhandbot` @ `e60f18a…` |
+
+## What changed (working tree only, uncommitted)
+
+- New `bot/database_ports.py`: `ControlMessageStore` (7 ops, exclusively used
+  by `ControlMessageLifecycle`) and `ResponseDisplayStore` (3 ops, exclusively
+  used by `bot/response_display.py`), signatures mirrored verbatim from
+  `Database` and pinned by tests.
+- `bot/control_message.py` / `bot/response_display.py`: consumer parameters
+  typed against the ports (annotations only; `Database` satisfies both
+  structurally, wiring unchanged).
+- New `tests/test_database_ports.py`: signature equality vs `Database`,
+  structural `isinstance`, and in-memory doubles driving both consumers
+  (control happy / uncertain fail-closed / persist-failure rollback;
+  response-display current/stale generation, duplicate-update no-op,
+  previous-parts deletion).
+
+Deferred/rejected with evidence (full matrix in the report): Notifier (28,
+Phase 4), outbox aggregate (~33 across helpers), handlers (49, DIP-01),
+polling (11 + `CLAIM_*` constants), refresh union (15), deletion (9 +
+`REMOTE_*` constants + shared `is_deleted`), generic settings (2),
+composition root (concrete by design). `Database` remains sole owner of the
+connection and all transactions.
+
+## Verification (external venv, Python 3.11.2)
+
+- New ports tests: 12 passed. Control/response/attachment-r1-r3 regression: 129 passed. Notifier group: 90 passed.
+- Full suite `--cov=bot --cov=main`: 3713 passed (= 3701 + 12 new), 60 subtests; coverage 10154/11348 = 89.48%.
+- `pyflakes`, `bandit -lll -s B613`, `pip_audit`, `check_quality_gates.py`, `git diff --check`, `py_compile` changed modules: all exit 0.
+- Not run locally: Python 3.13 (CI covers it); no live services invoked.
+
+---
+
+# PROGRESS — OHB2-SOLID-R1-PHASE4-NOTIFIER-SRP03-ARENA (2026-12-22)
+
+Verdict: `NO_REFACTOR_JUSTIFIED` — audit evidence in
+`docs/reviews/OHB2-SOLID-R1-PHASE4-NOTIFIER-SRP03-AUDIT-REPORT.md`.
+No production code, test, schema or wiring change; no commit/push/PR/merge/deploy
+(per task §2); no independent review initiated.
+
+## Baseline
+
+| Item | Value |
+|---|---|
+| Task ID | `OHB2-SOLID-R1-PHASE4-NOTIFIER-SRP03-ARENA` |
+| `origin/main` (fetched this session) | `97fbe764e6f912451e010dd165d65b4eaa97edf9`, tree `e083c7329d71318ef4630d4dbb6a7d8cc3f58bc8` |
+| CI on `main` | run `51028889405` success (Python 3.11, 3.13, frontend) |
+| Session branch / HEAD | `arena/44ddc4ce-openhandbot` @ `e60f18a…` (diff vs `main`: this file only, from earlier tasks) |
+| Working tree before | clean; no stashes; no untracked files; `.openhands/` absent |
+
+## Decision summary
+
+Notifier's sub-responsibilities already sit behind invocable seams (pure compose
+functions, `_fetch_all`, `_final_reply`/`_deliver_display`, recovery method pair,
+`tick()`), persistence is fully delegated to `Database` (28 operations, no SQL in
+`notifier.py`), and the remaining interleaving is the documented single-owner state
+machine (event-first, write-ahead pending marker, no-`await` reconcile-to-snapshot
+window, single `set_notifier_pending` writer — both pinned by tests). Each candidate
+extraction (store protocol, policy, delivery executor, recovery, loop) was evaluated
+and rejected with trace evidence in the Phase 4 report. Revisit only on a second
+transport/consumer, multi-writer deployment, or a test inexpressible through current
+seams.
+
+## Verification (external venv, Python 3.11.2)
+
+- Notifier-focused group: 132 passed. Related regression group: 136 passed.
+- Full suite `--cov=bot --cov=main`: 3701 passed, 60 subtests; coverage 10136/11330 = 89.46% (unchanged).
+- `pyflakes`, `bandit -lll -s B613`, `pip_audit`, `check_quality_gates.py`, `git diff --check`, `py_compile bot/notifier.py`: all exit 0.
+- Not run locally: Python 3.13 (CI covers it), live Telegram/OpenHands (never invoked).
+
+Files changed by this task (working tree only, uncommitted): this entry + the Phase 4
+report above. Notion `قائمة` updated with the Phase 4 findings; txtme untouched.
+
+---
+
 # PROGRESS — OHB2-SOLID-R1-PHASE3-PUBLISH-ARENA (2026-12-22)
 
 Verdict: `BLOCKED` — Phase 3 was already published before this session; no new commit or PR was created.

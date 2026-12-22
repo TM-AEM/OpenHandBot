@@ -18,6 +18,8 @@ import logging
 
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 
+from .database_ports import ResponseDisplayStore
+
 log = logging.getLogger(__name__)
 
 # نصوص تيليجرام اللي بتعني «الرسالة مش موجودة» ⇒ الحذف **نجح فعليًا** (idempotent).
@@ -122,7 +124,7 @@ async def invalidate_previous_response(
 
 
 async def track_response_part(
-    db, bot, chat_id: int, generation: int, message_id: int, now: str
+    db: ResponseDisplayStore, bot, chat_id: int, generation: int, message_id: int, now: str
 ) -> bool:
     """يسجّل جزءًا من عرض الرد؛ لو الجيل اتغيّر بيتشال فورًا ويرجّع `False`."""
     try:
