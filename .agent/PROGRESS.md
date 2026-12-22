@@ -1,3 +1,59 @@
+# PROGRESS — REPO-IMPORT-AND-ENV-SETUP (2026-12-22)
+
+## Baseline and acceptance criteria
+
+| Field | Value |
+|---|---|
+| Task | استيراد المستودع وتجهيز البيئة (TM-AEM/OpenHandBot) |
+| Branch / HEAD | `arena/44ddc4ce-openhandbot` / `97fbe764e6f912451e010dd165d65b4eaa97edf9` (Merge PR #10) |
+| Remote | `https://github.com/TM-AEM/OpenHandBot.git` |
+| Baseline working tree | clean قبل أي تغيير |
+
+Acceptance criteria:
+
+1. المستودع موجود على الفرع الحالي عند `97fbe76` بشجرة نظيفة.
+2. بيئة Python: `.venv` (Python 3.11.2) مع `requirements-dev.txt` المثبّتة بنجاح.
+3. بيئة Node: `npm ci` ناجح، و`npm run build` + `npm run lint` ناجحان.
+4. ملف `.env` منشأ من `.env.example` (بدون أسرار حقيقية، ومُستثنى من Git) — التشغيل الفعلي للبوت يظل رهينًا بملء القيم الحقيقية من المالك.
+5. خط الأساس موثّق بصدق: الفحوص الثابتة والأمنية والاختبارات، مع تسجيل أي فشل سابق/بيئي دون إخفائه وبدون تعديل كود أو اختبارات.
+
+Out of scope: تشغيل البوت فعليًا (يحتاج أسرار حقيقية)، أي تعديل كود، أي نشر.
+
+## Setup performed
+
+- `python3 -m venv .venv` ثم `.venv/bin/pip install -r requirements-dev.txt` — نجاح (يشمل `requirements.txt`).
+- `cp .env.example .env` — ملف مُستثنى من Git (`.gitignore: .env*`)، وكل قيمه فارغة كما في المثال.
+- `npm ci --no-audit --no-fund` — نجاح، 178 حزمة (Node v22.22.3، npm 10.9.8؛ الحزمة المعلنة `npm@12.2.2` لم تُفرض).
+
+## Verification (evidence)
+
+| Check | Result |
+|---|---|
+| `pyflakes bot/ automation/ tools/ main.py tests/` | exit 0 |
+| `tools/check_quality_gates.py` | OK (G1–G7 PASS) |
+| `bandit -r bot/ automation/ tools/ main.py -lll -s B613` | exit 0 |
+| `pip_audit -r requirements-dev.txt` | `No known vulnerabilities found`, exit 0 |
+| `npm run build` | exit 0 (vite build ناجح؛ تحذير صيغة config فقط) |
+| `npm run lint` (`tsc --noEmit`) | exit 0 |
+| `pytest -q` (`.venv` داخل المستودع) | **1 failed, 3700 passed, 60 subtests passed** في 254.19s |
+| نفس الاختبار الفاشل مع venv خارجي (`/tmp/ohb-ext-venv`) | **1 passed** في 0.59s |
+
+### سبب الفشل الوحيد (بيئي، مُتحقق منه وليس انحدار كود)
+
+`tests/test_deploy_manifest.py:184` (`test_documented_manifest_is_import_sufficient`) يفرض
+`not TELEGRAM.__file__.is_relative_to(ROOT)`. مع `.venv` داخل جذر المستودع تقع حزمة
+`telegram` تحت `ROOT/.venv/...` فيفشل الشرط شكليًا؛ ومع venv خارج المستودع (كما في CI)
+ينجح الاختبار. لم يُعدَّل أي كود أو اختبار لهذا السبب؛ البيئة القياسية الموثّقة في README
+هي `.venv` داخل المستودع.
+
+## Status
+
+- Status: DONE (LOCAL) للاستيراد وتجهيز البيئة. تشغيل البوت نفسه: BLOCKED على أسرار حقيقية (`TELEGRAM_BOT_TOKEN`، `OPENHANDS_API_KEY`، `ALLOWED_TELEGRAM_ID`) يملؤها المالك في `.env`.
+- Independent review: لم يُطلب / INDEPENDENT_REVIEW_BLOCKED (لا مراجع مستقل منفصل في هذه الجلسة).
+- No code, test, schema, CI or dependency changes.
+
+---
+
 # PROGRESS — OHB2-SOLID-R1-PHASE3-ARCHITECTURE-AUDIT-AND-IMPLEMENTATION (2026-12-22)
 
 Baseline `bb4ee26ff8aaf4f06c996fd64853f61e0a46530c`. Acceptance criteria, design and evidence:
