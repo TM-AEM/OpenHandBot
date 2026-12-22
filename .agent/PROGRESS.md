@@ -1,3 +1,12 @@
+# PROGRESS — OHB2-SOLID-R1-PHASE3-ARCHITECTURE-AUDIT-AND-IMPLEMENTATION (2026-12-22)
+
+Baseline `bb4ee26ff8aaf4f06c996fd64853f61e0a46530c`. Acceptance criteria, design and evidence:
+`docs/reviews/OHB2-SOLID-R1-PHASE3-ARCHITECTURE-AUDIT-AND-IMPLEMENTATION-REPORT.md`.
+Scope: delivery read protocols plus tests; no transaction, schema or behaviour change.
+State: verified locally; committed on the session branch; not on GitHub `main`.
+
+---
+
 # PROGRESS — OHB2-D-R05-DOCUMENTATION-CORRECTION-AFTER-FRESH-REVIEW (2026-12-21)
 
 ## Baseline and acceptance criteria

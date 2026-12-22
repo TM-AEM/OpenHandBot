@@ -18,6 +18,7 @@ from telegram.error import TelegramError
 
 from . import agent_files
 from . import db as db_module
+from .attachment_store import AttachmentDeliveryStore, StagedAttachmentReader
 from .db import (
     CREATION_CLAIMED,
     CREATION_FAILED,
@@ -960,8 +961,8 @@ async def _retry_pre_cas(db, bot, item, reason: str, notice: str | None) -> None
 
 
 async def _upload_attachment_batch(
-    db,
-    store,
+    db: AttachmentDeliveryStore,
+    store: StagedAttachmentReader,
     item,
     conv: dict,
     *,

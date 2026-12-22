@@ -1,4 +1,4 @@
-"""Narrow attachment-storage boundary used by the reaper.
+"""Narrow, consumer-oriented boundaries of the attachment subsystem.
 
 This module defines :class:`AttachmentStore` — a *structural* (``typing.Protocol``)
 contract describing only the attachment-storage operations that
@@ -54,6 +54,20 @@ itself uses only ``store.root`` from its staging collaborator) or inject a
 store explicitly. Splitting the concrete ``Database`` god-class itself, and
 the outbox transaction boundary, remain out of scope: moving them would
 relocate transaction ownership for no behavioral gain.
+
+Phase 3 (OHB2-SOLID-R1) declares the boundary of the last attachment
+consumer, outbox delivery (``bot.outbox._upload_attachment_batch``):
+
+- :class:`AttachmentDeliveryStore` — two reads (batch, items). Delivery never
+  writes attachment state: it records the outcome on the *outbox* row, and the
+  ``trg_outbox_attachment_update`` SQLite trigger mirrors it into the batch
+  inside that same statement.
+- :class:`StagedAttachmentReader` — one bounded byte read, satisfied by
+  ``StagingStore``.
+
+Acceptance (``batch -> dispatching`` plus the outbox row) intentionally has no
+protocol of its own: it is one ``BEGIN IMMEDIATE`` transaction owned by
+``Database.add_or_group_outbox``.
 """
 
 from __future__ import annotations
@@ -273,4 +287,34 @@ class AttachmentIntakeStore(Protocol):
         self, telegram_id: int, batch_id: str, *, now: str, update_id: int | None = None
     ) -> str:
         """CAS-cancel one ``pending`` batch of ``telegram_id``; return its status."""
+        ...
+
+
+@runtime_checkable
+class AttachmentDeliveryStore(Protocol):
+    """Attachment reads required by outbox delivery (read-only by design)."""
+
+    def get_attachment_batch(
+        self, batch_id: str, *, telegram_id: int | None = None
+    ) -> AttachmentBatch | None:
+        """Return the batch row for ``batch_id`` (ownership-filtered if given)."""
+        ...
+
+    def list_attachment_items(self, batch_id: str) -> list[AttachmentItem]:
+        """Return the batch items in stable order (defines the upload order)."""
+        ...
+
+
+@runtime_checkable
+class StagedAttachmentReader(Protocol):
+    """Verified read of one staged file, satisfied by ``StagingStore``."""
+
+    def read(
+        self,
+        token: str,
+        expected_size: int,
+        *,
+        expected_sha256: str | None = None,
+    ) -> bytes:
+        """Return the bytes, raising on any token, size or digest mismatch."""
         ...
