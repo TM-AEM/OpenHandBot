@@ -97,6 +97,7 @@ import anyio
 from anyio import to_thread
 
 from . import files
+from .attachment_store import AttachmentStore
 from .db import (
     ATTACHMENT_BATCH_CANCELLED,
     ATTACHMENT_BATCH_EXPIRED,
@@ -1485,9 +1486,9 @@ class AttachmentReaper:
     _NON_REAPABLE = frozenset({ATTACHMENT_BATCH_CANCELLED})
 
     def __init__(
-        self, db, db_path=None, *, batch_ttl: timedelta = ATTACHMENT_BATCH_TTL, store=None
+        self, db: "AttachmentStore", db_path=None, *, batch_ttl: timedelta = ATTACHMENT_BATCH_TTL, store=None
     ) -> None:
-        self._db = db
+        self._attachment_store: "AttachmentStore" = db
         # FIX-R04/R-4: جذر الـ staging لازم يكون صريحًا — إمّا مخزن موجود (`store`)، وإمّا
         # `db_path` محدَّد. ممنوع الاختيار الصامت لجذر نسبي (`attachment_staging` في مجلد
         # العمل الحالي) لما الاتنين غايبين ⇒ رفض مغلق بدل مسار غير مقصود.
@@ -1559,7 +1560,7 @@ class AttachmentReaper:
         # (0a) مجموعة **كل** التوكنات المرتبطة بأي عنصر (بأي حالة) — لتمييز «غير مرتبط»
         #      عن «يتيم» في مسح الجذر (ما نصنّفش ملف عنصر يتيم كملف غير مرتبط).
         try:
-            for it in self._db.list_all_attachment_items():
+            for it in self._attachment_store.list_all_attachment_items():
                 if it.staging_token:
                     known_tokens.add(it.staging_token)
         except Exception as exc:  # noqa: BLE001
@@ -1570,7 +1571,7 @@ class AttachmentReaper:
         #      حماية من تلف/قيمة مستقبلية: ما نصنّفش حالة مجهولة كنجاح.
         try:
             unknown = [
-                b for b in self._db.list_all_attachment_batches()
+                b for b in self._attachment_store.list_all_attachment_batches()
                 if b.status not in ATTACHMENT_BATCH_STATUSES
             ]
         except Exception as exc:  # noqa: BLE001
@@ -1586,7 +1587,7 @@ class AttachmentReaper:
         try:
             from .db import ATTACHMENT_BATCH_UNRESOLVED_STATUSES
             for status in ATTACHMENT_BATCH_UNRESOLVED_STATUSES:
-                for _b in self._db.list_attachment_batches_by_status(status):
+                for _b in self._attachment_store.list_attachment_batches_by_status(status):
                     report["skipped"] += 1
         except Exception as exc:  # noqa: BLE001
             log.warning("A4 sweep: تعذّر جلب الدفعات غير المحسومة (%s)", type(exc).__name__)
@@ -1596,7 +1597,7 @@ class AttachmentReaper:
         #      `_plan_batch` ولا أي مسار حذف. لو ظهرت من اختيار مستقبلي، `_plan_batch`
         #      يحرسها مرة أخرى.
         try:
-            for _b in self._db.list_attachment_batches_by_status(ATTACHMENT_BATCH_CANCELLED):
+            for _b in self._attachment_store.list_attachment_batches_by_status(ATTACHMENT_BATCH_CANCELLED):
                 report["skipped"] += 1
         except Exception as exc:  # noqa: BLE001
             log.warning("A4 sweep: تعذّر جلب الدفعات الملغاة (%s)", type(exc).__name__)
@@ -1604,7 +1605,7 @@ class AttachmentReaper:
 
         # (1) الدفعات المنتهية: pending فاتت مهلة T0 الثابتة ⇒ وسم `expired` (DB-أولًا).
         try:
-            expired = self._db.list_expired_pending_attachment_batches(now_iso=now_iso)
+            expired = self._attachment_store.list_expired_pending_attachment_batches(now_iso=now_iso)
         except Exception as exc:  # noqa: BLE001 — فشل قاعدة ⇒ كنسة فاشلة (تُرصد)
             log.warning("A4 sweep: تعذّر جلب الدفعات المنتهية (%s)", type(exc).__name__)
             report["errors"] += 1
@@ -1616,7 +1617,7 @@ class AttachmentReaper:
         terminal_batches: list[AttachmentBatch] = []
         for status in self._TERMINAL:
             try:
-                terminal_batches.extend(self._db.list_attachment_batches_by_status(status))
+                terminal_batches.extend(self._attachment_store.list_attachment_batches_by_status(status))
             except Exception as exc:  # noqa: BLE001
                 log.warning("A4 sweep: تعذّر جلب الدفعات النهائية (%s)", type(exc).__name__)
                 report["errors"] += 1
@@ -1712,7 +1713,7 @@ class AttachmentReaper:
         الكنس الفعلي يتولّاه المرور على الدفعات النهائية (خطوة 2) بنفس الدورة.
         """
         try:
-            changed = self._db.try_transition_attachment_batch_status(
+            changed = self._attachment_store.try_transition_attachment_batch_status(
                 batch.batch_id,
                 expected_status=ATTACHMENT_BATCH_PENDING,
                 new_status=ATTACHMENT_BATCH_EXPIRED,
@@ -1721,7 +1722,7 @@ class AttachmentReaper:
             if changed:
                 return
             try:
-                current = self._db.get_attachment_batch(batch.batch_id)
+                current = self._attachment_store.get_attachment_batch(batch.batch_id)
                 state = current.status if current is not None else "missing"
             except Exception as exc:  # noqa: BLE001 — تعذّر القراءة بعد CAS فاشل
                 log.warning(
@@ -1768,7 +1769,7 @@ class AttachmentReaper:
             )
             return
         try:
-            items = self._db.list_attachment_items(batch.batch_id)
+            items = self._attachment_store.list_attachment_items(batch.batch_id)
         except Exception as exc:  # noqa: BLE001
             log.warning("A4 sweep: تعذّر جلب عناصر الدفعة %s (%s)",
                         batch.batch_id, type(exc).__name__)
@@ -1800,7 +1801,7 @@ class AttachmentReaper:
                 continue
             # DB-أولًا: وسم العنصر `reaped` (CAS) **قبل** حذف البايتات.
             try:
-                marked = self._db.mark_attachment_item_reaped(item.item_id)
+                marked = self._attachment_store.mark_attachment_item_reaped(item.item_id)
             except Exception as exc:  # noqa: BLE001 — فشل قاعدة ⇒ يُعاد
                 log.warning("A4 sweep: تعذّر وسم العنصر %s كمكنوس (%s)",
                             item.item_id, type(exc).__name__)
@@ -1845,7 +1846,7 @@ class AttachmentReaper:
         ترجّع عدد المتبقّي (`orphans_left`) — نفس عقد `_sweep_orphan_items` القديم.
         """
         try:
-            all_batches = {b.batch_id for b in self._db.list_all_attachment_batches()}
+            all_batches = {b.batch_id for b in self._attachment_store.list_all_attachment_batches()}
         except Exception as exc:  # noqa: BLE001
             log.warning("A4 sweep: تعذّر جلب كل الدفعات (%s)", type(exc).__name__)
             if report is not None:
@@ -1859,7 +1860,7 @@ class AttachmentReaper:
             ATTACHMENT_ITEM_REAPED,
         ):
             try:
-                items = self._db.list_attachment_items_by_status(status)
+                items = self._attachment_store.list_attachment_items_by_status(status)
             except Exception as exc:  # noqa: BLE001
                 log.warning("A4 sweep: تعذّر جلب عناصر بحالة %s (%s)",
                             status, type(exc).__name__)
@@ -1882,7 +1883,7 @@ class AttachmentReaper:
                     continue
                 log.warning("A4 sweep: عنصر يتيم %s (بلا دفعة) ⇒ يُكنس", item.item_id)
                 try:
-                    if not self._db.mark_attachment_item_reaped(item.item_id):
+                    if not self._attachment_store.mark_attachment_item_reaped(item.item_id):
                         left += 1
                         continue
                 except Exception as exc:  # noqa: BLE001

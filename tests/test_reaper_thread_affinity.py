@@ -100,7 +100,7 @@ def make_reaper(tmp_path, *, items: int = 1):
 def test_async_sweep_keeps_db_on_event_loop_and_offloads_fs(tmp_path) -> None:
     db, _store, reaper = make_reaper(tmp_path, items=2)
     recording = RecordingDB(db)
-    reaper._db = recording
+    reaper._attachment_store = recording
 
     fs_threads: list[int] = []
     real_remove = reaper._remove_file
@@ -136,7 +136,7 @@ def test_async_sweep_keeps_db_on_event_loop_and_offloads_fs(tmp_path) -> None:
 def test_sync_sweep_runs_db_and_fs_on_calling_thread(tmp_path) -> None:
     db, _store, reaper = make_reaper(tmp_path, items=2)
     recording = RecordingDB(db)
-    reaper._db = recording
+    reaper._attachment_store = recording
 
     fs_threads: list[int] = []
     real_remove = reaper._remove_file
@@ -163,7 +163,7 @@ def test_filesystem_tail_and_finalize_never_touch_db(tmp_path) -> None:
     assert reaper._sweep_db_phase(_now().isoformat(), report, known_tokens, plan)
 
     tripwire = DBTripwire()
-    reaper._db = tripwire
+    reaper._attachment_store = tripwire
 
     asyncio.run(
         to_thread.run_sync(
@@ -186,7 +186,7 @@ def test_filesystem_tail_and_finalize_never_touch_db(tmp_path) -> None:
 def test_permission_error_is_retryable_and_keeps_db_on_loop(tmp_path) -> None:
     db, _store, reaper = make_reaper(tmp_path, items=1)
     recording = RecordingDB(db)
-    reaper._db = recording
+    reaper._attachment_store = recording
     root = reaper.root
 
     loop_thread: list[int] = []
