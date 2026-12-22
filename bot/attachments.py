@@ -97,7 +97,11 @@ import anyio
 from anyio import to_thread
 
 from . import files
-from .attachment_store import AttachmentStore
+from .attachment_store import (
+    AttachmentIntakeStore,
+    AttachmentStagingStore,
+    AttachmentStore,
+)
 from .db import (
     ATTACHMENT_BATCH_CANCELLED,
     ATTACHMENT_BATCH_EXPIRED,
@@ -551,7 +555,7 @@ class StagingStore:
 
     def __init__(
         self,
-        db,
+        db: "AttachmentStagingStore",
         db_path,
         *,
         max_bytes: int = MAX_ATTACHMENT_BYTES,
@@ -568,7 +572,7 @@ class StagingStore:
         الفحص: الافتراضي هو `datetime.now(timezone.utc)` عند كل استدعاء، لا قيمة مجمّدة
         وقت البناء. الاختبارات تمرّر ساعة متحكَّم فيها؛ الإنتاج يمرّر نفس الساعة الحقيقية.
         """
-        self._db = db
+        self._staging_db = db
         self._root = staging_root_for(db_path)
         self._clock = clock if clock is not None else (lambda: datetime.now(timezone.utc))
         self._max_bytes = int(max_bytes)
@@ -719,7 +723,7 @@ class StagingStore:
         root = self._root
         count = 0
         total = 0
-        for it in self._db.list_attachment_items(batch_id):
+        for it in self._staging_db.list_attachment_items(batch_id):
             token = it.staging_token
             if not token or not files.is_safe_workspace_path(token):
                 continue
@@ -834,7 +838,7 @@ class StagingStore:
         # (0) حراسة الملكية/الربط: الدفعة الأب لازم تكون موجودة ومملوكة للمستخدم ومعرّف
         #     محادثتها صالح (إعادة استخدام المدقّق القياسي). أي فشل ⇒ رفض مغلق.
         try:
-            batch = self._db.get_attachment_batch(batch_id, telegram_id=int(telegram_id))
+            batch = self._staging_db.get_attachment_batch(batch_id, telegram_id=int(telegram_id))
         except Exception as exc:  # noqa: BLE001 — فشل قاعدة ⇒ رفض مغلق
             return StageResult(StageStatus.DB_FAILED, item_id=item_id, error=type(exc).__name__)
         if batch is None or not files.is_valid_conversation_id(batch.conversation_id):
@@ -911,7 +915,7 @@ class StagingStore:
         #     في A2 الصف اتعمل قبل النداء (مع النتيجة ذرّيًّا) ⇒ نتخطّى الإدراج.
         if not row_created:
             try:
-                self._db.add_attachment_item(
+                self._staging_db.add_attachment_item(
                     item_id,
                     batch_id,
                     staging_token=token,
@@ -954,7 +958,7 @@ class StagingStore:
         #     فحص `pending` لأن الكنس قد يتأخّر. الافتراضي real UTC عند كل استدعاء.
         finalize_now = self._deadline_now()
         try:
-            ok = self._db.try_mark_attachment_item_stored(
+            ok = self._staging_db.try_mark_attachment_item_stored(
                 item_id,
                 size_bytes=written,
                 staging_token=token,
@@ -1203,8 +1207,8 @@ class AttachmentService:
     **مفيش إرسال بعيد** (A3/B)، ومفيش نص مصاحب (A3)، ومفيش تمديد للمهلة (I6).
     """
 
-    def __init__(self, db, store: StagingStore, client, identity, *, max_bytes=None) -> None:
-        self._db = db
+    def __init__(self, db: "AttachmentIntakeStore", store: StagingStore, client, identity, *, max_bytes=None) -> None:
+        self._intake_store = db
         self._store = store
         self._client = client
         self._identity = identity
@@ -1236,7 +1240,7 @@ class AttachmentService:
         """يقبل/يرفض ملفًا واردًا. `chunks_factory()` بترجّع مُكرِّر بايتات عند الطلب."""
         # R-01: don't even authorize/classify a stale target while a new selection is
         # pending. The DB write guard below remains the atomic final check.
-        _pending, pending_kind, _title, _at = self._db.awaiting_state(int(telegram_id))
+        _pending, pending_kind, _title, _at = self._intake_store.awaiting_state(int(telegram_id))
         if pending_kind in ATTACHMENT_BLOCKING_SELECTION_KINDS:
             return AcceptResult(
                 AcceptOutcome.REJECTED, stage=StageStatus.REJECTED_SELECTION
@@ -1244,7 +1248,7 @@ class AttachmentService:
 
         # (1) تفويض المحادثة قبل أي قبول دائم (fail closed).
         try:
-            conv, status = await self._authorized(conversation_id, db=self._db)
+            conv, status = await self._authorized(conversation_id, db=self._intake_store)
         except Exception as exc:  # noqa: BLE001 — أي فشل تفويض ⇒ رفض مغلق
             return AcceptResult(AcceptOutcome.AUTH_FAILED, message=type(exc).__name__)
         if conv is None:
@@ -1271,7 +1275,7 @@ class AttachmentService:
 
         # (3) تصنيف الدفعة (قراءة فقط). فشل قاعدة ⇒ ينتشر (المستدعي يسجّله فشل، مش نجاح).
         acceptance = classify_incoming_file(
-            self._db, telegram_id=int(telegram_id), conversation_id=conversation_id, now=now
+            self._intake_store, telegram_id=int(telegram_id), conversation_id=conversation_id, now=now
         )
 
         # (3b) R4: الدفعة المنتهية **ترفض الملف** (مايتضمّنش)، والملف **يبدأ دفعة جديدة**.
@@ -1280,14 +1284,14 @@ class AttachmentService:
         #     `expired` من سباق سابق تعني أن دفعة جديدة ما زالت مسموحة؛ أي حالة أخرى
         #     (خصوصاً `cancelled`) ترفض هذا الملف fail-closed بلا دفعة/ملف جديد.
         if acceptance.decision is BatchDecision.EXPIRED and acceptance.batch is not None:
-            changed = self._db.try_transition_attachment_batch_status(
+            changed = self._intake_store.try_transition_attachment_batch_status(
                 acceptance.batch.batch_id,
                 expected_status=ATTACHMENT_BATCH_PENDING,
                 new_status=ATTACHMENT_BATCH_EXPIRED,
                 now=now_iso,
             )
             if not changed:
-                current = self._db.get_attachment_batch(
+                current = self._intake_store.get_attachment_batch(
                     acceptance.batch.batch_id, telegram_id=int(telegram_id)
                 )
                 if current is None or current.status != ATTACHMENT_BATCH_EXPIRED:
@@ -1302,7 +1306,7 @@ class AttachmentService:
         #     عنصر مُفبرَك (F-4). النتيجة الدائمة (duplicate_completed) اتكتبت ذرّيًّا جوّه.
         try:
             if acceptance.decision is BatchDecision.APPEND and acceptance.batch is not None:
-                batch_id = self._db.accept_attachment_item(
+                batch_id = self._intake_store.accept_attachment_item(
                     acceptance.batch,
                     item_id=item_id,
                     display_name=safe_name,
@@ -1311,7 +1315,7 @@ class AttachmentService:
                     staging_token=staging_token,
                 )
             else:
-                batch_id = self._db.accept_attachment_item_into_new_batch(
+                batch_id = self._intake_store.accept_attachment_item_into_new_batch(
                     telegram_id=int(telegram_id),
                     conversation_id=conversation_id,
                     batch_id=new_batch_id(),
@@ -1381,7 +1385,7 @@ class AttachmentService:
         لعملية قبول بدأت بالفعل. لا يمسح route ولا يلمس أي ملف/صف.
         """
         async with self._store.cancellation_guard():
-            return self._db.cancel_pending_attachment_batch(
+            return self._intake_store.cancel_pending_attachment_batch(
                 telegram_id, batch_id, now=now, update_id=update_id
             )
 
@@ -1486,7 +1490,7 @@ class AttachmentReaper:
     _NON_REAPABLE = frozenset({ATTACHMENT_BATCH_CANCELLED})
 
     def __init__(
-        self, db: "AttachmentStore", db_path=None, *, batch_ttl: timedelta = ATTACHMENT_BATCH_TTL, store=None
+        self, db: "AttachmentStore", db_path=None, *, batch_ttl: timedelta = ATTACHMENT_BATCH_TTL, store: "StagingStore | None" = None
     ) -> None:
         self._attachment_store: "AttachmentStore" = db
         # FIX-R04/R-4: جذر الـ staging لازم يكون صريحًا — إمّا مخزن موجود (`store`)، وإمّا
@@ -1497,6 +1501,10 @@ class AttachmentReaper:
                 "AttachmentReaper يحتاج مخزنًا (`store`) أو `db_path` صريحًا (جذر نسبي مرفوض)"
             )
         # إعادة استخدام نفس مخزن الـ staging (بلا اتصال قاعدة تاني) لما يُمرَّر صراحةً.
+        # المسار الافتراضي (بلا `store` مُمرَّر) بيبني `StagingStore(db, db_path)` من نفس
+        # الـ `db` — وده بيتطلب ضمنيًا إن الـ `db` يحقق `AttachmentStagingStore` كمان
+        # (الـ `Database` الإنتاجي بيحقق البروتوكولين). الـ reaper نفسه ما بيستخدمش من
+        # الـ store غير `root`، والحقن الصريح بـ `store` بيفصل اشتراط الـ staging-db ده.
         self._store = store if store is not None else StagingStore(db, db_path)
         self._root = self._store.root
         self._ttl = batch_ttl
