@@ -13,6 +13,8 @@ import pytest
 
 from bot import outbox
 from bot.db import (
+    ATTACHMENT_BATCH_PENDING,
+    ATTACHMENT_ITEM_STORED,
     Database,
     INBOX_DELETE_DELETED,
     INBOX_DELETE_MISSING,
@@ -202,22 +204,53 @@ def test_add_creation_job_rejects_processed_and_stale_awaiting(tmp_path):
 def test_add_or_group_outbox_rejects_invalid_attachment_batch_reference(tmp_path):
     db = Database(str(tmp_path / "group.sqlite3"))
     try:
+        malformed = "malformed batch id"
+        db.create_attachment_batch(malformed, 1, "A", NOW, now=NOW)
+        db.add_attachment_item(
+            "malformed-item",
+            malformed,
+            staging_token="tok",
+            display_name="a.txt",
+            size_bytes=1,
+            status=ATTACHMENT_ITEM_STORED,
+            now=NOW,
+        )
+
+        # The row exists, so only the format guard can reject this identifier.
         assert db.add_or_group_outbox(
             "A",
             99,
             "x",
             NOW,
             block_on_attachment_state=1,
-            attachment_batch_id="not a valid batch id",
+            attachment_batch_id=malformed,
         ) == 0
-        assert db.add_or_group_outbox(
-            "A",
-            99,
-            "x",
-            NOW,
-            block_on_attachment_state=1,
-            attachment_batch_id="missing_batch",
-        ) == 0
+        assert db.count_outbox() == 0
+        assert db.get_attachment_batch(malformed).status == ATTACHMENT_BATCH_PENDING
+    finally:
+        db.close()
+
+
+def test_add_or_group_outbox_rejects_nonexistent_attachment_batch(tmp_path):
+    db = Database(str(tmp_path / "group-missing.sqlite3"))
+    try:
+        # This identifier passes the format guard but has no batch row.
+        try:
+            result = db.add_or_group_outbox(
+                "A",
+                99,
+                "x",
+                NOW,
+                block_on_attachment_state=1,
+                attachment_batch_id="missing_batch",
+            )
+        except Exception as exc:  # pragma: no cover - mutation diagnostic
+            pytest.fail(
+                "nonexistent batch must be rejected without an exception, "
+                f"got {type(exc).__name__}"
+            )
+        assert result == 0
+        assert db.count_outbox() == 0
     finally:
         db.close()
 
