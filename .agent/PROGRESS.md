@@ -1,3 +1,46 @@
+# PROGRESS — OHB2-SOLID-R1-PHASE3-PUBLISH-ARENA (2026-12-22)
+
+Verdict: `BLOCKED` — Phase 3 was already published before this session; no new commit or PR was created.
+
+## Verified baseline (independently fetched)
+
+| Item | Value |
+|---|---|
+| `origin/main` | `97fbe764e6f912451e010dd165d65b4eaa97edf9`, tree `e083c7329d71318ef4630d4dbb6a7d8cc3f58bc8` (matches the task's reported synchronized baseline) |
+| Published branch | `origin/arena/1f3c4d07-openhandbot` = `80562e4a3cb533eda19415e0b28ae9958a92f32f` |
+| PR | #10 `MERGED` 2026-12-22T10:01:44Z, merge commit `97fbe76…`, parents `bb4ee26…` + `80562e4…`, 5 files, +427/-3 |
+| Merge tree vs Phase 3 commit tree | identical (`e083c732…`); `git diff 80562e4 97fbe76` is empty |
+| Session branch (this session) | `arena/44ddc4ce-openhandbot` @ `9f72ba0` — cannot switch to the previous session branch |
+
+## Phase 3 recovery evidence
+
+Exact blobs in `80562e4`, in `origin/main`, and in the current worktree match the reported
+prefixes: `bot/attachment_store.py` `2d5cdfbb…`, `bot/outbox.py` `01d67c4f…`,
+`tests/test_attachment_store_r3.py` `478b5fc5…`. The five Phase 3 files are all present.
+Nothing was recreated, overwritten, staged for publication, pushed to `main`, merged or deployed
+in this session. The only local diff vs `main` on this session branch remains the earlier
+environment-setup entry in this file.
+
+## Reproduced verification (external venv, Python 3.11.2)
+
+- `tests/test_attachment_store_r3.py`: 19 passed; two-connection test repeated 30×, 0 failures.
+- Related attachment/outbox/agent-file/reaper/lifecycle/thread-affinity/manifest group: 1039 passed
+  (selection reconstructed to the reported count; the report preserved no exact file list).
+- Full suite `--cov=bot --cov=main`: 3701 passed, 60 subtests; coverage 10136/11330 = 89.46%.
+- `pyflakes`, `bandit -lll -s B613`, `pip_audit`, `tools/check_quality_gates.py`, `git diff --check`: all exit 0.
+- GitHub CI: PR run `51028112614` success (3.11, 3.13, frontend); `main` run `51028889405` success (same three jobs).
+
+## Blocker and next step
+
+Creating the requested PR from this session branch would contain only the unrelated
+environment-setup entry, and from the old branch it would be empty/already merged — both violate
+the exact five-file Phase 3 scope. Owner confirmation is needed to close this publish task as
+already-published via PR #10. Independent review was not initiated (per the agreed workflow).
+
+Notion: appended a `BLOCKED: already published via PR #10` note at the top of the `قائمة` page.
+
+---
+
 # PROGRESS — REPO-IMPORT-AND-ENV-SETUP (2026-12-22)
 
 ## Baseline and acceptance criteria
