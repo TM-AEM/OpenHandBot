@@ -44,6 +44,7 @@ from bot.db import (
     ATTACHMENT_BATCH_DELIVERED,
     ATTACHMENT_BATCH_EXPIRED,
     ATTACHMENT_BATCH_PENDING,
+    ATTACHMENT_BATCH_REAPABLE_STATUSES,
     ATTACHMENT_ITEM_REAPED,
     ATTACHMENT_ITEM_STORED,
     OUTBOX_PENDING,
@@ -202,6 +203,9 @@ class FakeAttachmentStore:
             ATTACHMENT_ITEM_STORED,
         ):
             return False
+        batch = self._batches.get(i.batch_id)
+        if batch is not None and batch.status not in ATTACHMENT_BATCH_REAPABLE_STATUSES:
+            return False
         self._items[item_id] = replace(i, status=ATTACHMENT_ITEM_REAPED)
         return True
 
@@ -276,8 +280,21 @@ def _param_shape(signature):
     return [(name, param.kind) for name, param in signature.parameters.items()]
 
 
+def _default_shape(signature):
+    """(name, default) pairs — pins required versus optional parameters."""
+    return [(name, param.default) for name, param in signature.parameters.items()]
+
+
+def _return_shape(signature):
+    """Normalize PEP 563 string annotations for stable comparison."""
+    annotation = signature.return_annotation
+    if isinstance(annotation, str):
+        return annotation.strip("'\"")
+    return annotation
+
+
 def test_protocol_signatures_match_database_implementation():
-    """Protocol parameter names/kinds must mirror ``Database`` exactly.
+    """Protocol, Database, and Fake must agree on the nine-method contract.
 
     ``@runtime_checkable`` verifies method *presence* only, so a drifted
     declaration (e.g. ``from_statuses``/``to_status`` instead of the real
@@ -309,16 +326,40 @@ def test_protocol_signatures_match_database_implementation():
     for name in sorted(expected_methods):
         proto_sig = inspect.signature(getattr(AttachmentStore, name))
         impl_sig = inspect.signature(getattr(Database, name))
+        fake_sig = inspect.signature(getattr(FakeAttachmentStore, name))
         proto_shape = _param_shape(proto_sig)
         impl_shape = _param_shape(impl_sig)
+
+        assert _param_shape(fake_sig) == proto_shape, (
+            f"Fake signature drift in {name}: {_param_shape(fake_sig)} != {proto_shape}"
+        )
+        assert _default_shape(fake_sig) == _default_shape(proto_sig), (
+            f"Fake required/optional drift in {name}"
+        )
+        assert _return_shape(fake_sig) == _return_shape(proto_sig), (
+            f"Fake return annotation drift in {name}"
+        )
+
         if name == "get_attachment_batch":
             assert proto_shape == impl_shape[: len(proto_shape)]
-            assert all(
-                impl_sig.parameters[param_name].default is not inspect.Parameter.empty
-                for param_name, _kind in impl_shape[len(proto_shape):]
-            )
+            for param_name, _kind in proto_shape:
+                assert (
+                    impl_sig.parameters[param_name].default
+                    == proto_sig.parameters[param_name].default
+                )
+            for param_name, _kind in impl_shape[len(proto_shape):]:
+                extra = impl_sig.parameters[param_name]
+                assert extra.kind is inspect.Parameter.KEYWORD_ONLY
+                assert extra.default is not inspect.Parameter.empty
         else:
             assert proto_shape == impl_shape, f"signature drift in {name}: {proto_shape} != {impl_shape}"
+            assert _default_shape(proto_sig) == _default_shape(impl_sig), (
+                f"required/optional drift in {name}"
+            )
+
+        assert _return_shape(proto_sig) == _return_shape(impl_sig), (
+            f"return annotation drift in {name}"
+        )
 
     # The CAS contract pinned explicitly (names, keyword-only kind, return).
     cas = inspect.signature(AttachmentStore.try_transition_attachment_batch_status)
@@ -326,11 +367,6 @@ def test_protocol_signatures_match_database_implementation():
     for param_name in ("expected_status", "new_status", "now"):
         assert cas.parameters[param_name].kind is inspect.Parameter.KEYWORD_ONLY
     assert cas.return_annotation in ("bool", bool)
-
-    # The Fake must expose the identical CAS shape the reaper calls.
-    assert _param_shape(
-        inspect.signature(FakeAttachmentStore.try_transition_attachment_batch_status)
-    ) == _param_shape(inspect.signature(Database.try_transition_attachment_batch_status))
 
 
 def test_reaper_accepts_both_database_and_fake(tmp_path):
@@ -479,6 +515,81 @@ def test_reaper_parity_fake_vs_database(tmp_path):
     assert fake_batches == db_batches, (fake_batches, db_batches)
     assert fake_items == db_items, (fake_items, db_items)
     assert db_report.errors == 0
+
+
+def _mark_reaped_parity(
+    tmp_path: Path,
+    *,
+    batch_status: str | None,
+    item_batch_id: str = "b1",
+    item_exists: bool = True,
+) -> tuple[bool, str | None]:
+    """Run one reaping case through the real Database and the Fake."""
+    now = _now().isoformat()
+    db = Database(str(tmp_path / "reap.sqlite3"))
+    try:
+        if batch_status is not None:
+            db.create_attachment_batch(
+                "b1", 1, CID, now, status=batch_status, now=now
+            )
+        if item_exists:
+            db.add_attachment_item(
+                "item1", item_batch_id, staging_token="tok", display_name="x",
+                size_bytes=1, content_sha256="a" * 64,
+                status=ATTACHMENT_ITEM_STORED, now=now,
+            )
+        db_result = db.mark_attachment_item_reaped("item1")
+        db_status = {
+            item.item_id: item.status
+            for item in db.list_attachment_items(item_batch_id)
+        }.get("item1")
+    finally:
+        db.close()
+
+    fake = FakeAttachmentStore()
+    if batch_status is not None:
+        fake.seed_batch("b1", 1, CID, now, status=batch_status)
+    if item_exists:
+        fake.seed_item("item1", item_batch_id, "tok", status=ATTACHMENT_ITEM_STORED)
+    fake_result = fake.mark_attachment_item_reaped("item1")
+    fake_status = fake._items["item1"].status if item_exists else None
+
+    assert fake_result == db_result
+    assert fake_status == db_status
+    return db_result, db_status
+
+
+def test_fake_mark_reaped_rejects_pending_parent_parity(tmp_path):
+    result, status = _mark_reaped_parity(
+        tmp_path, batch_status=ATTACHMENT_BATCH_PENDING
+    )
+    assert result is False
+    assert status == ATTACHMENT_ITEM_STORED
+
+
+@pytest.mark.parametrize("batch_status", sorted(ATTACHMENT_BATCH_REAPABLE_STATUSES))
+def test_fake_mark_reaped_accepts_reapable_terminal_parent_parity(tmp_path, batch_status):
+    result, status = _mark_reaped_parity(
+        tmp_path, batch_status=batch_status
+    )
+    assert result is True
+    assert status == ATTACHMENT_ITEM_REAPED
+
+
+def test_fake_mark_reaped_accepts_missing_parent_parity(tmp_path):
+    result, status = _mark_reaped_parity(
+        tmp_path, batch_status=None, item_batch_id="ghost"
+    )
+    assert result is True
+    assert status == ATTACHMENT_ITEM_REAPED
+
+
+def test_fake_mark_reaped_rejects_missing_item_parity(tmp_path):
+    result, status = _mark_reaped_parity(
+        tmp_path, batch_status=ATTACHMENT_BATCH_DELIVERED, item_exists=False
+    )
+    assert result is False
+    assert status is None
 
 
 # --------------------------------------------------------------------------- #

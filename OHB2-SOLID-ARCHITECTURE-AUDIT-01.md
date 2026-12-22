@@ -24,10 +24,10 @@
 | HEAD commit | `a0b630cd363eef51ccf433f4529c82d9fd3d50bd` |
 | Tree | `6a02167f6215de042993db9296bb6f2dc1344fea` |
 | Parent (prior baseline) | `c88890c4eb54197eb29a4992f31a10abb465fc7b` |
-| Working tree | Clean **except** untracked `R3-INDEPENDENT-REVIEW.md` (prior review artifact, preserved untouched) |
+| Working tree | Historical baseline: clean **except** an untracked R3 review artifact, preserved untouched; it is now relocated to `docs/reviews/OHB2-R3-COVERAGE-TEST-07-INDEPENDENT-REVIEW.md` and is not part of SOLID R1 |
 | Upstream | No upstream configured for this arena branch (expected) |
 | Stashes | None |
-| Worktrees | `/home/user/OpenHandBot` (a0b630c) + `/home/user/OpenHandBot-review` (review/ohb2-coverage-test-07, a0b630c) |
+| Worktrees | Implementation checkout (a0b630c) + disposable review worktree (review/ohb2-coverage-test-07, a0b630c); machine-specific paths omitted |
 | Latest successful CI | GH run `50981106850`, `conclusion: success`, `headSha: a0b630cd…`, `headBranch: main`, `workflowName: CI`, `createdAt: 2026-12-22T05:27:29Z` (verified independently via `gh`) |
 
 **Safety confirmation:** No destructive git operations were run. The review worktree and original repo are both at `a0b630c` and unmodified by this audit (mutation/static inspection only; no production code edited).

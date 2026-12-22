@@ -1,10 +1,14 @@
-# R3 — Independent Read-Only Review: Coverage-Recovery Test Correction
+# R3 — Historical Independent Review: Coverage-Recovery Test Correction
 
 **Artifact under review:** commit `a0b630cd363eef51ccf433f4529c82d9fd3d50bd`
 **Tree:** `6a02167f6215de042993db9296bb6f2dc1344fea`
 **Parent / previous baseline:** `c88890c4eb54197eb29a4992f31a10abb465fc7b`
 **Repo:** `TM-AEM/OpenHandBot`
 **Review type:** Strict read-only independent review (R3). No production code modified; no stage/commit/push/merge; no PR opened; no baselines/thresholds/CI changed; no production services/secrets accessed.
+
+> **Historical scope:** This document reviews the coverage-test correction at `a0b630c` only. It is retained as historical evidence and is **not** a review or implementation report for the SOLID R1 Phase 1 attachment-store boundary (`82b44bc`). The conclusions below are unchanged from the original review.
+>
+> **Relocation:** Moved from the repository root to `docs/reviews/` during `OHB2-SOLID-R1-PHASE1-NONBLOCKING-FINDINGS-REMEDIATION`; only the title, scope note, and machine-specific path placeholders changed.
 
 ---
 
@@ -24,11 +28,11 @@ The diff is **exactly** the intended test correction (one file, the recovery tes
 
 ## §2 — Review branch / worktree (main untouched)
 
-- Disposable git **worktree** created: `git worktree add -b review/ohb2-coverage-test-07 /home/user/OpenHandBot-review a0b630cd…`
+- Disposable git **worktree** created: `git worktree add -b review/ohb2-coverage-test-07 <review-worktree-path> a0b630cd…`
 - Review worktree: `HEAD a0b630c`, branch `review/ohb2-coverage-test-07`, **clean** (no modifications; `git diff bot/db.py` empty).
 - Original repo `HEAD a0b630c` on branch `arena/1fe69cba-openhandbot` — **untouched**.
 - No commit, no push, no merge of the review branch. Review branch was **never pushed**.
-- Mutation experiments ran **only** in a disposable `/tmp/ohb-mut` copy (now removed), never in the worktree or original repo.
+- Mutation experiments ran **only** in a disposable `<disposable-temp-copy>` copy (now removed), never in the worktree or original repo.
 
 ---
 
@@ -133,7 +137,7 @@ No apps connected this session → **NOT UPDATED**. No Notion page (including th
 ## Isolation disclosure (required)
 
 - **Artifact isolation:** ✅ The implementation was obtained **directly from `origin/main`** (`git fetch` + `rev-parse` + `git show`); no handoff archive was used or requested.
-- **Workspace isolation:** ✅ Review executed in a **separate git worktree** (`review/ohb2-coverage-test-07`) plus a **disposable `/tmp` copy** for mutations. The original repo and `main` branch were **not** modified, committed, pushed, or merged. The review branch was never pushed.
+- **Workspace isolation:** ✅ Review executed in a **separate git worktree** (`review/ohb2-coverage-test-07`) plus a **disposable temporary copy** for mutations. The original repo and `main` branch were **not** modified, committed, pushed, or merged. The review branch was never pushed.
 - **Host-level isolation:** ❌ **NOT independent.** This is the **same sandbox/host** as the implementation host (same `e2b.local` host, same Python 3.11.2 interpreter, and the disposable copy reused the worktree's `.venv` via symlink). Reproduction confirms the tests pass *on this host's environment*, which is the same environment that produced the commit — it is **not** a from-scratch independent machine. This is disclosed prominently and is the only isolation gap.
 
 ---

@@ -23,7 +23,7 @@ Verified independently without modifying Git state (used `git ls-remote` to conf
 | Local `main` | `c88890c4…` (arena base, expected) |
 | `origin/main` (cached) | `a0b630cd…` ✓ |
 | `ls-remote origin main` | `a0b630cd…` ✓ — **no discrepancy; no stop** |
-| Working tree | Clean except preserved untracked `R3-INDEPENDENT-REVIEW.md`, `OHB2-SOLID-ARCHITECTURE-AUDIT-01.md` |
+| Working tree | Historical baseline: clean except preserved untracked R3 review artifact and untracked `OHB2-SOLID-ARCHITECTURE-AUDIT-01.md`; the R3 artifact is now at `docs/reviews/OHB2-R3-COVERAGE-TEST-07-INDEPENDENT-REVIEW.md` |
 | Stashes / worktrees | none / (main repo + review worktree, both `a0b630c`) |
 
 ## 3. Files Inspected
