@@ -23,6 +23,7 @@ import inspect
 from types import SimpleNamespace
 
 import pytest
+from telegram.error import BadRequest
 
 from bot import response_display
 from bot.control_message import ControlMessageError, ControlMessageLifecycle
@@ -218,10 +219,13 @@ class FakeResponseDisplayStore:
 
 
 class FakeDisplayBot:
-    def __init__(self):
+    def __init__(self, *, delete_errors=None):
         self.deleted: list[tuple] = []
+        self.delete_errors = delete_errors or {}
 
     async def delete_message(self, chat_id=None, message_id=None):
+        if message_id in self.delete_errors:
+            raise self.delete_errors[message_id]
         self.deleted.append((chat_id, message_id))
         return True
 
@@ -273,3 +277,20 @@ def test_invalidate_deletes_previous_display_parts() -> None:
     )
     assert generation == 3
     assert bot.deleted == [(CHAT, 11), (CHAT, 12)]
+
+
+def test_invalidate_partial_deletion_failure_is_noted_over_double() -> None:
+    store = FakeResponseDisplayStore(begin_result=(3, (11, 12)))
+    bot = FakeDisplayBot(
+        delete_errors={12: BadRequest("Message can't be deleted")}
+    )
+
+    generation = asyncio.run(
+        response_display.invalidate_previous_response(
+            store, bot, CHAT, update_id=10, now="now"
+        )
+    )
+
+    assert generation == 3
+    assert bot.deleted == [(CHAT, 11)]
+    assert store.notes == [(CHAT, "failed=1/2")]

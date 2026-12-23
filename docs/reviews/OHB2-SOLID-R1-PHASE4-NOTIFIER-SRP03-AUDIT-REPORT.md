@@ -4,6 +4,14 @@
 Not independently reviewed (`INDEPENDENT_REVIEW_BLOCKED` by the owner's rule: one review
 after all phases). No commit, push, PR, merge or deployment in this task, per its §2.
 
+> **Publication-status note (added 2026-12-23 by
+> `OHB2-SOLID-R1-PR11-F1-F2-REMEDIATION`):** the "no commit/push/PR" statement
+> above described the state when this report was written and was accurate then.
+> It was later superseded: this audit was committed as
+> `8648d1799e0cf3098192d4c6ddcef62d4c1297c7` and published as PR #11 on
+> `arena/44ddc4ce-openhandbot`. The audit findings above are unchanged; this
+> note makes no change to the Phase 4 verdict.
+
 ## Baseline
 
 | Item | Value |

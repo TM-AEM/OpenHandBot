@@ -1,3 +1,100 @@
+# PROGRESS — OHB2-SOLID-R1-PR11-F1-F2-REMEDIATION (2026-12-23)
+
+Verdict: `IMPLEMENTED_AND_VERIFIED_LOCALLY` — narrow remediation of the two
+findings from the read-only pre-merge verification of PR #11
+(`OHB2-SOLID-R1-PR11-PRE-MERGE-VERIFICATION`, verdict `CHANGES_REQUIRED`).
+No commit, push, PR update, merge or deploy in this task, pending explicit
+owner authorization; no independent review initiated (per workflow).
+
+## Baseline (verified live before editing, 2026-12-23)
+
+| Item | Value |
+|---|---|
+| PR #11 | `OPEN`, head branch `arena/44ddc4ce-openhandbot` |
+| PR head SHA | `8648d1799e0cf3098192d4c6ddcef62d4c1297c7` (unchanged since creation 2026-12-22T20:52:04Z) |
+| Base SHA | `97fbe764e6f912451e010dd165d65b4eaa97edf9` (`main`) |
+| Session branch | `arena/94345f51-openhandbot` @ `97fbe76…`, no upstream, clean tree, no stashes |
+
+Session-branch discrepancy, handled without switching branches: this session
+is based on `main`, not on the PR branch, so the exact PR-head versions of the
+seven PR files were materialized into the working tree byte-for-byte (every
+Git blob hash matched the live PR Files API; pristine copies kept outside the
+repo for delta computation). All remediation edits below are on top of those
+exact versions; the remediation-only delta vs PR head `8648d17…` is the five
+files listed under Changes. Publication to `arena/44ddc4ce-openhandbot` still
+requires the owner-authorized steps at the end of this entry.
+
+Findings reconfirmed on the exact PR versions before editing:
+F1 — `invalidate_previous_response` declared a bare `db` parameter
+(`bot/response_display.py:91-93` in the PR version) while the Phase 5 report
+claimed both response-display consumers were typed.
+F2 — the substitution tests never exercised a partial deletion failure, so the
+`note_response_delete_error` call path had no double-based proof.
+
+## Changes (remediation delta vs PR head 8648d17…)
+
+- `bot/response_display.py` — F1: `invalidate_previous_response` now declares
+  `db: ResponseDisplayStore`, matching `track_response_part`. Annotation only;
+  argument order, keyword-only parameters, defaults and return behavior are
+  unchanged (AST-verified). No `Database`, SQL, transaction or wiring change.
+- `tests/test_database_ports.py` — F2: `FakeDisplayBot` gained an optional
+  `delete_errors` mapping (raises the given exception for that message id,
+  following the existing `BadRequest("Message can't be deleted")` convention
+  from `test_response_display_invalidation.py`), and the new test
+  `test_invalidate_partial_deletion_failure_is_noted_over_double` arranges
+  previous parts `(11, 12)`, fails the deletion of 12, and asserts
+  `generation == 3`, `bot.deleted == [(4242, 11)]` and
+  `store.notes == [(4242, "failed=1/2")]` — the exact
+  `f"failed={failed}/{len(old_ids)}"` format from the implementation. The
+  notes assertion fails if `note_response_delete_error` is not called.
+- `docs/reviews/OHB2-SOLID-R1-PHASE5-DATABASE-ISP01-REPORT.md` and
+  `docs/reviews/OHB2-SOLID-R1-PHASE4-NOTIFIER-SRP03-AUDIT-REPORT.md` — added a
+  short publication-status note under each verdict: the historical
+  "no commit/push/PR" statements described the state when those reports were
+  written (accurate then) and were superseded when the work was committed as
+  `8648d17…` and published as PR #11. Historical findings unchanged.
+- This entry — the same clarification for the Phase 4/5 entries below, whose
+  bodies are preserved untouched as the historical record.
+
+## Verification (external venv `/tmp/pr11-venv`, Python 3.11.2)
+
+| Command | Result | Exit |
+|---|---|---|
+| `pytest -q tests/test_database_ports.py::test_invalidate_partial_deletion_failure_is_noted_over_double` | 1 passed in 0.23s | 0 |
+| `pytest -q tests/test_database_ports.py` | 13 passed in 0.29s | 0 |
+| Focused regression (ports + response-display invalidation + single-active-control + control-remediation) | 92 passed in 7.23s | 0 |
+| `pytest -q` (full suite) | 3714 passed (= 3713 + 1 new), 60 subtests, in 222.39s | 0 |
+| `pyflakes bot/ automation/ tools/ main.py tests/` | clean | 0 |
+| `py_compile` on changed Python files | clean | 0 |
+| `tools/check_quality_gates.py` | OK (G1–G7) | 0 |
+| `git diff --check` | clean | 0 |
+| `pytest -q tests/test_doc_code_parity.py` | 16 passed | 0 |
+| AST probe | both `invalidate_previous_response` and `track_response_part` annotate `db: ResponseDisplayStore`; order/defaults/returns preserved | 0 |
+| Inheritance probe | `FakeResponseDisplayStore`/`FakeControlStore` bases are `(object,)`, not `Database` subclasses | 0 |
+
+Notion: updated the OpenHandBot tracker page «قائمة» (`420024c0-325a-8151-bf27-e45109e203c6`)
+with this task's scope, status, exact results and publication state at
+2026-12-23T14:06Z; the txtme page was not touched. Independent review: not
+initiated (per workflow: one comprehensive review, not started here).
+
+## Publication status and proposed next steps (owner authorization required)
+
+- PR #11 is unchanged: still `OPEN` at head `8648d17…`; its CI evidence
+  belongs to that head, not to this remediation. This remediation must not be
+  described as merge-ready until it is published and CI passes on the new
+  exact head SHA.
+- Proposed publication: apply the five-file remediation delta above onto
+  `arena/44ddc4ce-openhandbot`, commit (suggested message:
+  `fix(ohb2): type invalidate db parameter and cover partial deletion (PR11 F1/F2)`),
+  push that branch, and wait for CI on the new head. The PR description was
+  not modified in this task; suggested body correction (for the owner): the
+  Phase 5 bullet "Consumers typed against the ports (annotations only)" is
+  now accurate for `invalidate_previous_response` as well once this delta is
+  published, and the verification line should gain the F1/F2 remediation.
+- Nothing was committed or pushed from this session.
+
+---
+
 # PROGRESS — OHB2-SOLID-R1-PHASE5-DATABASE-ISP01-ARENA (2026-12-22)
 
 Verdict: `IMPLEMENTED_AND_VERIFIED_LOCALLY` — smallest justified ISP slice:

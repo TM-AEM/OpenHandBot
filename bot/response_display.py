@@ -89,7 +89,7 @@ async def delete_response_messages(
 
 
 async def invalidate_previous_response(
-    db, bot, chat_id: int, *, update_id: int | None, now: str
+    db: ResponseDisplayStore, bot, chat_id: int, *, update_id: int | None, now: str
 ) -> int | None:
     """مدخل مالك جديد ⇒ جيل جديد + حذف عرض الرد السابق فورًا.
 
