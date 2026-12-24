@@ -4,10 +4,13 @@ from __future__ import annotations
 TELEGRAM_LIMIT = 4096
 MAX_PARTS = 3
 # OHB2-CHAT-DASHBOARD-COMPACT-PREVIEW-REMEDIATION: حدود معاينة الداشبورد المدمجة —
-# سطران مرئيان كحد أقصى لكل بلوك (آخر برومبت / آخر رد)، بتقدير عرض السطر المرئي
-# في تيليجرام. الأصول الكاملة محفوظة كما هي في المصدر (أحداث المزود)؛ المعاينة
-# للقراءة السريعة فقط، والرد الكامل متاح من زر «عرض كامل».
-PREVIEW_MAX_LINES = 2
+# بتقدير عرض السطر المرئي في تيليجرام. الأصول الكاملة محفوظة كما هي في المصدر
+# (أحداث المزود)؛ المعاينة للقراءة السريعة فقط، والرد الكامل متاح من زر «عرض كامل».
+# OHB2-CHAT-DASHBOARD-AGENT-REPLY-FIVE-LINES-REMEDIATION: حد البرومبت كما هو بلا
+# تغيير (سطران مرئيان — البرومبت يُعرض كما كان بالضبط)؛ حد رد الـ agent بقى
+# خمسة أسطر مرئية. سطر الحالة خارج ميزانية أي معاينة دائمًا.
+PREVIEW_PROMPT_LINES = 2
+PREVIEW_REPLY_LINES = 5
 PREVIEW_CHARS_PER_LINE = 45
 _REPLY_LABEL = "\n\nرد الـ agent:\n"
 _NO_REPLY = "لسه مفيش رد."
@@ -223,35 +226,35 @@ def format_conversation(conv: dict, reply: str | None) -> str:
     return "\n".join(lines) + status_footer(conv)
 
 
-def _preview_text(text: str | None) -> tuple[str, bool]:
-    """معاينة مدمجة من سطرين مرئيين كحد أقصى؛ ترجّع (النص، هل اتقص).
+def _preview_text(text: str | None, max_visual_lines: int) -> tuple[str, bool]:
+    """معاينة مدمجة بحد `max_visual_lines` سطرًا مرئيًا كحد أقصى؛ (النص، هل اتقص).
 
     السطر المرئي يُقدَّر بـ `PREVIEW_CHARS_PER_LINE` حرف: سطر مصدر أطول من كده
-    بيستهلك أكتر من سطر مرئي واحد، فالنص الطويل أحادي السطر بيتقص لمعاينة
-    سطرين برضه. القص على الحروف الخام **قبل** الهروب (HTML) فما تتقسمش كيانات
+    بيستهلك أكتر من سطر مرئي واحد، فالنص الطويل أحادي السطر بيتقص لحد الأسطر
+    المسموح برضه. القص على الحروف الخام **قبل** الهروب (HTML) فما تتقسمش كيانات
     الهروب (`&lt;` إلخ) أبدًا. الدالة نقية: بترجّع مقطعًا جديدًا والأصل محفوظ
     عند المستدعي/المصدر ولا يتغيّر.
     """
     normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     if not normalized:
         return "", False
-    budget = PREVIEW_MAX_LINES * PREVIEW_CHARS_PER_LINE
+    budget = max_visual_lines * PREVIEW_CHARS_PER_LINE
     lines = normalized.split("\n")
     out: list[str] = []
     used = 0
     cut = False
     for line in lines:
-        if used >= PREVIEW_MAX_LINES:
+        if used >= max_visual_lines:
             cut = True
             break
-        remaining = PREVIEW_MAX_LINES - used
+        remaining = max_visual_lines - used
         visual = max(1, -(-len(line) // PREVIEW_CHARS_PER_LINE))
         if visual <= remaining:
             out.append(line)
             used += visual
         else:
             out.append(line[: remaining * PREVIEW_CHARS_PER_LINE].rstrip())
-            used = PREVIEW_MAX_LINES
+            used = max_visual_lines
             cut = True
             break
     preview = "\n".join(out)
@@ -311,7 +314,7 @@ def format_conversation_view(conv: dict, user_text: str | None, reply: str | Non
     footer = status_footer(conv, always=True)
     user_block = ""
     if user_text and user_text.strip():
-        preview, _ = _preview_text(user_text)
+        preview, _ = _preview_text(user_text, PREVIEW_PROMPT_LINES)
         if preview:
             user_block = (
                 "\n\nآخر برومت منك:\n<blockquote>"
@@ -319,7 +322,7 @@ def format_conversation_view(conv: dict, user_text: str | None, reply: str | Non
                 + "</blockquote>"
             )
     if reply and reply.strip():
-        preview, cut = _preview_text(reply)
+        preview, cut = _preview_text(reply, PREVIEW_REPLY_LINES)
         reply_block = (
             _REPLY_LABEL + "<blockquote>" + escape_html(preview) + "</blockquote>"
         )

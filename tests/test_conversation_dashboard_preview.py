@@ -3,7 +3,7 @@
 عقد عرض الشات (المصدر الوحيد: `bot.messages.format_conversation_view` عبر
 `bot.keyboards.conversation_view_text`، للفتح الصريح والتحديث التلقائي معًا):
 - آخر برومبت في بلوك اقتباس (`<blockquote>`) بمعاينة ≤ سطرين مرئيين + «…».
-- آخر رد في بلوك اقتباس منفصل بنفس قاعدة السطرين.
+- آخر رد في بلوك اقتباس منفصل بحد خمسة أسطر مرئية («…» عند تجاوزها).
 - سطر الحالة (`الحالة: ...` من `get_status`/`state_label`) **مباشرة تحت** اقتباس
   الرد وبره أي بلوك — دائم الظهور (حتى لو الحالة غير متاحة: «غير متاحة حاليًا»)،
   ولا يتأثر أبدًا بقصّ المعاينة.
@@ -22,7 +22,8 @@ import bot.handlers as h
 from bot import keyboards as kb
 from bot.messages import (
     PREVIEW_CHARS_PER_LINE,
-    PREVIEW_MAX_LINES,
+    PREVIEW_PROMPT_LINES,
+    PREVIEW_REPLY_LINES,
     TELEGRAM_LIMIT,
     _preview_text,
     format_conversation_view,
@@ -67,7 +68,7 @@ def test_long_multiline_prompt_truncated_to_two_visual_lines():
     prompt = "السطر الأول\nالسطر الثاني\nالسطر الثالث\nالسطر الرابع"
     text, _ = format_conversation_view(RUNNING, prompt, "رد")
     block = _blocks(text)[0]
-    assert _visual_lines(block) <= PREVIEW_MAX_LINES
+    assert _visual_lines(block) <= PREVIEW_PROMPT_LINES
     assert block.endswith("…")
     assert "السطر الأول" in block
     assert "السطر الثالث" not in block
@@ -76,18 +77,18 @@ def test_long_multiline_prompt_truncated_to_two_visual_lines():
 def test_long_single_line_prompt_truncated_to_two_visual_lines():
     text, _ = format_conversation_view(RUNNING, "ب" * 5000, "رد")
     block = _blocks(text)[0]
-    assert _visual_lines(block) <= PREVIEW_MAX_LINES
+    assert _visual_lines(block) <= PREVIEW_PROMPT_LINES
     assert block.endswith("…")
-    assert block.count("ب") <= PREVIEW_MAX_LINES * PREVIEW_CHARS_PER_LINE
+    assert block.count("ب") <= PREVIEW_PROMPT_LINES * PREVIEW_CHARS_PER_LINE
 
 
 # --------------------------------------------------------------------------- #
 # 3) رد طويل ⇒ سطران مرئيان + «…» وreply_cut=True (زر «عرض كامل»)
 # --------------------------------------------------------------------------- #
-def test_long_response_truncated_to_two_visual_lines_and_cut_flag():
+def test_long_response_truncated_to_five_visual_lines_and_cut_flag():
     text, cut = format_conversation_view(RUNNING, "برومبت", "ر" * 5000)
     block = _blocks(text)[1]
-    assert _visual_lines(block) <= PREVIEW_MAX_LINES
+    assert _visual_lines(block) <= PREVIEW_REPLY_LINES
     assert block.endswith("…")
     assert cut is True
 
@@ -97,11 +98,12 @@ def test_long_response_truncated_to_two_visual_lines_and_cut_flag():
 # --------------------------------------------------------------------------- #
 def test_both_long_truncated_independently():
     prompt = "\n".join(f"برومبت سطر {i}" for i in range(5))
-    reply = "\n".join(f"رد سطر {i}" for i in range(5))
+    reply = "\n".join(f"رد سطر {i}" for i in range(7))
     text, cut = format_conversation_view(RUNNING, prompt, reply)
     first, second = _blocks(text)
-    assert _visual_lines(first) <= PREVIEW_MAX_LINES and first.endswith("…")
-    assert _visual_lines(second) <= PREVIEW_MAX_LINES and second.endswith("…")
+    assert _visual_lines(first) <= PREVIEW_PROMPT_LINES and first.endswith("…")
+    assert _visual_lines(second) <= PREVIEW_REPLY_LINES and second.endswith("…")
+    assert "رد سطر 4" in second and "رد سطر 5" not in second
     assert cut is True
 
 
@@ -260,29 +262,29 @@ def test_arabic_rtl_multiline_preserved():
 # 15) حدود الأسطر: قص عند حد السطر بالضبط، CRLF، وفارغ
 # --------------------------------------------------------------------------- #
 def test_preview_line_boundaries():
-    # سطران قصيران بالضبط ⇒ بلا قص.
-    assert _preview_text("أول\nثاني") == ("أول\nثاني", False)
-    # ثلاثة أسطر ⇒ سطران + «…»، والثالث غائب.
-    preview, cut = _preview_text("أول\nثاني\nثالث")
+    # وضع البرومبت (سطران) — بلا تغيير عن المهمة السابقة.
+    assert _preview_text("أول\nثاني", PREVIEW_PROMPT_LINES) == ("أول\nثاني", False)
+    preview, cut = _preview_text("أول\nثاني\nثالث", PREVIEW_PROMPT_LINES)
     assert cut is True and preview.endswith("…")
     assert "أول" in preview and "ثاني" in preview and "ثالث" not in preview
-    assert _visual_lines(preview) <= PREVIEW_MAX_LINES
-    # سطر واحد بطول سطرين مرئيين بالضبط (90) ⇒ بلا قص؛ 91 ⇒ قص وبقاء سطرين.
-    exact = "x" * (PREVIEW_MAX_LINES * PREVIEW_CHARS_PER_LINE)
-    assert _preview_text(exact) == (exact, False)
-    over = "x" * (PREVIEW_MAX_LINES * PREVIEW_CHARS_PER_LINE + 1)
-    preview, cut = _preview_text(over)
+    assert _visual_lines(preview) <= PREVIEW_PROMPT_LINES
+    # وضع الرد (خمسة أسطر) — نفس القواعد بحد الخمسة.
+    five = "\n".join(["أ", "ب", "ج", "د", "هـ"])
+    assert _preview_text(five, PREVIEW_REPLY_LINES) == (five, False)
+    preview, cut = _preview_text(five + "\nو", PREVIEW_REPLY_LINES)
     assert cut is True and preview.endswith("…")
-    assert _visual_lines(preview) <= PREVIEW_MAX_LINES
-    # سطران كلٌّ بطول سطر مرئي واحد + ثالث ⇒ قص دون تجاوز السطرين بعد «…».
-    boundary = "y" * PREVIEW_CHARS_PER_LINE + "\n" + "z" * PREVIEW_CHARS_PER_LINE + "\nw"
-    preview, cut = _preview_text(boundary)
-    assert cut is True
-    assert _visual_lines(preview) <= PREVIEW_MAX_LINES
-    # CRLF تُطبَّع، والفارغ/المسافات ⇒ ("", False).
-    assert _preview_text("أ\r\nب") == ("أ\nب", False)
-    assert _preview_text(None) == ("", False)
-    assert _preview_text("   \n  ") == ("", False)
+    assert _visual_lines(preview) <= PREVIEW_REPLY_LINES
+    # سطر واحد بطول خمسة أسطر مرئية بالضبط (225) ⇒ بلا قص؛ 226 ⇒ قص وبقاء خمسة.
+    exact = "x" * (PREVIEW_REPLY_LINES * PREVIEW_CHARS_PER_LINE)
+    assert _preview_text(exact, PREVIEW_REPLY_LINES) == (exact, False)
+    over = "x" * (PREVIEW_REPLY_LINES * PREVIEW_CHARS_PER_LINE + 1)
+    preview, cut = _preview_text(over, PREVIEW_REPLY_LINES)
+    assert cut is True and preview.endswith("…")
+    assert _visual_lines(preview) <= PREVIEW_REPLY_LINES
+    # CRLF تُطبَّع، والفارغ/المسافات ⇒ ("", False) في الوضعين.
+    assert _preview_text("أ\r\nب", PREVIEW_REPLY_LINES) == ("أ\nب", False)
+    assert _preview_text(None, PREVIEW_REPLY_LINES) == ("", False)
+    assert _preview_text("   \n  ", PREVIEW_PROMPT_LINES) == ("", False)
 
 
 # --------------------------------------------------------------------------- #
@@ -290,8 +292,12 @@ def test_preview_line_boundaries():
 # --------------------------------------------------------------------------- #
 def test_reply_cut_contract_for_navigation():
     _, short_cut = kb.conversation_view_text(RUNNING, "ب", "رد قصير", conversation_id="c1")
+    _, five_line_cut = kb.conversation_view_text(
+        RUNNING, "ب", "ر" * 150, conversation_id="c1"
+    )
     _, long_cut = kb.conversation_view_text(RUNNING, "ب", "ر" * 500, conversation_id="c1")
     assert short_cut is False
+    assert five_line_cut is False  # 150 حرفًا = ضمن أسطر الرد الخمسة المرئية
     assert long_cut is True
 
 
@@ -360,3 +366,89 @@ def test_delivery_html_ready_passes_through_without_double_escape():
     raw_query = _CaptureQuery()
     assert asyncio.run(h._edit_or_send(raw_query, "نص <b>", 1, None)) is True
     assert raw_query.sent_text == "نص &lt;b&gt;"
+
+
+# --------------------------------------------------------------------------- #
+# OHB2-CHAT-DASHBOARD-AGENT-REPLY-FIVE-LINES-REMEDIATION
+# --------------------------------------------------------------------------- #
+def test_user_prompt_remains_exactly_unchanged():
+    """البرومبت كما هو بالضبط: حد السطرين الحالي لم يتغير في هذه المهمة."""
+    prompt = "السطر الأول\nالسطر الثاني\nالسطر الثالث"
+    text, _ = format_conversation_view(RUNNING, prompt, "رد")
+    assert _blocks(text)[0] == "السطر الأول\nالسطر الثاني …"
+    # برومبت قصير يظهر كاملًا كما هو.
+    short, _ = format_conversation_view(RUNNING, "برومبت قصير", "رد")
+    assert _blocks(short)[0] == "برومبت قصير"
+    # بلوك البرومبت مستقل عن تغيّر الرد والحالة (لم يُمسّ بخمسة أسطر الرد).
+    other, _ = format_conversation_view(
+        {"title": "شات", "execution_status": "finished"}, prompt, "رد تاني خالص"
+    )
+    assert _blocks(other)[0] == _blocks(text)[0]
+
+
+def test_agent_response_one_line():
+    text, cut = format_conversation_view(RUNNING, "برومبت", "رد من سطر واحد")
+    assert _blocks(text)[1] == "رد من سطر واحد"
+    assert cut is False
+
+
+def test_agent_response_exactly_five_lines_no_truncation():
+    reply = "\n".join(f"سطر الرد {i}" for i in range(1, 6))
+    text, cut = format_conversation_view(RUNNING, "برومبت", reply)
+    block = _blocks(text)[1]
+    assert block == reply
+    assert "…" not in block
+    assert _visual_lines(block) == PREVIEW_REPLY_LINES
+    assert cut is False
+
+
+def test_agent_response_six_lines_truncated_to_five():
+    lines = [f"سطر الرد {i}" for i in range(1, 8)]
+    text, cut = format_conversation_view(RUNNING, "برومبت", "\n".join(lines))
+    block = _blocks(text)[1]
+    assert _visual_lines(block) <= PREVIEW_REPLY_LINES
+    assert block.endswith("…")
+    assert "سطر الرد 5" in block
+    assert "سطر الرد 6" not in block
+    assert cut is True
+
+
+def test_truncation_marker_stays_within_five_lines():
+    # خمس أسطر ممتلئة بالضبط + سادس: العلامة «…» داخل ميزانية الخمسة لا سادسًا.
+    reply = "\n".join(["y" * PREVIEW_CHARS_PER_LINE] * 5 + ["سادس"])
+    text, cut = format_conversation_view(RUNNING, "برومبت", reply)
+    block = _blocks(text)[1]
+    assert cut is True
+    assert block.endswith("…")
+    assert _visual_lines(block) <= PREVIEW_REPLY_LINES
+
+
+def test_status_not_counted_toward_five_line_budget():
+    reply = "\n".join(f"سطر {i}" for i in range(1, 6))  # خمسة أسطر بالضبط
+    text, _ = format_conversation_view(RUNNING, "برومبت", reply)
+    block = _blocks(text)[1]
+    assert _visual_lines(block) == 5  # كاملة، والحالة لم تُقتطع منها أبدًا
+    quote_end = text.rindex("</blockquote>") + len("</blockquote>")
+    assert text[quote_end:text.index("الحالة:")] == "\n\n"
+    assert text.rstrip().endswith("الحالة: شغال 🟢")
+
+
+def test_full_response_button_present_when_reply_cut():
+    markup = kb.conversation_actions(
+        "c1", has_reply=True, reply_cut=True, refs=lambda family: "probe-ref"
+    )
+    texts = [b.text for row in markup.inline_keyboard for b in row]
+    assert kb.FULL_REPLY in texts  # «عرض كامل» — الوصول للرد الأصلي الكامل
+
+
+def test_arabic_five_line_response_preserved_verbatim():
+    reply = (
+        "الخطوة الأولى: فحص السجلات\n"
+        "الخطوة الثانية: تحديد السبب\n"
+        "الخطوة الثالثة: تطبيق الإصلاح\n"
+        "الخطوة الرابعة: إعادة الاختبار\n"
+        "الخطوة الخامسة: التأكد من النتيجة"
+    )
+    text, cut = format_conversation_view(RUNNING, "برومبت", reply)
+    assert _blocks(text)[1] == reply
+    assert cut is False

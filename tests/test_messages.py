@@ -165,7 +165,8 @@ def test_format_conversation_includes_pr_link():
 # =====================================================================
 from bot.messages import (  # noqa: E402
     PREVIEW_CHARS_PER_LINE,
-    PREVIEW_MAX_LINES,
+    PREVIEW_PROMPT_LINES,
+    PREVIEW_REPLY_LINES,
     TELEGRAM_LIMIT,
     format_conversation_view,
 )
@@ -175,7 +176,7 @@ FOOTER = ""  # إرشاد التوجيه اتشال من رسالة فتح ال�
 
 # OHB2-CHAT-DASHBOARD-COMPACT-PREVIEW-REMEDIATION: دالة `truncate` القديمة
 # (قص بعدد الحروف) اتشالت — كانت مستخدمة بس في عرض الشات — وحلّت محلها معاينة
-# سطرين مرئيين (`_preview_text`). اختبارات المعاينة الجديدة في
+# أسطر مرئية (`_preview_text` بحدود البرومبت/الرد). اختبارات المعاينة في
 # tests/test_conversation_dashboard_preview.py.
 
 
@@ -217,7 +218,7 @@ def test_view_long_prompt_is_truncated():
     conv = {"title": "شات", "execution_status": "running"}
     out, _ = format_conversation_view(conv, "ب" * 5000, None)
     # معاينة البرومت محصورة بسطرين مرئيين (مش النص الكامل)، والحالة تحتها ظاهرة.
-    assert out.count("ب") <= PREVIEW_MAX_LINES * PREVIEW_CHARS_PER_LINE
+    assert out.count("ب") <= PREVIEW_PROMPT_LINES * PREVIEW_CHARS_PER_LINE
     assert "…" in out
     assert out.rstrip().endswith("الحالة: شغال 🟢")
 
@@ -229,14 +230,14 @@ def test_view_very_long_title_stays_within_limit_with_footer():
     assert len(out) + len(FOOTER) <= TELEGRAM_LIMIT
 
 
-def test_view_reply_preview_two_lines_even_with_large_header():
-    # OHB2-CHAT-DASHBOARD-COMPACT-PREVIEW-REMEDIATION: عقد جديد — معاينة الرد
-    # سطرين مرئيين كحد أقصى دايمًا (أُلغي حد/أرضية الحروف القديم)، لكنها بتفضل
-    # معاينة جوهرية مش تافهة، والحالة تحتها ظاهرة دائمًا.
+def test_view_reply_preview_five_lines_even_with_large_header():
+    # OHB2-CHAT-DASHBOARD-AGENT-REPLY-FIVE-LINES-REMEDIATION: معاينة الرد خمسة
+    # أسطر مرئية كحد أقصى دايمًا (والبرومبت لسه سطرين كما كان)، والحالة تحتها
+    # ظاهرة دائمًا ولا تدخل في ميزانية الأسطر.
     conv = {"title": "ع" * 100, "execution_status": "running"}
     out, cut = format_conversation_view(conv, None, "ر" * 5000)
     assert cut is True
-    assert PREVIEW_MAX_LINES * PREVIEW_CHARS_PER_LINE >= out.count("ر") >= 80
+    assert PREVIEW_REPLY_LINES * PREVIEW_CHARS_PER_LINE >= out.count("ر") >= 200
     assert out.rstrip().endswith("الحالة: شغال 🟢")
     assert len(out) <= TELEGRAM_LIMIT
 
