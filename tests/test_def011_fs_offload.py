@@ -248,15 +248,38 @@ def test_T5_sqlite_calls_stay_on_loop_thread_during_store_async(tmp_path):
     )
 
 
+def _worker_boundary_violations(path, chunks, cap) -> list[str]:
+    """انتهاكات حدّ العامل العابرة للخيط: مسار/قطع بايت/سقف `int` فقط.
+
+    دلالي بالكامل (F-07): لا يعتمد على أي اسم حقل خاص في المخزن — أي
+    نسخة ``Database`` بين الوسائط انتهاك صريح مهما كان اسم حاملها.
+    """
+    violations = []
+    if isinstance(path, Database) or not isinstance(path, Path):
+        violations.append("path")
+    if isinstance(cap, Database) or type(cap) is not int:
+        violations.append("cap")
+    try:
+        items = list(chunks)
+    except TypeError:
+        violations.append("chunks")
+    else:
+        if any(
+            isinstance(c, Database)
+            or not isinstance(c, (bytes, bytearray, memoryview))
+            for c in items
+        ):
+            violations.append("chunks")
+    return violations
+
+
 def test_T6_no_database_object_crosses_to_worker_thread(tmp_path):
     """T-6: الخيط العامل ما بيمسكش أي كائن قاعدة — الوظيفة المنقولة بتاخد مسار/بايتات بس.
 
-    الحدّ الحالي للملكية: ``StagingStore`` بيحتفظ بالـ Database عبر الحامل
-    الوحيد ``_staging_db`` (بورت ``AttachmentStagingStore``)، ومفيش أي حامل
-    مباشر باسم ``_db``. القياس القديم ``hasattr(store, "_db")`` بقى فارغًا بعد
-    إعادة التسمية (وكمان نتيجته ما كانتش بتتأكَّد أصلًا)؛ الاستبدال هنا
-    بيثبّت مجموعة الحوامل الحالية ويثبّت إن وسائط العامل مسار/قطع/سقف فقط
-    بلا أي نسخة ``Database``.
+    الاستبدال الدلالي (F-07): بدل ربط الاختبار باسم الحقل الخاص الحالي،
+    بنتحقق من الحدّ نفسه — الوسائط العابرة للعامل أنواع FS معتمَدة فقط
+    وبلا أي نسخة ``Database``، وبقيم مقصودة صريحة. المخزن نفسه على خيط
+    الحلقة بيحتفظ بالـ Database كمالك شرعي؛ ده مش عبور للعامل.
     """
     db, store = make_store(tmp_path)
     add_batch(db)
@@ -264,14 +287,10 @@ def test_T6_no_database_object_crosses_to_worker_thread(tmp_path):
     captured = {}
 
     def fake_write(path, chunks, cap):
-        # نسجّل ما هو متاح للخيط العامل: لازم يكون مسار/قطع/سقف فقط.
-        captured["args"] = (type(path).__name__, cap)
-        captured["holders"] = [
-            name for name in ("_db", "_staging_db") if hasattr(store, name)
-        ]
-        captured["args_carry_db"] = any(
-            isinstance(arg, Database) for arg in (path, chunks, cap)
-        )
+        # نسجّل الوسائط الفعلية كما وصلت الخيط العامل.
+        captured["path"] = path
+        captured["chunks"] = list(chunks)
+        captured["cap"] = cap
         return 0  # صفر بايت ⇒ رفض نظيف بلا كتابة
 
     store._write_to_path = fake_write
@@ -280,14 +299,66 @@ def test_T6_no_database_object_crosses_to_worker_thread(tmp_path):
         return await store.store_async(**_store_kwargs())
 
     res = asyncio.run(run())
-    # الوظيفة المنقولة بتاخد مسار/سقف فقط؛ مفيش تمرير لكائن القاعدة.
-    assert captured["args"][0] == "PosixPath"
-    assert isinstance(captured["args"][1], int)
-    # الحامل الحالي الوحيد هو `_staging_db`؛ عودة `_db` المباشر أو إعادة
-    # تسمية الحامل من غير تحديث هتكسّر التأكيد ده (نفس أسماء F-01 في
-    # tests/test_db_thread_affinity.py).
-    assert captured["holders"] == ["_staging_db"]
-    assert captured["args_carry_db"] is False
+    assert _worker_boundary_violations(
+        captured["path"], captured["chunks"], captured["cap"]
+    ) == []
+    # قيم مقصودة صريحة: مسار داخل جذر الـ staging، قطع البايت الفعلية، سقف موجب.
+    assert captured["path"].is_relative_to(store.root)
+    assert captured["chunks"] == [b"hello"]
+    assert captured["cap"] > 0
+    assert res.status is StageStatus.REJECTED_EMPTY
+
+
+def test_T6c_forbidden_database_argument_fails_boundary(tmp_path):
+    """T-6c: تمرير `Database` كوسيط عامل يُرفض صراحةً في أي موضع (F-07)."""
+    db, _store = make_store(tmp_path)
+    good_path = tmp_path / "f"
+    assert _worker_boundary_violations(db, [b"x"], 1) == ["path"]
+    assert _worker_boundary_violations(good_path, [b"x"], db) == ["cap"]
+    assert _worker_boundary_violations(good_path, [db], 1) == ["chunks"]
+    assert _worker_boundary_violations(good_path, [b"x"], 1) == []
+
+
+def test_T6d_harmless_private_rename_keeps_boundary(tmp_path):
+    """T-6d: إعادة تسمية حقل الـ Database الخاص ما بتكسرش حدّ العامل (F-07).
+
+    بننقل مرجع الـ Database إلى اسم خاص جديد مع `__getattr__` يخدم
+    القراءات الداخلية كما هي — محاكاة أمينة لإعادة تسمية خاصة غير
+    ضارة. الاستبدال الدلالي ما بيبصّش على الأسماء أصلًا فالحالة بتفضل
+    خضراء، بينما ربط الاسم الحرفي كان هيتكسر شكليًّا هنا.
+    """
+    db_path = str(tmp_path / "state.sqlite3")
+    db = Database(db_path)
+
+    class RenamedHolderStore(StagingStore):
+        def __getattr__(self, name):
+            if name == "_staging_db":
+                return self.__dict__["_renamed_db_ref"]
+            raise AttributeError(name)
+
+    store = RenamedHolderStore(db, db_path, clock=lambda: _TEST_NOW)
+    store._renamed_db_ref = store.__dict__.pop("_staging_db")
+    assert "_staging_db" not in store.__dict__
+    assert store._staging_db is db  # القراءات الداخلية شغالة عبر الاسم الجديد
+
+    add_batch(db)
+    captured = {}
+
+    def fake_write(path, chunks, cap):
+        captured["path"] = path
+        captured["chunks"] = list(chunks)
+        captured["cap"] = cap
+        return 0
+
+    store._write_to_path = fake_write
+
+    async def run():
+        return await store.store_async(**_store_kwargs())
+
+    res = asyncio.run(run())
+    assert _worker_boundary_violations(
+        captured["path"], captured["chunks"], captured["cap"]
+    ) == []
     assert res.status is StageStatus.REJECTED_EMPTY
 
 
@@ -298,6 +369,8 @@ def test_T6b_worker_function_receives_no_db_reference(tmp_path):
     params = set(inspect.signature(StagingStore._store_write).parameters)
     assert params == {"self", "path", "chunks", "cap", "item_id", "token"}
     assert "db" not in params and "_db" not in params
+    write_params = set(inspect.signature(StagingStore._write_to_path).parameters)
+    assert write_params == {"self", "path", "chunks", "cap"}
 
 
 # --------------------------------------------------------------------------

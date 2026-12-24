@@ -26,6 +26,10 @@ Known static-analysis limitations (documented, not hidden):
   * ``getattr(obj, name)`` dispatch, decorators that wrap the callable, and
     callables imported from another module are not followed;
   * ``loop.run_in_executor`` and ``ThreadPoolExecutor.submit`` are not matched;
+  * ``self._attachment_store`` is classified per owning class: a direct
+    ``Database`` port in ``AttachmentReaper`` (``db: AttachmentStore``) but a
+    ``StagingStore`` file-I/O wrapper in ``OutboxWorker``. An unverified class
+    using that attribute name is treated conservatively as a direct holder;
   * a database reached through an attribute not in ``DB_HOLDER_ATTRS`` (for
     example ``self._store._db``) is not detected;
   * this guard proves the *code shape* only. Runtime proof that SQLite stays on
@@ -35,6 +39,7 @@ Known static-analysis limitations (documented, not hidden):
 from __future__ import annotations
 
 import ast
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -44,6 +49,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 RUNTIME_SOURCES = [*sorted((REPO_ROOT / "bot").rglob("*.py")), REPO_ROOT / "main.py"]
 
 # Names that hold the single SQLite connection / ``Database`` instance.
+# Every name here is an *unambiguous* direct holder across the codebase:
+# legacy names plus the renamed SOLID R1 port holders ``StagingStore``'s
+# ``_staging_db`` (``db: AttachmentStagingStore``) and ``AttachmentService``'s
+# ``_intake_store`` (``db: AttachmentIntakeStore``) in bot/attachments.py.
 DB_HOLDER_ATTRS = frozenset(
     {
         "_db",
@@ -54,16 +63,50 @@ DB_HOLDER_ATTRS = frozenset(
         "conn",
         "_connection",
         "connection",
-        # Renamed Database-port holders (SOLID R1 Phases 1-2): ``StagingStore``,
-        # ``AttachmentService`` and ``AttachmentReaper`` in bot/attachments.py,
-        # plus the outbox delivery worker's attachment store in bot/outbox.py.
-        # Touching any of them is touching the single Database connection.
-        "_attachment_store",
         "_staging_db",
         "_intake_store",
     }
 )
 DB_HOLDER_NAMES = frozenset({"db", "database", "conn", "connection"})
+
+# ``_attachment_store`` is deliberately absent from DB_HOLDER_ATTRS: the same
+# attribute name carries two different ownership roles —
+#   * ``AttachmentReaper._attachment_store`` holds the ``Database`` itself
+#     through the ``AttachmentStore`` port (direct holder);
+#   * ``OutboxWorker._attachment_store`` holds a ``StagingStore`` — a
+#     file-I/O wrapper whose ``read()`` surface (the ``StagedAttachmentReader``
+#     protocol the outbox actually consumes) never touches SQLite.
+# Classification is therefore per owning class (see ``_Index`` below and the
+# production-wiring consistency test). For a class with no verified evidence,
+# the name stays conservatively treated as a direct holder.
+AMBIGUOUS_HOLDER_ATTRS = frozenset({"_attachment_store"})
+
+# Parameter annotations that mark ``self.<attr> = <param>`` as a direct
+# Database-port holder, and the production staging-wrapper type.
+DIRECT_DB_PORT_TYPES = frozenset(
+    {"Database", "AttachmentStore", "AttachmentStagingStore", "AttachmentIntakeStore"}
+)
+STAGING_WRAPPER_TYPES = frozenset({"StagingStore"})
+
+# Verified against the production wiring (pinned by
+# test_holder_classification_matches_production_wiring): do not edit these
+# without re-verifying bot/attachments.py, bot/outbox.py and bot/app.py.
+VERIFIED_DIRECT_HOLDERS = frozenset(
+    {
+        ("StagingStore", "_staging_db"),
+        ("AttachmentService", "_intake_store"),
+        ("AttachmentReaper", "_attachment_store"),
+    }
+)
+VERIFIED_WRAPPER_HOLDERS = frozenset(
+    {
+        # bot/app.py constructs one StagingStore and hands it to both the
+        # handlers and OutboxWorker(attachment_store=...); OutboxWorker only
+        # forwards it as a StagedAttachmentReader (file reads on the loop
+        # thread). It is NOT a Database holder.
+        ("OutboxWorker", "_attachment_store"),
+    }
+)
 SQLITE_MODULE = "sqlite3"
 
 OFFLOAD_ATTRS = frozenset({"run_sync", "run_in_threadpool", "to_thread"})
@@ -92,6 +135,19 @@ class OffloadSite:
     touches_db: bool
 
 
+def _annotation_type_names(ann: ast.AST | None) -> set[str]:
+    """Type names mentioned by an annotation (handles strings/unions)."""
+    if ann is None:
+        return set()
+    names: set[str] = set()
+    for node in ast.walk(ann):
+        if isinstance(node, ast.Name):
+            names.add(node.id)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            names.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", node.value))
+    return names
+
+
 class _Index:
     """Maps callables by name/class and records each function's owning class."""
 
@@ -99,6 +155,11 @@ class _Index:
         self.funcs: dict[str, list[ast.AST]] = {}
         self.methods: dict[tuple[str, str], list[ast.AST]] = {}
         self.owning_class: dict[int, str | None] = {}
+        # Per-class Database-holder classification for ambiguous attribute
+        # names (see AMBIGUOUS_HOLDER_ATTRS): derived from __init__ parameter
+        # annotations, then reconciled with the verified production registry.
+        self.direct_holders: dict[str, frozenset[str]] = {}
+        self.wrapper_holders: dict[str, frozenset[str]] = {}
         self._walk(tree, None)
 
     def _walk(self, node: ast.AST, cls: str | None) -> None:
@@ -121,6 +182,59 @@ class _Index:
                 self._walk(item, node.name)
             else:
                 self._walk(item, node.name)
+
+    def _derive_holders(self, node: ast.ClassDef) -> None:
+        """Classify ``self.<attr> = <param>`` assignments from ``__init__``.
+
+        A parameter annotated with a Database-port type makes the attribute a
+        direct holder for this class; one annotated with the staging-wrapper
+        type makes it a file-I/O wrapper. The verified production registry
+        then wins over derivation (``OutboxWorker``'s parameter is
+        unannotated in production, so derivation alone cannot classify it).
+        """
+        direct: set[str] = set()
+        wrapper: set[str] = set()
+        for item in node.body:
+            if not (
+                isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and item.name == "__init__"
+            ):
+                continue
+            ann_by_param = {
+                arg.arg: _annotation_type_names(arg.annotation)
+                for arg in (*item.args.args, *item.args.kwonlyargs)
+                if arg.annotation is not None
+            }
+            for stmt in ast.walk(item):
+                targets: list[ast.AST] = []
+                value: ast.AST | None = None
+                if isinstance(stmt, ast.Assign):
+                    targets, value = list(stmt.targets), stmt.value
+                elif isinstance(stmt, ast.AnnAssign):
+                    targets, value = [stmt.target], stmt.value
+                if not (isinstance(value, ast.Name) and value.id in ann_by_param):
+                    continue
+                ann_names = ann_by_param[value.id]
+                for target in targets:
+                    if not (
+                        isinstance(target, ast.Attribute)
+                        and isinstance(target.value, ast.Name)
+                        and target.value.id == "self"
+                    ):
+                        continue
+                    if ann_names & DIRECT_DB_PORT_TYPES:
+                        direct.add(target.attr)
+                    elif ann_names & STAGING_WRAPPER_TYPES:
+                        wrapper.add(target.attr)
+        for cls_name, attr in VERIFIED_DIRECT_HOLDERS:
+            if cls_name == node.name:
+                direct.add(attr)
+        for cls_name, attr in VERIFIED_WRAPPER_HOLDERS:
+            if cls_name == node.name:
+                wrapper.add(attr)
+                direct.discard(attr)
+        self.direct_holders[node.name] = frozenset(direct)
+        self.wrapper_holders[node.name] = frozenset(wrapper)
 
     def method(self, cls: str | None, name: str) -> list[ast.AST]:
         return self.methods.get((cls, name), [])
@@ -158,13 +272,33 @@ def _is_offload(call: ast.Call) -> bool:
     return False
 
 
-def _expr_touches_db(expr: ast.AST | None) -> bool:
+def _is_db_holder_attr(idx: _Index, cls: str | None, attr: str) -> bool:
+    """True if ``self.<attr>`` in class ``cls`` is a direct Database holder.
+
+    Resolution order: unambiguous global names are always direct; a verified
+    (or annotation-derived) staging wrapper is never direct; a verified or
+    annotation-derived direct port holder is direct; an ambiguous name in an
+    unverified class stays conservatively direct.
+    """
+    if attr in DB_HOLDER_ATTRS:
+        return True
+    if cls is not None:
+        if (cls, attr) in VERIFIED_WRAPPER_HOLDERS or attr in idx.wrapper_holders.get(
+            cls, frozenset()
+        ):
+            return False
+        if attr in idx.direct_holders.get(cls, frozenset()):
+            return True
+    return attr in AMBIGUOUS_HOLDER_ATTRS
+
+
+def _expr_touches_db(expr: ast.AST | None, idx: _Index, cls: str | None) -> bool:
     """True if the expression itself references a DB holder (e.g. ``db.x``)."""
     if expr is None:
         return False
     for node in ast.walk(expr):
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-            if node.value.id == "self" and node.attr in DB_HOLDER_ATTRS:
+            if node.value.id == "self" and _is_db_holder_attr(idx, cls, node.attr):
                 return True
             if node.value.id in DB_HOLDER_NAMES:
                 return True
@@ -181,7 +315,7 @@ def _body_touches_db(
         return False
     seen = seen | {id(node)}
     for child in ast.walk(node):
-        if _expr_touches_db(child):
+        if _expr_touches_db(child, idx, cls):
             return True
         if isinstance(child, ast.Call):
             func = child.func
@@ -256,7 +390,7 @@ def scan_source(source: str, relpath: str = "<synthetic>") -> list[OffloadSite]:
         cls = idx.owning_class.get(id(enclosing)) if enclosing is not None else None
         arg = node.args[0] if node.args else None
         kind, target = _classify(arg, idx, cls)
-        touches = _expr_touches_db(arg)
+        touches = _expr_touches_db(arg, idx, cls)
         if not touches and kind == "repo":
             touches = _body_touches_db(target, idx, cls, frozenset(), 0)
         sites.append(
@@ -405,13 +539,27 @@ from anyio import to_thread
 async def run(conn):
     await to_thread.run_sync(lambda: conn.execute("select 1"))
 """,
-    # Renamed Database-port holders (Phases 1-2): each snippet must be
-    # rejected; removing its attribute from DB_HOLDER_ATTRS fails its control.
+    # Renamed Database-port holders (Phases 1-2). ``_staging_db`` /
+    # ``_intake_store`` are unambiguous global names; ``_attachment_store``
+    # in an unverified class is conservatively direct (ambiguous fallback),
+    # and in a port-annotated class it is direct by derivation.
     "renamed_attachment_store": """
 import functools
 from anyio import to_thread
 
 class S:
+    def _db_work(self):
+        return self._attachment_store.list_all_attachment_batches()
+    async def run(self):
+        await to_thread.run_sync(functools.partial(self._db_work))
+""",
+    "direct_attachment_store_port": """
+import functools
+from anyio import to_thread
+
+class ReaperLike:
+    def __init__(self, db: AttachmentStore):
+        self._attachment_store = db
     def _db_work(self):
         return self._attachment_store.list_all_attachment_batches()
     async def run(self):
@@ -482,6 +630,20 @@ class S:
             return os.lstat(self._staging_root)
         await to_thread.run_sync(_worker)
 """,
+    # F-06: OutboxWorker._attachment_store is a StagingStore file-I/O
+    # wrapper (its read() surface never touches SQLite), NOT a Database
+    # holder; accessing it in a worker must not be a false positive.
+    "wrapper_staging_store_read": """
+from anyio import to_thread
+
+class OutboxWorker:
+    def __init__(self, attachment_store=None):
+        self._attachment_store = attachment_store
+    async def run(self):
+        def _worker():
+            return self._attachment_store.read("tok123", 5)
+        await to_thread.run_sync(_worker)
+""",
 }
 
 
@@ -505,19 +667,17 @@ def test_positive_control_is_accepted(name: str) -> None:
     )
 
 
-# The three Database-port holder attributes introduced by the SOLID R1
-# Phases 1-2 renames (bot/attachments.py, plus the outbox delivery worker).
+# The renamed Database-port holder attributes whose names are unambiguous
+# direct holders in every class (SOLID R1 Phases 1-2, bot/attachments.py).
 # If any name is dropped from DB_HOLDER_ATTRS, both this test and the
-# matching UNSAFE_SNIPPETS negative control above fail.
-RENAMED_DB_HOLDER_ATTRS = frozenset(
-    {"_attachment_store", "_staging_db", "_intake_store"}
-)
+# matching UNSAFE_SNIPPETS negative controls above fail.
+RENAMED_DIRECT_HOLDER_ATTRS = frozenset({"_staging_db", "_intake_store"})
 
 
-def test_renamed_db_holder_attrs_are_recognized() -> None:
-    """Renamed Database holders must be detected as database access."""
-    assert RENAMED_DB_HOLDER_ATTRS <= DB_HOLDER_ATTRS
-    for attr in sorted(RENAMED_DB_HOLDER_ATTRS):
+def test_renamed_direct_holder_attrs_are_recognized() -> None:
+    """Renamed direct Database holders must be detected as database access."""
+    assert RENAMED_DIRECT_HOLDER_ATTRS <= DB_HOLDER_ATTRS
+    for attr in sorted(RENAMED_DIRECT_HOLDER_ATTRS):
         source = f"""
 from anyio import to_thread
 
@@ -532,3 +692,134 @@ class S:
         assert sites[0].touches_db is True, (
             f"renamed holder {attr} not detected as database access: {sites}"
         )
+
+
+def test_attachment_store_classification_is_class_aware() -> None:
+    """``_attachment_store`` follows ownership, not the name alone (F-06).
+
+    Direct Database-port context and unverified classes are rejected;
+    the verified ``StagingStore`` wrapper context (``OutboxWorker``) is
+    legitimate file-I/O access and must not be a false positive.
+    """
+    direct = scan_source(
+        UNSAFE_SNIPPETS["direct_attachment_store_port"], "<class-aware:direct>"
+    )
+    assert direct and direct[0].touches_db is True, direct
+
+    wrapper = scan_source(
+        SAFE_SNIPPETS["wrapper_staging_store_read"], "<class-aware:wrapper>"
+    )
+    assert wrapper and wrapper[0].touches_db is False, wrapper
+
+    unknown = scan_source(
+        UNSAFE_SNIPPETS["renamed_attachment_store"], "<class-aware:unknown>"
+    )
+    assert unknown and unknown[0].touches_db is True, unknown
+
+
+def _class_init_facts(tree: ast.AST, cls_name: str) -> dict[str, tuple[str, set[str]]]:
+    """``{attr: (param_name, annotation_type_names)}`` from ``__init__``."""
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.ClassDef) and node.name == cls_name):
+            continue
+        facts: dict[str, tuple[str, set[str]]] = {}
+        for item in node.body:
+            if not (
+                isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and item.name == "__init__"
+            ):
+                continue
+            ann_by_param = {
+                arg.arg: _annotation_type_names(arg.annotation)
+                for arg in (*item.args.args, *item.args.kwonlyargs)
+            }
+            for stmt in ast.walk(item):
+                targets: list[ast.AST] = []
+                value: ast.AST | None = None
+                if isinstance(stmt, ast.Assign):
+                    targets, value = list(stmt.targets), stmt.value
+                elif isinstance(stmt, ast.AnnAssign):
+                    targets, value = [stmt.target], stmt.value
+                if not isinstance(value, ast.Name):
+                    continue
+                for target in targets:
+                    if (
+                        isinstance(target, ast.Attribute)
+                        and isinstance(target.value, ast.Name)
+                        and target.value.id == "self"
+                    ):
+                        facts[target.attr] = (
+                            value.id,
+                            ann_by_param.get(value.id, set()),
+                        )
+        return facts
+    raise AssertionError(f"class {cls_name} not found in production source")
+
+
+def _assigned_ctor_name(tree: ast.AST, var_name: str) -> str | None:
+    """Constructor name ``var_name`` is assigned from, or ``None``."""
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and any(
+                isinstance(t, ast.Name) and t.id == var_name for t in node.targets
+            )
+        ):
+            return node.value.func.id
+    return None
+
+
+def _outbox_attachment_store_arg(tree: ast.AST) -> str | None:
+    """Variable passed as ``attachment_store=`` to ``OutboxWorker(...)``."""
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "OutboxWorker"
+        ):
+            for kw in node.keywords:
+                if kw.arg == "attachment_store" and isinstance(kw.value, ast.Name):
+                    return kw.value.id
+    return None
+
+
+def test_holder_classification_matches_production_wiring() -> None:
+    """The registries must describe the actual production ownership (F-06).
+
+    If attachments/outbox/app wiring changes, this fails loudly instead of
+    letting the scanner classification silently drift from reality.
+    """
+    att_tree = ast.parse(
+        (REPO_ROOT / "bot" / "attachments.py").read_text(encoding="utf-8")
+    )
+    out_tree = ast.parse((REPO_ROOT / "bot" / "outbox.py").read_text(encoding="utf-8"))
+    app_tree = ast.parse((REPO_ROOT / "bot" / "app.py").read_text(encoding="utf-8"))
+
+    reaper = _class_init_facts(att_tree, "AttachmentReaper")
+    assert reaper["_attachment_store"][1] & DIRECT_DB_PORT_TYPES
+    staging = _class_init_facts(att_tree, "StagingStore")
+    assert staging["_staging_db"][1] & DIRECT_DB_PORT_TYPES
+    service = _class_init_facts(att_tree, "AttachmentService")
+    assert service["_intake_store"][1] & DIRECT_DB_PORT_TYPES
+
+    worker = _class_init_facts(out_tree, "OutboxWorker")
+    param_name, param_ann = worker["_attachment_store"]
+    assert param_name == "attachment_store"
+    assert not (param_ann & DIRECT_DB_PORT_TYPES), param_ann
+
+    var = _outbox_attachment_store_arg(app_tree)
+    assert var is not None
+    assert _assigned_ctor_name(app_tree, var) == "StagingStore"
+
+    assert ("AttachmentReaper", "_attachment_store") in VERIFIED_DIRECT_HOLDERS
+    assert ("StagingStore", "_staging_db") in VERIFIED_DIRECT_HOLDERS
+    assert ("AttachmentService", "_intake_store") in VERIFIED_DIRECT_HOLDERS
+    assert ("OutboxWorker", "_attachment_store") in VERIFIED_WRAPPER_HOLDERS
+
+    att_idx, out_idx = _Index(att_tree), _Index(out_tree)
+    assert _is_db_holder_attr(att_idx, "AttachmentReaper", "_attachment_store") is True
+    assert _is_db_holder_attr(att_idx, "StagingStore", "_staging_db") is True
+    assert _is_db_holder_attr(att_idx, "AttachmentService", "_intake_store") is True
+    assert _is_db_holder_attr(out_idx, "OutboxWorker", "_attachment_store") is False
