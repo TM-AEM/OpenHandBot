@@ -16,6 +16,8 @@ from typing import Any, Awaitable, Callable
 
 from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TelegramError
 
+from .database_ports import ControlMessageStore
+
 log = logging.getLogger(__name__)
 
 CONTROL_START = "start"
@@ -125,7 +127,7 @@ class _LockEntry:
 class ControlMessageLifecycle:
     """Serialize and persist the one active /start or /chat UI message per chat."""
 
-    def __init__(self, db, bot) -> None:
+    def __init__(self, db: ControlMessageStore, bot) -> None:
         self.db = db
         self.bot = bot
         self._locks: dict[int, _LockEntry] = {}

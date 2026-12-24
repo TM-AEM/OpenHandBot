@@ -1,3 +1,290 @@
+# PROGRESS — OHB2-SOLID-R1-PR11-F1-F2-REMEDIATION (2026-12-23)
+
+Verdict: `IMPLEMENTED_AND_VERIFIED_LOCALLY` — narrow remediation of the two
+findings from the read-only pre-merge verification of PR #11
+(`OHB2-SOLID-R1-PR11-PRE-MERGE-VERIFICATION`, verdict `CHANGES_REQUIRED`).
+No commit, push, PR update, merge or deploy in this task, pending explicit
+owner authorization; no independent review initiated (per workflow).
+
+## Baseline (verified live before editing, 2026-12-23)
+
+| Item | Value |
+|---|---|
+| PR #11 | `OPEN`, head branch `arena/44ddc4ce-openhandbot` |
+| PR head SHA | `8648d1799e0cf3098192d4c6ddcef62d4c1297c7` (unchanged since creation 2026-12-22T20:52:04Z) |
+| Base SHA | `97fbe764e6f912451e010dd165d65b4eaa97edf9` (`main`) |
+| Session branch | `arena/94345f51-openhandbot` @ `97fbe76…`, no upstream, clean tree, no stashes |
+
+Session-branch discrepancy, handled without switching branches: this session
+is based on `main`, not on the PR branch, so the exact PR-head versions of the
+seven PR files were materialized into the working tree byte-for-byte (every
+Git blob hash matched the live PR Files API; pristine copies kept outside the
+repo for delta computation). All remediation edits below are on top of those
+exact versions; the remediation-only delta vs PR head `8648d17…` is the five
+files listed under Changes. Publication to `arena/44ddc4ce-openhandbot` still
+requires the owner-authorized steps at the end of this entry.
+
+Findings reconfirmed on the exact PR versions before editing:
+F1 — `invalidate_previous_response` declared a bare `db` parameter
+(`bot/response_display.py:91-93` in the PR version) while the Phase 5 report
+claimed both response-display consumers were typed.
+F2 — the substitution tests never exercised a partial deletion failure, so the
+`note_response_delete_error` call path had no double-based proof.
+
+## Changes (remediation delta vs PR head 8648d17…)
+
+- `bot/response_display.py` — F1: `invalidate_previous_response` now declares
+  `db: ResponseDisplayStore`, matching `track_response_part`. Annotation only;
+  argument order, keyword-only parameters, defaults and return behavior are
+  unchanged (AST-verified). No `Database`, SQL, transaction or wiring change.
+- `tests/test_database_ports.py` — F2: `FakeDisplayBot` gained an optional
+  `delete_errors` mapping (raises the given exception for that message id,
+  following the existing `BadRequest("Message can't be deleted")` convention
+  from `test_response_display_invalidation.py`), and the new test
+  `test_invalidate_partial_deletion_failure_is_noted_over_double` arranges
+  previous parts `(11, 12)`, fails the deletion of 12, and asserts
+  `generation == 3`, `bot.deleted == [(4242, 11)]` and
+  `store.notes == [(4242, "failed=1/2")]` — the exact
+  `f"failed={failed}/{len(old_ids)}"` format from the implementation. The
+  notes assertion fails if `note_response_delete_error` is not called.
+- `docs/reviews/OHB2-SOLID-R1-PHASE5-DATABASE-ISP01-REPORT.md` and
+  `docs/reviews/OHB2-SOLID-R1-PHASE4-NOTIFIER-SRP03-AUDIT-REPORT.md` — added a
+  short publication-status note under each verdict: the historical
+  "no commit/push/PR" statements described the state when those reports were
+  written (accurate then) and were superseded when the work was committed as
+  `8648d17…` and published as PR #11. Historical findings unchanged.
+- This entry — the same clarification for the Phase 4/5 entries below, whose
+  bodies are preserved untouched as the historical record.
+
+## Verification (external venv `/tmp/pr11-venv`, Python 3.11.2)
+
+| Command | Result | Exit |
+|---|---|---|
+| `pytest -q tests/test_database_ports.py::test_invalidate_partial_deletion_failure_is_noted_over_double` | 1 passed in 0.23s | 0 |
+| `pytest -q tests/test_database_ports.py` | 13 passed in 0.29s | 0 |
+| Focused regression (ports + response-display invalidation + single-active-control + control-remediation) | 92 passed in 7.23s | 0 |
+| `pytest -q` (full suite) | 3714 passed (= 3713 + 1 new), 60 subtests, in 222.39s | 0 |
+| `pyflakes bot/ automation/ tools/ main.py tests/` | clean | 0 |
+| `py_compile` on changed Python files | clean | 0 |
+| `tools/check_quality_gates.py` | OK (G1–G7) | 0 |
+| `git diff --check` | clean | 0 |
+| `pytest -q tests/test_doc_code_parity.py` | 16 passed | 0 |
+| AST probe | both `invalidate_previous_response` and `track_response_part` annotate `db: ResponseDisplayStore`; order/defaults/returns preserved | 0 |
+| Inheritance probe | `FakeResponseDisplayStore`/`FakeControlStore` bases are `(object,)`, not `Database` subclasses | 0 |
+
+Notion: updated the OpenHandBot tracker page «قائمة» (`420024c0-325a-8151-bf27-e45109e203c6`)
+with this task's scope, status, exact results and publication state at
+2026-12-23T14:06Z; the txtme page was not touched. Independent review: not
+initiated (per workflow: one comprehensive review, not started here).
+
+## Publication status and proposed next steps (owner authorization required)
+
+- PR #11 is unchanged: still `OPEN` at head `8648d17…`; its CI evidence
+  belongs to that head, not to this remediation. This remediation must not be
+  described as merge-ready until it is published and CI passes on the new
+  exact head SHA.
+- Proposed publication: apply the five-file remediation delta above onto
+  `arena/44ddc4ce-openhandbot`, commit (suggested message:
+  `fix(ohb2): type invalidate db parameter and cover partial deletion (PR11 F1/F2)`),
+  push that branch, and wait for CI on the new head. The PR description was
+  not modified in this task; suggested body correction (for the owner): the
+  Phase 5 bullet "Consumers typed against the ports (annotations only)" is
+  now accurate for `invalidate_previous_response` as well once this delta is
+  published, and the verification line should gain the F1/F2 remediation.
+- Nothing was committed or pushed from this session.
+
+---
+
+# PROGRESS — OHB2-SOLID-R1-PHASE5-DATABASE-ISP01-ARENA (2026-12-22)
+
+Verdict: `IMPLEMENTED_AND_VERIFIED_LOCALLY` — smallest justified ISP slice:
+two new narrow ports, annotation-only; evidence + consumer matrix in
+`docs/reviews/OHB2-SOLID-R1-PHASE5-DATABASE-ISP01-REPORT.md`.
+No transaction, schema, SQL or wiring change; no commit/push/PR/merge/deploy
+(per task §2); no independent review initiated. Phase 4's uncommitted
+entries/report preserved untouched below.
+
+## Baseline
+
+| Item | Value |
+|---|---|
+| Task ID | `OHB2-SOLID-R1-PHASE5-DATABASE-ISP01-ARENA` |
+| `origin/main` (fetched this session) | `97fbe764e6f912451e010dd165d65b4eaa97edf9`, tree `e083c7329d71318ef4630d4dbb6a7d8cc3f58bc8` |
+| CI on `main` | run `51028889405` success (Python 3.11, 3.13, frontend) |
+| Session branch / HEAD | `arena/44ddc4ce-openhandbot` @ `e60f18a…` |
+
+## What changed (working tree only, uncommitted)
+
+- New `bot/database_ports.py`: `ControlMessageStore` (7 ops, exclusively used
+  by `ControlMessageLifecycle`) and `ResponseDisplayStore` (3 ops, exclusively
+  used by `bot/response_display.py`), signatures mirrored verbatim from
+  `Database` and pinned by tests.
+- `bot/control_message.py` / `bot/response_display.py`: consumer parameters
+  typed against the ports (annotations only; `Database` satisfies both
+  structurally, wiring unchanged).
+- New `tests/test_database_ports.py`: signature equality vs `Database`,
+  structural `isinstance`, and in-memory doubles driving both consumers
+  (control happy / uncertain fail-closed / persist-failure rollback;
+  response-display current/stale generation, duplicate-update no-op,
+  previous-parts deletion).
+
+Deferred/rejected with evidence (full matrix in the report): Notifier (28,
+Phase 4), outbox aggregate (~33 across helpers), handlers (49, DIP-01),
+polling (11 + `CLAIM_*` constants), refresh union (15), deletion (9 +
+`REMOTE_*` constants + shared `is_deleted`), generic settings (2),
+composition root (concrete by design). `Database` remains sole owner of the
+connection and all transactions.
+
+## Verification (external venv, Python 3.11.2)
+
+- New ports tests: 12 passed. Control/response/attachment-r1-r3 regression: 129 passed. Notifier group: 90 passed.
+- Full suite `--cov=bot --cov=main`: 3713 passed (= 3701 + 12 new), 60 subtests; coverage 10154/11348 = 89.48%.
+- `pyflakes`, `bandit -lll -s B613`, `pip_audit`, `check_quality_gates.py`, `git diff --check`, `py_compile` changed modules: all exit 0.
+- Not run locally: Python 3.13 (CI covers it); no live services invoked.
+
+---
+
+# PROGRESS — OHB2-SOLID-R1-PHASE4-NOTIFIER-SRP03-ARENA (2026-12-22)
+
+Verdict: `NO_REFACTOR_JUSTIFIED` — audit evidence in
+`docs/reviews/OHB2-SOLID-R1-PHASE4-NOTIFIER-SRP03-AUDIT-REPORT.md`.
+No production code, test, schema or wiring change; no commit/push/PR/merge/deploy
+(per task §2); no independent review initiated.
+
+## Baseline
+
+| Item | Value |
+|---|---|
+| Task ID | `OHB2-SOLID-R1-PHASE4-NOTIFIER-SRP03-ARENA` |
+| `origin/main` (fetched this session) | `97fbe764e6f912451e010dd165d65b4eaa97edf9`, tree `e083c7329d71318ef4630d4dbb6a7d8cc3f58bc8` |
+| CI on `main` | run `51028889405` success (Python 3.11, 3.13, frontend) |
+| Session branch / HEAD | `arena/44ddc4ce-openhandbot` @ `e60f18a…` (diff vs `main`: this file only, from earlier tasks) |
+| Working tree before | clean; no stashes; no untracked files; `.openhands/` absent |
+
+## Decision summary
+
+Notifier's sub-responsibilities already sit behind invocable seams (pure compose
+functions, `_fetch_all`, `_final_reply`/`_deliver_display`, recovery method pair,
+`tick()`), persistence is fully delegated to `Database` (28 operations, no SQL in
+`notifier.py`), and the remaining interleaving is the documented single-owner state
+machine (event-first, write-ahead pending marker, no-`await` reconcile-to-snapshot
+window, single `set_notifier_pending` writer — both pinned by tests). Each candidate
+extraction (store protocol, policy, delivery executor, recovery, loop) was evaluated
+and rejected with trace evidence in the Phase 4 report. Revisit only on a second
+transport/consumer, multi-writer deployment, or a test inexpressible through current
+seams.
+
+## Verification (external venv, Python 3.11.2)
+
+- Notifier-focused group: 132 passed. Related regression group: 136 passed.
+- Full suite `--cov=bot --cov=main`: 3701 passed, 60 subtests; coverage 10136/11330 = 89.46% (unchanged).
+- `pyflakes`, `bandit -lll -s B613`, `pip_audit`, `check_quality_gates.py`, `git diff --check`, `py_compile bot/notifier.py`: all exit 0.
+- Not run locally: Python 3.13 (CI covers it), live Telegram/OpenHands (never invoked).
+
+Files changed by this task (working tree only, uncommitted): this entry + the Phase 4
+report above. Notion `قائمة` updated with the Phase 4 findings; txtme untouched.
+
+---
+
+# PROGRESS — OHB2-SOLID-R1-PHASE3-PUBLISH-ARENA (2026-12-22)
+
+Verdict: `BLOCKED` — Phase 3 was already published before this session; no new commit or PR was created.
+
+## Verified baseline (independently fetched)
+
+| Item | Value |
+|---|---|
+| `origin/main` | `97fbe764e6f912451e010dd165d65b4eaa97edf9`, tree `e083c7329d71318ef4630d4dbb6a7d8cc3f58bc8` (matches the task's reported synchronized baseline) |
+| Published branch | `origin/arena/1f3c4d07-openhandbot` = `80562e4a3cb533eda19415e0b28ae9958a92f32f` |
+| PR | #10 `MERGED` 2026-12-22T10:01:44Z, merge commit `97fbe76…`, parents `bb4ee26…` + `80562e4…`, 5 files, +427/-3 |
+| Merge tree vs Phase 3 commit tree | identical (`e083c732…`); `git diff 80562e4 97fbe76` is empty |
+| Session branch (this session) | `arena/44ddc4ce-openhandbot` @ `9f72ba0` — cannot switch to the previous session branch |
+
+## Phase 3 recovery evidence
+
+Exact blobs in `80562e4`, in `origin/main`, and in the current worktree match the reported
+prefixes: `bot/attachment_store.py` `2d5cdfbb…`, `bot/outbox.py` `01d67c4f…`,
+`tests/test_attachment_store_r3.py` `478b5fc5…`. The five Phase 3 files are all present.
+Nothing was recreated, overwritten, staged for publication, pushed to `main`, merged or deployed
+in this session. The only local diff vs `main` on this session branch remains the earlier
+environment-setup entry in this file.
+
+## Reproduced verification (external venv, Python 3.11.2)
+
+- `tests/test_attachment_store_r3.py`: 19 passed; two-connection test repeated 30×, 0 failures.
+- Related attachment/outbox/agent-file/reaper/lifecycle/thread-affinity/manifest group: 1039 passed
+  (selection reconstructed to the reported count; the report preserved no exact file list).
+- Full suite `--cov=bot --cov=main`: 3701 passed, 60 subtests; coverage 10136/11330 = 89.46%.
+- `pyflakes`, `bandit -lll -s B613`, `pip_audit`, `tools/check_quality_gates.py`, `git diff --check`: all exit 0.
+- GitHub CI: PR run `51028112614` success (3.11, 3.13, frontend); `main` run `51028889405` success (same three jobs).
+
+## Blocker and next step
+
+Creating the requested PR from this session branch would contain only the unrelated
+environment-setup entry, and from the old branch it would be empty/already merged — both violate
+the exact five-file Phase 3 scope. Owner confirmation is needed to close this publish task as
+already-published via PR #10. Independent review was not initiated (per the agreed workflow).
+
+Notion: appended a `BLOCKED: already published via PR #10` note at the top of the `قائمة` page.
+
+---
+
+# PROGRESS — REPO-IMPORT-AND-ENV-SETUP (2026-12-22)
+
+## Baseline and acceptance criteria
+
+| Field | Value |
+|---|---|
+| Task | استيراد المستودع وتجهيز البيئة (TM-AEM/OpenHandBot) |
+| Branch / HEAD | `arena/44ddc4ce-openhandbot` / `97fbe764e6f912451e010dd165d65b4eaa97edf9` (Merge PR #10) |
+| Remote | `https://github.com/TM-AEM/OpenHandBot.git` |
+| Baseline working tree | clean قبل أي تغيير |
+
+Acceptance criteria:
+
+1. المستودع موجود على الفرع الحالي عند `97fbe76` بشجرة نظيفة.
+2. بيئة Python: `.venv` (Python 3.11.2) مع `requirements-dev.txt` المثبّتة بنجاح.
+3. بيئة Node: `npm ci` ناجح، و`npm run build` + `npm run lint` ناجحان.
+4. ملف `.env` منشأ من `.env.example` (بدون أسرار حقيقية، ومُستثنى من Git) — التشغيل الفعلي للبوت يظل رهينًا بملء القيم الحقيقية من المالك.
+5. خط الأساس موثّق بصدق: الفحوص الثابتة والأمنية والاختبارات، مع تسجيل أي فشل سابق/بيئي دون إخفائه وبدون تعديل كود أو اختبارات.
+
+Out of scope: تشغيل البوت فعليًا (يحتاج أسرار حقيقية)، أي تعديل كود، أي نشر.
+
+## Setup performed
+
+- `python3 -m venv .venv` ثم `.venv/bin/pip install -r requirements-dev.txt` — نجاح (يشمل `requirements.txt`).
+- `cp .env.example .env` — ملف مُستثنى من Git (`.gitignore: .env*`)، وكل قيمه فارغة كما في المثال.
+- `npm ci --no-audit --no-fund` — نجاح، 178 حزمة (Node v22.22.3، npm 10.9.8؛ الحزمة المعلنة `npm@12.2.2` لم تُفرض).
+
+## Verification (evidence)
+
+| Check | Result |
+|---|---|
+| `pyflakes bot/ automation/ tools/ main.py tests/` | exit 0 |
+| `tools/check_quality_gates.py` | OK (G1–G7 PASS) |
+| `bandit -r bot/ automation/ tools/ main.py -lll -s B613` | exit 0 |
+| `pip_audit -r requirements-dev.txt` | `No known vulnerabilities found`, exit 0 |
+| `npm run build` | exit 0 (vite build ناجح؛ تحذير صيغة config فقط) |
+| `npm run lint` (`tsc --noEmit`) | exit 0 |
+| `pytest -q` (`.venv` داخل المستودع) | **1 failed, 3700 passed, 60 subtests passed** في 254.19s |
+| نفس الاختبار الفاشل مع venv خارجي (`/tmp/ohb-ext-venv`) | **1 passed** في 0.59s |
+
+### سبب الفشل الوحيد (بيئي، مُتحقق منه وليس انحدار كود)
+
+`tests/test_deploy_manifest.py:184` (`test_documented_manifest_is_import_sufficient`) يفرض
+`not TELEGRAM.__file__.is_relative_to(ROOT)`. مع `.venv` داخل جذر المستودع تقع حزمة
+`telegram` تحت `ROOT/.venv/...` فيفشل الشرط شكليًا؛ ومع venv خارج المستودع (كما في CI)
+ينجح الاختبار. لم يُعدَّل أي كود أو اختبار لهذا السبب؛ البيئة القياسية الموثّقة في README
+هي `.venv` داخل المستودع.
+
+## Status
+
+- Status: DONE (LOCAL) للاستيراد وتجهيز البيئة. تشغيل البوت نفسه: BLOCKED على أسرار حقيقية (`TELEGRAM_BOT_TOKEN`، `OPENHANDS_API_KEY`، `ALLOWED_TELEGRAM_ID`) يملؤها المالك في `.env`.
+- Independent review: لم يُطلب / INDEPENDENT_REVIEW_BLOCKED (لا مراجع مستقل منفصل في هذه الجلسة).
+- No code, test, schema, CI or dependency changes.
+
+---
+
 # PROGRESS — OHB2-SOLID-R1-PHASE3-ARCHITECTURE-AUDIT-AND-IMPLEMENTATION (2026-12-22)
 
 Baseline `bb4ee26ff8aaf4f06c996fd64853f61e0a46530c`. Acceptance criteria, design and evidence:
