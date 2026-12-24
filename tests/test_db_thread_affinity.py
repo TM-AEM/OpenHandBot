@@ -28,7 +28,9 @@ Known static-analysis limitations (documented, not hidden):
   * ``loop.run_in_executor`` and ``ThreadPoolExecutor.submit`` are not matched;
   * ``self._attachment_store`` is classified per owning class: a direct
     ``Database`` port in ``AttachmentReaper`` (``db: AttachmentStore``) but a
-    ``StagingStore`` file-I/O wrapper in ``OutboxWorker``. An unverified class
+    ``StagingStore`` file-I/O wrapper in ``OutboxWorker``. Classification is
+    derived from ``__init__`` parameter annotations where declared, pinned
+    by a verified registry for production wiring, and an unverified class
     using that attribute name is treated conservatively as a direct holder;
   * a database reached through an attribute not in ``DB_HOLDER_ATTRS`` (for
     example ``self._store._db``) is not detected;
@@ -174,6 +176,7 @@ class _Index:
                 self._walk(child, cls)
 
     def _walk_class(self, node: ast.ClassDef) -> None:
+        self._derive_holders(node)
         for item in node.body:
             if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 self.owning_class[id(item)] = node.name
@@ -202,7 +205,7 @@ class _Index:
                 continue
             ann_by_param = {
                 arg.arg: _annotation_type_names(arg.annotation)
-                for arg in (*item.args.args, *item.args.kwonlyargs)
+                for arg in (*item.args.posonlyargs, *item.args.args, *item.args.kwonlyargs)
                 if arg.annotation is not None
             }
             for stmt in ast.walk(item):
@@ -565,6 +568,20 @@ class ReaperLike:
     async def run(self):
         await to_thread.run_sync(functools.partial(self._db_work))
 """,
+    # Derivation proof (F06-02): the attribute name is in no global set,
+    # no registry, and not the ambiguous fallback name — only the
+    # AttachmentStore-annotated __init__ can classify it as direct.
+    "derived_direct_port_custom_attr": """
+from anyio import to_thread
+
+class CustomStore:
+    def __init__(self, db: AttachmentStore):
+        self._backend_db = db
+    async def run(self):
+        def _worker():
+            return self._backend_db.list_all_attachment_batches()
+        await to_thread.run_sync(_worker)
+""",
     "renamed_staging_db": """
 from anyio import to_thread
 
@@ -644,6 +661,20 @@ class OutboxWorker:
             return self._attachment_store.read("tok123", 5)
         await to_thread.run_sync(_worker)
 """,
+    # Derivation proof (F06-02): _attachment_store in a class absent from
+    # the verified registries would fall back to conservative-direct; only
+    # the StagingStore annotation derivation can classify it as a wrapper.
+    "derived_wrapper_custom_class": """
+from anyio import to_thread
+
+class CustomWorker:
+    def __init__(self, store: StagingStore):
+        self._attachment_store = store
+    async def run(self):
+        def _worker():
+            return self._attachment_store.read("tok123", 5)
+        await to_thread.run_sync(_worker)
+""",
 }
 
 
@@ -715,6 +746,25 @@ def test_attachment_store_classification_is_class_aware() -> None:
         UNSAFE_SNIPPETS["renamed_attachment_store"], "<class-aware:unknown>"
     )
     assert unknown and unknown[0].touches_db is True, unknown
+
+
+def test_annotation_derived_holder_classification() -> None:
+    """Classification must come from ``__init__`` annotations (F06-01/02).
+
+    Both snippets use attribute/class names covered by no global set, no
+    verified registry, and (for the direct case) not the ambiguous
+    fallback — so they pass only while ``_derive_holders`` is genuinely
+    connected to the ``_Index`` walk. Disconnecting derivation fails both.
+    """
+    direct = scan_source(
+        UNSAFE_SNIPPETS["derived_direct_port_custom_attr"], "<derived:direct>"
+    )
+    assert direct and direct[0].touches_db is True, direct
+
+    wrapper = scan_source(
+        SAFE_SNIPPETS["derived_wrapper_custom_class"], "<derived:wrapper>"
+    )
+    assert wrapper and wrapper[0].touches_db is False, wrapper
 
 
 def _class_init_facts(tree: ast.AST, cls_name: str) -> dict[str, tuple[str, set[str]]]:

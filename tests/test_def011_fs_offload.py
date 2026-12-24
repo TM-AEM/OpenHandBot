@@ -317,29 +317,38 @@ def test_T6c_forbidden_database_argument_fails_boundary(tmp_path):
     assert _worker_boundary_violations(good_path, [b"x"], db) == ["cap"]
     assert _worker_boundary_violations(good_path, [db], 1) == ["chunks"]
     assert _worker_boundary_violations(good_path, [b"x"], 1) == []
+    # أنواع غير صالحة للحدّ تُرفض كمان (مسار نصي/سقف نصي أو بوليني/قطع غير بايت).
+    assert _worker_boundary_violations("not-a-path", [b"x"], 1) == ["path"]
+    assert _worker_boundary_violations(good_path, [b"x"], "1") == ["cap"]
+    assert _worker_boundary_violations(good_path, [b"x"], True) == ["cap"]
+    assert _worker_boundary_violations(good_path, [123], 1) == ["chunks"]
+    assert _worker_boundary_violations(good_path, 123, 1) == ["chunks"]
 
 
 def test_T6d_harmless_private_rename_keeps_boundary(tmp_path):
-    """T-6d: إعادة تسمية حقل الـ Database الخاص ما بتكسرش حدّ العامل (F-07).
+    """T-6d: إعادة تسمية حقل الـ Database الخاص ما بتكسرش حدّ العامل (F07-01).
 
-    بننقل مرجع الـ Database إلى اسم خاص جديد مع `__getattr__` يخدم
-    القراءات الداخلية كما هي — محاكاة أمينة لإعادة تسمية خاصة غير
-    ضارة. الاستبدال الدلالي ما بيبصّش على الأسماء أصلًا فالحالة بتفضل
-    خضراء، بينما ربط الاسم الحرفي كان هيتكسر شكليًّا هنا.
+    الحقل الحالي للـ Database بيُكتشف **بالهوية** (قيمة `__dict__` هي نسخة
+    الـ Database نفسها) لا بأي اسم حرفي، ثم يُنقل إلى اسم خاص جديد مع
+    `__getattr__` يخدم القراءات الداخلية بالاسم المُكتشف. كده الاختبار
+    بيشتغل حتى لو الإنتاج أعاد تسمية الحقل فعلًا، وبيمرّ عبر مسار
+    `store_async` الحقيقي ملتقطًا الوسائط الفعلية للعامل.
     """
     db_path = str(tmp_path / "state.sqlite3")
     db = Database(db_path)
+    probe = StagingStore(db, db_path, clock=lambda: _TEST_NOW)
+    holder_name = next(k for k, v in vars(probe).items() if v is db)
 
     class RenamedHolderStore(StagingStore):
         def __getattr__(self, name):
-            if name == "_staging_db":
+            if name == holder_name:
                 return self.__dict__["_renamed_db_ref"]
             raise AttributeError(name)
 
     store = RenamedHolderStore(db, db_path, clock=lambda: _TEST_NOW)
-    store._renamed_db_ref = store.__dict__.pop("_staging_db")
-    assert "_staging_db" not in store.__dict__
-    assert store._staging_db is db  # القراءات الداخلية شغالة عبر الاسم الجديد
+    store._renamed_db_ref = store.__dict__.pop(holder_name)
+    assert holder_name not in store.__dict__
+    assert getattr(store, holder_name) is db  # القراءات الداخلية شغالة بالاسم الجديد
 
     add_batch(db)
     captured = {}
@@ -359,7 +368,12 @@ def test_T6d_harmless_private_rename_keeps_boundary(tmp_path):
     assert _worker_boundary_violations(
         captured["path"], captured["chunks"], captured["cap"]
     ) == []
+    assert captured["chunks"] == [b"hello"]
     assert res.status is StageStatus.REJECTED_EMPTY
+    # وبعد إعادة التسمية: تسريب Database للعامل ما زال مرفوضًا صراحةً.
+    assert _worker_boundary_violations(db, [b"x"], 1) == ["path"]
+    assert _worker_boundary_violations(captured["path"], [b"x"], db) == ["cap"]
+    assert _worker_boundary_violations(captured["path"], [db], 1) == ["chunks"]
 
 
 def test_T6b_worker_function_receives_no_db_reference(tmp_path):
