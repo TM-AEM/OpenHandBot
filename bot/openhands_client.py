@@ -25,6 +25,15 @@ EXCHANGE_ACTION_LIMIT = 30
 # رسالة مستخدم تفضل داخل النافذة حتى في دور طويل.
 FINAL_REPLY_WINDOW = 100
 
+# OHB2-FINAL-REPLY-RECOVERY-RELIABILITY: تصنيف غياب الرد النهائي عند الـ `finished`.
+#   missing   : مفيش رد مؤهّل في النافذة (مفيش مرشّح أصلًا، أو أحدث مرشّح أقدم من آخر
+#               رسالة مستخدم) ⇒ الرد ممكن يظهر لاحقًا ⇒ قابل لاسترجاع مؤجّل محدود.
+#   ambiguous : فيه مرشّح لكن حداثته غير قابلة للإثبات (طابع زمني غائب/تالف على رد
+#               أو برومت) ⇒ فشل مغلق: مايتبعتش أبدًا، ويُعامل كغياب قابل للاسترجاع
+#               المؤجّل المحدود (نفس سياسة `missing`) مع تسجيل النتيجة كما هي.
+FINAL_REPLY_MISSING = "missing"
+FINAL_REPLY_AMBIGUOUS = "ambiguous"
+
 # OHB2-09-01-FIX: حد صلب على بايتات جسم رد قراءة الملف (بثّ تراكمي).
 # مطابق لـ `files.MAX_PREVIEW_BYTES` عشان الاتنين يفضلوا متسقين (مفيش استيراد دائري:
 # الملفات بتستورد العميل، فالعميل مايستوردش الملفات). أي تعديل في حد المعاينة لازم
@@ -133,48 +142,25 @@ class OpenHandsClient:
 
         التكلفة: نداءان (MessageEvent + ActionEvent) عند التسليم فقط، وليس كل دورة.
         """
+        text, _reason = await self.get_final_reply_classified(conversation_id)
+        return text
+
+    async def get_final_reply_classified(
+        self, conversation_id: str
+    ) -> tuple[str | None, str | None]:
+        """نفس منطق `get_final_reply` لكن **مصنّفًا**: (النص, None) عند الوجود بثقة،
+        و(None, ``FINAL_REPLY_MISSING``/``FINAL_REPLY_AMBIGUOUS``) عند الغياب.
+
+        التصنيف بيفرّق بين «لسه مش ظاهر/مش مؤهّل دلوقتي» (قابل لاسترجاع مؤجّل) و«مرشّح
+        موجود لكن هويته/حداثته مش قابلة للإثبات» (fail closed — مايتبعتش أبدًا)، عشان
+        المُبلّغ يقدر يؤجّل الاسترجاع بثبات بدل ما يبعته كغياب نهائي. استثناءات الـ
+        API/الشبكة بتمرّ كما هي (المستدعي بيصنّفها فشلًا مؤقتًا قابلًا للاسترجاع).
+        """
         messages, actions = await asyncio.gather(
             self.search_events(conversation_id, limit=FINAL_REPLY_WINDOW, kind="MessageEvent"),
             self.search_events(conversation_id, limit=FINAL_REPLY_WINDOW, kind="ActionEvent"),
         )
-        last_user: datetime | None = None
-        agent_msg: tuple[datetime, str] | None = None
-        for event in messages:
-            ts = parse_timestamp(event.get("timestamp"))
-            if ts is None:
-                continue
-            source = event.get("source")
-            if source == "user":
-                if last_user is None or ts > last_user:
-                    last_user = ts
-                continue
-            if source != "agent":
-                continue
-            if agent_msg is not None and ts <= agent_msg[0]:
-                continue
-            text = _agent_report(event)
-            if text:
-                agent_msg = (ts, text)
-        finish: tuple[datetime, str] | None = None
-        for event in actions:
-            ts = parse_timestamp(event.get("timestamp"))
-            if ts is None:
-                continue
-            if finish is not None and ts <= finish[0]:
-                continue
-            text = _agent_report(event)
-            if text:
-                finish = (ts, text)
-        if last_user is None:
-            # مفيش برومت مستخدم داخل النافذة ⇒ مفيش أساس نثبت بيه الحداثة.
-            return None
-        if finish is not None and (agent_msg is None or finish[0] >= agent_msg[0]):
-            best = finish
-        else:
-            best = agent_msg
-        if best is None or best[0] <= last_user:
-            return None
-        return best[1]
+        return _scan_final_reply(messages, actions)
 
     async def get_reply_since(self, conversation_id: str, since: datetime) -> str | None:
         """آخر رد/تقرير للـ agent حدث *بعد* `since` بالظبط، أو None (U01).
@@ -516,6 +502,74 @@ def _agent_report(event: dict) -> str | None:
             if isinstance(text, str) and text.strip():
                 return text
     return None
+
+
+def _scan_final_reply(
+    messages: list[dict], actions: list[dict]
+) -> tuple[str | None, str | None]:
+    """(نص الرد النهائي أو None، سبب الغياب أو None) من أحداث المحادثة.
+
+    منطق **الاختيار** مطابق حرفيًا للمنطق القديم في `get_final_reply` (أحدث مرشّح
+    أحدث حصرًا من آخر رسالة مستخدم؛ FinishAction مفضّل عند التساوي) — الفرق الوحيد
+    أن الغياب بيترجّع **مصنّفًا** بدل None مجرد:
+
+    - ``FINAL_REPLY_AMBIGUOUS``: فيه مرشّح (رد agent/تقرير Finish بنص) لكن طابعه
+      الزمني غائب/تالف، أو برومت مستخدم بطابع تالف، أو مرشّح قابل للتحليل من غير أي
+      برومت قابل للتحليل في النافذة ⇒ الحداثة مش قابلة للإثبات (fail closed).
+    - ``FINAL_REPLY_MISSING``: مفيهوش أي مرشّح، أو أحدث مرشّح قابل للتحليل أقدم من
+      آخر برومت ⇒ الرد النهائي للدور الحالي لسه مش ظاهر (قابل لاسترجاع لاحق).
+    """
+    last_user: datetime | None = None
+    user_unparseable = False
+    agent_msg: tuple[datetime, str] | None = None
+    agent_unparseable = False
+    for event in messages:
+        ts = parse_timestamp(event.get("timestamp"))
+        source = event.get("source")
+        if source == "user":
+            if ts is None:
+                user_unparseable = True
+            elif last_user is None or ts > last_user:
+                last_user = ts
+            continue
+        if source != "agent":
+            continue
+        text = _agent_report(event)
+        if not text:
+            continue
+        if ts is None:
+            agent_unparseable = True
+            continue
+        if agent_msg is not None and ts <= agent_msg[0]:
+            continue
+        agent_msg = (ts, text)
+    finish: tuple[datetime, str] | None = None
+    finish_unparseable = False
+    for event in actions:
+        ts = parse_timestamp(event.get("timestamp"))
+        if ts is None:
+            if _agent_report(event):
+                finish_unparseable = True
+            continue
+        if finish is not None and ts <= finish[0]:
+            continue
+        text = _agent_report(event)
+        if text:
+            finish = (ts, text)
+    if last_user is not None:
+        if finish is not None and (agent_msg is None or finish[0] >= agent_msg[0]):
+            best = finish
+        else:
+            best = agent_msg
+        if best is not None and best[0] > last_user:
+            return best[1], None
+    # مفيش رد مؤهّل: التصنيف لأغراض سياسة الاسترجاع المؤجّل في المُبلّغ.
+    if agent_unparseable or finish_unparseable or user_unparseable:
+        return None, FINAL_REPLY_AMBIGUOUS
+    if (agent_msg is not None or finish is not None) and last_user is None:
+        # مرشّح حقيقي بس مفيش برومت قابل للتحليل نقارنه بيه في النافذة.
+        return None, FINAL_REPLY_AMBIGUOUS
+    return None, FINAL_REPLY_MISSING
 
 
 def _pick_newer(msg: tuple | None, finish: tuple | None) -> str | None:

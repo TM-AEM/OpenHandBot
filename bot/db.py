@@ -1104,6 +1104,13 @@ class InboxItem:
     # (ظاهر في الصندوق العادي). وقت ISO = مؤرشف (مخفي من العادي، بيظهر في عرض الأرشيف).
     # الأرشفة **قابلة للعكس** (`archived_at` بس، مفيش أي مساس بالتسليم/العملية/القراءة).
     archived_at: str | None = None
+    # OHB2-FINAL-REPLY-RECOVERY-RELIABILITY: حالة **استرجاع الرد النهائي** (محور مستقل
+    # تمامًا عن `delivery_*`): محاولات جلب الرد عند `finished`، موعد المحاولة الجاية
+    # (ISO)، وآخر نتيجة مصنّفة (missing/ambiguous/api_error/found/exhausted). 0/None/None
+    # للصفوف القديمة وللأحداث غير `finished` — دول ما بيدخلوش محور الاسترجاع أصلًا.
+    final_reply_attempts: int = 0
+    final_reply_next_retry_at: str | None = None
+    final_reply_last_outcome: str | None = None
 
     @property
     def unread(self) -> bool:
@@ -1375,7 +1382,15 @@ class Database:
                 transition_seq  INTEGER,
                 claim_token     TEXT,
                 claim_at        TEXT,
-                archived_at     TEXT
+                archived_at     TEXT,
+                -- OHB2-FINAL-REPLY-RECOVERY-RELIABILITY: محور استرجاع الرد النهائي
+                -- (مستقل عن حالة/محاولات التسليم `delivery_*`): عدّاد محاولات جلب الرد
+                -- النهائي عند `finished` + موعد المحاولة الجاية + آخر نتيجة مصنّفة
+                -- (missing/ambiguous/api_error/found/exhausted). نص الرد نفسه **مش**
+                -- بيتخزّن هنا (بيتقرأ وقت التسليم). الصفوف القديمة تاخد 0/NULL.
+                final_reply_attempts INTEGER NOT NULL DEFAULT 0,
+                final_reply_next_retry_at TEXT,
+                final_reply_last_outcome TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_inbox_unread ON notification_inbox(read_at);
             CREATE INDEX IF NOT EXISTS idx_inbox_conversation
@@ -2124,6 +2139,23 @@ class Database:
         if inbox_cols and "archived_at" not in inbox_cols:
             self._conn.execute(
                 "ALTER TABLE notification_inbox ADD COLUMN archived_at TEXT"
+            )
+        # OHB2-FINAL-REPLY-RECOVERY-RELIABILITY: أعمدة محور استرجاع الرد النهائي
+        # (إضافية وقابلة للعكس): عدّاد محاولات الاسترجاع + موعد القادمة + آخر نتيجة.
+        # الصفوف القديمة بتاخد 0/NULL/NULL = مفيش محاولات استرجاع بعد (نفس سلوك «أول
+        # محاولة عند أول تسليم» الحالي) — ومفيش أي مساس بحالة/محاولات التسليم القائمة.
+        if inbox_cols and "final_reply_attempts" not in inbox_cols:
+            self._conn.execute(
+                "ALTER TABLE notification_inbox ADD COLUMN "
+                "final_reply_attempts INTEGER NOT NULL DEFAULT 0"
+            )
+        if inbox_cols and "final_reply_next_retry_at" not in inbox_cols:
+            self._conn.execute(
+                "ALTER TABLE notification_inbox ADD COLUMN final_reply_next_retry_at TEXT"
+            )
+        if inbox_cols and "final_reply_last_outcome" not in inbox_cols:
+            self._conn.execute(
+                "ALTER TABLE notification_inbox ADD COLUMN final_reply_last_outcome TEXT"
             )
         if inbox_cols:
             self._conn.execute(
@@ -9549,7 +9581,8 @@ class Database:
         "id, conversation_id, title, kind, message, created_at, read_at, event_key, "
         "delivery_status, delivery_attempts, last_attempt_at, delivered_at, last_error, "
         "next_retry_at, chat_id, transition_status, transition_seq, claim_token, claim_at, "
-        "archived_at"
+        "archived_at, final_reply_attempts, final_reply_next_retry_at, "
+        "final_reply_last_outcome"
     )
 
     @staticmethod
@@ -9560,7 +9593,8 @@ class Database:
             r["delivery_status"], r["delivery_attempts"], r["last_attempt_at"],
             r["delivered_at"], r["last_error"], r["next_retry_at"], r["chat_id"],
             r["transition_status"], r["transition_seq"], r["claim_token"], r["claim_at"],
-            r["archived_at"],
+            r["archived_at"], r["final_reply_attempts"], r["final_reply_next_retry_at"],
+            r["final_reply_last_outcome"],
         )
 
     @staticmethod
@@ -9863,6 +9897,36 @@ class Database:
             (next_retry_at, int(item_id)),
         )
         self._conn.commit()
+
+    def record_final_reply_attempt(
+        self, item_id: int, *, outcome: str, next_retry_at: str | None = None
+    ) -> int:
+        """يسجّل محاولة **استرجاع الرد النهائي** للحدث ويرجّع عدّاد محاولات الاسترجاع الجديد.
+
+        محور مستقل عن محاولات التسليم (`record_inbox_attempt`): هنا بنزوّد
+        `final_reply_attempts` بس، وبنخزّن `outcome` (تصنيف آمن قصير من كود المُبلّغ:
+        missing/ambiguous/api_error/found/exhausted) وموعد المحاولة الجاية
+        (`final_reply_next_retry_at`). الحجز (claim) بيتحرّر في نفس الكتابة عشان الحدث
+        يبقى متاحًا لميعاده. ولو `next_retry_at` موجود بنحدّث كمان عمود جدولة التسليم
+        `next_retry_at` **بنفس القيمة** — كده `list_due_pending_inbox` (مسار الاسترجاع)
+        بيحترم ميعاد الاسترجاع من غير أي تغيير في استعلامه؛ ولو None (نتیجة found أو
+        exhausted) عمود التسليم بيفضل كما هو. الكتابة كلها في معاملة واحدة (commit واحد).
+        """
+        conn = self._conn
+        conn.execute(
+            "UPDATE notification_inbox SET "
+            "final_reply_attempts=final_reply_attempts+1, "
+            "final_reply_last_outcome=?, final_reply_next_retry_at=?, "
+            "next_retry_at=COALESCE(?, next_retry_at), "
+            "claim_token=NULL, claim_at=NULL WHERE id=?",
+            (str(outcome), next_retry_at, next_retry_at, int(item_id)),
+        )
+        row = conn.execute(
+            "SELECT final_reply_attempts FROM notification_inbox WHERE id=?",
+            (int(item_id),),
+        ).fetchone()
+        conn.commit()
+        return int(row["final_reply_attempts"]) if row else 0
 
     def list_due_pending_inbox(
         self,

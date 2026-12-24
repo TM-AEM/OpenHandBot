@@ -66,6 +66,23 @@ _NO_FINAL_REPLY_NOTICE = (
     "\n\n⚠️ مفيش رد نهائي متاح من الـ agent (تعذّر استرجاعه من OpenHands)."
 )
 
+# OHB2-FINAL-REPLY-RECOVERY-RELIABILITY: «اكتمل في OpenHands» و«وصل الرد النهائي
+# للمستخدم عبر تليجرام» حدثان مختلفان. لو الرد مش ظاهر بعد عند اكتشاف `finished`
+# (لسه ما اتكتبش/ما اتنشرش في الـ API)، بنؤجّل **إشعار الاكتمال كله** (الحدث يفضل
+# `pending` بموعد استرجاع دائم في الصف) ونعيد الجلب بتراجع أسّي محدود — بدل ما نبعته
+# بتنبيه الغياب ونعلّمه `delivered` فنفقد الرد للأبد. لو الميزانية خلصت، ساعتها بس
+# بيتبعت التنبيه الصريح (`_NO_FINAL_REPLY_NOTICE`) ويتعامل كتسليم مكتمل أمانةً.
+# الحالة كلها متخزّنة في أعمدة `final_reply_*` على صف الصندوق فبتصمد قدام restart،
+# وعدادها مستقل عن عدّاد محاولات التسليم لتليجرام (`delivery_attempts`).
+FINAL_REPLY_MAX_ATTEMPTS = 6
+FINAL_REPLY_BACKOFF_BASE_SECONDS = 30.0
+FINAL_REPLY_BACKOFF_MAX_SECONDS = 900.0
+# تصنيفات نتيجة محاولة الاسترجاع المخزّنة في `final_reply_last_outcome`.
+_FINAL_REPLY_OUTCOME_MISSING = "missing"
+_FINAL_REPLY_OUTCOME_API_ERROR = "api_error"
+_FINAL_REPLY_OUTCOME_FOUND = "found"
+_FINAL_REPLY_OUTCOME_EXHAUSTED = "exhausted"
+
 
 def _compose_message(message: str, status: str | None, reply: str | None) -> str:
     """يبني نص التسليم: الحالة + الرد النهائي (أو تنبيه صريح بغيابه).
@@ -397,30 +414,84 @@ class Notifier:
             )
             return True
 
-    async def _final_reply(self, conversation_id: str, status: str | None) -> str | None:
-        """Return the agent's final response only for confirmed completion.
+    async def _fetch_final_reply(
+        self, conversation_id: str
+    ) -> tuple[str | None, str | None]:
+        """يجلب الرد النهائي **مصنّفًا**: (النص, None) عند الوجود بثقة؛
+        (None, سبب) عند غياب قابل للاسترجاع المؤجّل؛ (None, None) لو العميل ما
+        بيدعمش استرجاع الرد أصلًا (سلوك قديم: تنبيه غياب فوري — العميل الحقيقي
+        بيدعم التصنيف دايمًا).
 
-        ``finished`` is the authoritative completion status. Other terminal states
-        (error/stuck/waiting_for_confirmation) still get their status notification,
-        but must not be treated as a completed final response.
-
-        The getter is ``get_final_reply``: it only accepts an agent reply that is
-        newer than the last user message, so a previous turn's reply or an
-        intermediate message is never delivered as the final answer.
+        «نهائي» = رد agent أحدث زمنيًا من آخر رسالة مستخدم (العميل بيفرض ده ويفشل
+        مغلقًا عند غياب الطوابع). أي استثناء API/شبكة بيمرّ كما هو — المستدعي
+        بيصنّفه `api_error` ويؤجّل، مش بيعتبره غيابًا مؤكدًا.
         """
-        if status != "finished":
-            return None
+        classified = getattr(self._client, "get_final_reply_classified", None)
+        if callable(classified):
+            return await classified(conversation_id)
         getter = getattr(self._client, "get_final_reply", None)
         if not callable(getter):
-            return None
+            return None, None
         reply = await getter(conversation_id)
-        if not isinstance(reply, str) or not reply.strip():
-            log.info(
-                "الشات %s: اكتمل بدون رد نهائي متاح (هيتقال صريح في الإشعار)",
-                conversation_id,
+        if isinstance(reply, str) and reply.strip():
+            return reply, None
+        return None, _FINAL_REPLY_OUTCOME_MISSING
+
+    def _final_reply_due(self, next_retry_at: str | None) -> bool:
+        """هل آن أوان محاولة استرجاع جديدة؟ موعد فاضي/تالف ⇒ أيوة (fail-safe:
+        إعادة محاولة، مش فقد رد) — نفس سياسة مواعيد RetryAfter الدائمة."""
+        if not next_retry_at:
+            return True
+        deadline = _parse_retry_deadline(next_retry_at)
+        return deadline is None or self._clock() >= deadline
+
+    def _schedule_final_reply_outcome(
+        self, event_id: int, conversation_id: str, outcome: str, current_attempts: int
+    ) -> bool:
+        """يسجّل نتيجة محاولة استرجاع. يرجّع True لو الميزانية استنفدت (المستدعي
+        بيبعته دلوقتي بتنبيه الغياب الصريح)، وFalse لو اتأجّل بثبات لميعاد جاي.
+
+        `current_attempts` = عدّاد الاسترجاع الحالي للحدث قبل المحاولة دي. التأجيل
+        أسّي محدود (30ث ← 900ث) ومتخزّن دائمًا في الصف فبيصمد قدام restart. هذه
+        المحاولات مستقلة تمامًا عن محاولات التسليم لتليجرام.
+        """
+        attempts = current_attempts + 1
+        if attempts >= FINAL_REPLY_MAX_ATTEMPTS:
+            self._db.record_final_reply_attempt(
+                event_id, outcome=_FINAL_REPLY_OUTCOME_EXHAUSTED, next_retry_at=None
             )
-            return None
-        return reply
+            log.warning(
+                "المحادثة %s: استنفدنا ميزانية استرجاع الرد النهائي بعد %d محاولة "
+                "(آخر نتيجة: %s)؛ هيتبعت تنبيه صريح بغيابه ومش هيتعاد استرجاعه",
+                conversation_id, attempts, outcome,
+            )
+            return True
+        delay = min(
+            FINAL_REPLY_BACKOFF_BASE_SECONDS * (2 ** (attempts - 1)),
+            FINAL_REPLY_BACKOFF_MAX_SECONDS,
+        )
+        self._db.record_final_reply_attempt(
+            event_id, outcome=outcome, next_retry_at=self._deadline_iso(delay)
+        )
+        logger = log.warning if outcome == _FINAL_REPLY_OUTCOME_API_ERROR else log.info
+        logger(
+            "المحادثة %s: الرد النهائي لسه مش متاح (%s)؛ هيتعاد استرجاعه بعد %.0f ثانية (محاولة %d/%d)",
+            conversation_id, outcome, delay, attempts, FINAL_REPLY_MAX_ATTEMPTS,
+        )
+        return False
+
+    def _record_final_reply_found(self, event_id: int, conversation_id: str) -> None:
+        """يسجّل نجاح استرجاع الرد في محور الاسترجاع. فشل الكتابة بيتنبّه بس —
+        التسليم لتليجرام بيكمل (ده كتاب دفتر، مش بوابة تسليم)."""
+        try:
+            self._db.record_final_reply_attempt(
+                event_id, outcome=_FINAL_REPLY_OUTCOME_FOUND, next_retry_at=None
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "تعذّر تسجيل نتيجة استرجاع الرد النهائي للمحادثة %s (%s)؛ التسليم هيكمل",
+                conversation_id, type(exc).__name__,
+            )
 
     async def _deliver_display(self, chat_id: int, message: str, status: str | None) -> None:
         """يبعت الإشعار؛ ولو ده عرض اكتمال بيتتبّع كعنصر مؤقت (OHB2-R2).
@@ -457,10 +528,45 @@ class Notifier:
         dest = item.chat_id if item.chat_id is not None else self._chat_id
         if self._allowed_chats is not None and dest not in self._allowed_chats:
             dest = self._chat_id
+        # OHB2-FINAL-REPLY-RECOVERY-RELIABILITY: بوابة ميعاد استرجاع الرد النهائي.
+        # الحدث منتظر ميعاد الاسترجاع الجاي ⇒ نحرّر الحجز ونخرج من غير جلب ولا إرسال
+        # (`list_due_pending_inbox` بيحترم نفس الميعاد عبر `next_retry_at`، وده دفاع في
+        # العمق لمسارات النداء المباشر).
+        if item.transition_status == "finished" and not self._final_reply_due(
+            item.final_reply_next_retry_at
+        ):
+            self._db.clear_inbox_claim(item.id, claim)
+            return
+        # مرحلة الجلب (للـ `finished` بس): غياب قابل للاسترجاع أو فشل API مؤقت ⇒
+        # تأجيل دائم في الصف والخروج من غير إرسال وتنبيه غياب مبكر؛ استنفاد الميزانية
+        # ⇒ السقوط للتنبيه الصريح. فشل الجلب **مش** فشل تسليم لتليجرام — محاولاته
+        # وعداداته منفصلة تمامًا.
+        final_reply: str | None = None
+        if item.transition_status == "finished":
+            missing_reason: str | None = None
+            try:
+                final_reply, missing_reason = await self._fetch_final_reply(
+                    item.conversation_id
+                )
+            except asyncio.CancelledError:
+                self._db.clear_inbox_claim(item.id, claim)
+                raise
+            except Exception as exc:  # noqa: BLE001 — API/شبكة: مؤقت قابل للاسترجاع
+                missing_reason = _FINAL_REPLY_OUTCOME_API_ERROR
+                log.warning(
+                    "المحادثة %s: فشل استرجاع الرد النهائي للحدث %s (%s)؛ هيتعاد في ميعاده",
+                    item.conversation_id, item.id, type(exc).__name__,
+                )
+            if missing_reason is not None:
+                if not self._schedule_final_reply_outcome(
+                    item.id, item.conversation_id, missing_reason,
+                    item.final_reply_attempts,
+                ):
+                    return  # مؤجّل بثبات — الحجز اتحرّر جوه التسجيل
+                final_reply = None  # الميزانية خلصت: التنبيه الصريح في `_compose_message`
+            elif final_reply:
+                self._record_final_reply_found(item.id, item.conversation_id)
         try:
-            final_reply = await self._final_reply(
-                item.conversation_id, item.transition_status
-            )
             await self._deliver_display(
                 dest,
                 _compose_message(item.message, item.transition_status, final_reply),
@@ -625,6 +731,18 @@ class Notifier:
             )
             return
 
+        # OHB2-FINAL-REPLY-RECOVERY-RELIABILITY: بوابة ميعاد استرجاع الرد النهائي.
+        # لو الحدث `finished` وميعاد استرجاعه الجاي لسه ما جاش، نتخطّى الدورة دي من
+        # غير جلب ومن غير إرسال (الحدث يفضل `pending`، والحالة تفضل مؤهّلة). القراءة
+        # من الصف الدائم — فالبوابة بتصمد قدام restart وما فيهاش polling ضيّق.
+        event_item = None
+        if status == "finished" and event_id is not None:
+            event_item = self._db.get_inbox_item(event_id)
+        if event_item is not None and not self._final_reply_due(
+            event_item.final_reply_next_retry_at
+        ):
+            return
+
         if snap.retry_count >= MAX_NOTIFY_RETRIES:
             # استنفدنا ميزانية الإشعار: نعلّم الحدث `failed` (باقي ظاهر للمستخدم) بدل ما
             # يفضل معلّق للأبد، ونسجّل الحالة محسوبة عشان مايحجبش باقي المحادثات.
@@ -638,8 +756,43 @@ class Notifier:
             )
             return
 
+        # OHB2-FINAL-REPLY-RECOVERY-RELIABILITY: مرحلة جلب الرد النهائي منفصلة عن
+        # مرحلة الإرسال. الغياب القابل للاسترجاع (لسه مش ظاهر/هوية غامضة) أو فشل
+        # API مؤقت ⇒ تأجيل دائم في صف الحدث والرجوع من غير إرسال — الاكتمال في
+        # OpenHands مش معناه إن الرد اتسلّم. استنفاد ميزانية الاسترجاع ⇒ السقوط
+        # لتنبيه الغياب الصريح الحالي في نفس المحاولة دي.
+        final_reply: str | None = None
+        if status == "finished":
+            missing_reason: str | None = None
+            try:
+                final_reply, missing_reason = await self._fetch_final_reply(cid)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — API/شبكة: مؤقت قابل للاسترجاع
+                missing_reason = _FINAL_REPLY_OUTCOME_API_ERROR
+                log.warning(
+                    "المحادثة %s: فشل استرجاع الرد النهائي (%s)؛ هيتعاد في ميعاده",
+                    cid, type(exc).__name__,
+                )
+            if missing_reason is not None and event_id is not None:
+                if not self._schedule_final_reply_outcome(
+                    event_id, cid, missing_reason,
+                    event_item.final_reply_attempts if event_item is not None else 0,
+                ):
+                    return  # مؤجّل بثبات — يفضل pending لميعاد الاسترجاع الجاي
+                final_reply = None  # الميزانية خلصت: التنبيه الصريح في `_compose_message`
+            elif missing_reason is not None:
+                # مفيش صف حدث نربط بيه التأجيل (كتابة الصندوق فشلت) — مفيش تأجيل
+                # دائم ممكن؛ نفس السلوك القديم (تنبيه فوري) مع تنبيه في اللوج.
+                log.warning(
+                    "المحادثة %s: الرد النهائي مش متاح (%s) ومفيش حدث صندوق للتأجيل؛ هيتبعت التنبيه فورًا",
+                    cid, missing_reason,
+                )
+                final_reply = None
+            elif final_reply and event_id is not None:
+                self._record_final_reply_found(event_id, cid)
+
         try:
-            final_reply = await self._final_reply(cid, status)
             message = _compose_message(
                 format_notification(conv, status, self._base_url), status, final_reply
             )

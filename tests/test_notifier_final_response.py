@@ -5,12 +5,13 @@ message) and is appended only for the authoritative ``finished`` status.
 """
 import asyncio
 import html
+from datetime import datetime, timedelta, timezone
 
 from telegram.error import TelegramError
 
 from bot import handlers as h
 from bot.db import Database
-from bot.notifier import Notifier
+from bot.notifier import FINAL_REPLY_MAX_ATTEMPTS, Notifier
 from tests import cb_refs
 from tests.test_handlers import (
     CONV55,
@@ -62,9 +63,23 @@ def _conv(cid, status):
     return {"id": cid, "title": cid, "execution_status": status}
 
 
-def _notifier(tmp_path, client, bot):
+class _FakeClock:
+    """ساعة وهمية قابلة للتقديم — لاختبار بوابات مواعيد الاسترجاع الدائمة حتميًا
+    (OHB2-FINAL-REPLY-RECOVERY-RELIABILITY) من غير نوم حقيقي."""
+
+    def __init__(self):
+        self._now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    def __call__(self):
+        return self._now
+
+    def advance(self, seconds=3600):
+        self._now += timedelta(seconds=seconds)
+
+
+def _notifier(tmp_path, client, bot, clock=None):
     db = Database(str(tmp_path / "notifier-final.sqlite3"))
-    notifier = Notifier(client, db, bot, chat_id=1, base_url="https://app.test")
+    notifier = Notifier(client, db, bot, chat_id=1, base_url="https://app.test", clock=clock)
     db.upsert_notification_state(
         "c1", status="running", notified_status="running", updated_at="t"
     )
@@ -168,26 +183,55 @@ def test_send_failure_keeps_event_pending_then_recovers(tmp_path):
 def test_reply_fetch_failure_does_not_false_confirm(tmp_path):
     client = FakeClient([_conv("c1", "finished")], {"c1": "بعد التعافي"}, fail_times=1)
     bot = FakeBot()
-    notifier, db = _notifier(tmp_path, client, bot)
+    clock = _FakeClock()
+    notifier, db = _notifier(tmp_path, client, bot, clock=clock)
 
     asyncio.run(notifier.tick())
     assert bot.sent == []
     assert db.list_inbox()[0].delivery_status == "pending"
     assert db.get_notification_state("c1").notified_status == "running"
+    # OHB2-FINAL-REPLY-RECOVERY-RELIABILITY: فشل الـ API اتصنّف `api_error` واتأجّل
+    # بثبات في محور الاسترجاع (مش غياب مؤكد، ومش نجاح).
+    item = db.list_inbox()[0]
+    assert item.final_reply_attempts == 1
+    assert item.final_reply_last_outcome == "api_error"
+    assert item.final_reply_next_retry_at is not None
 
+    # من غير تقديم الساعة: بوابة الميعاد مغلقة ⇒ مفيش جلب تاني (مفيش polling ضيّق).
+    asyncio.run(notifier.tick())
+    assert client.reply_calls == ["c1"]
+    assert bot.sent == []
+
+    clock.advance()
     asyncio.run(notifier.tick())
     assert len(bot.sent) == 1
     assert "بعد التعافي" in _texts(bot)[0]
     assert db.list_inbox()[0].delivery_status == "delivered"
+    assert db.get_notification_state("c1").notified_status == "finished"
     db.close()
 
 
 def test_empty_final_response_is_stated_explicitly(tmp_path):
     client = FakeClient([_conv("c1", "finished")], {"c1": None})
     bot = FakeBot()
-    notifier, db = _notifier(tmp_path, client, bot)
+    clock = _FakeClock()
+    notifier, db = _notifier(tmp_path, client, bot, clock=clock)
 
     asyncio.run(notifier.tick())
+
+    # OHB2-FINAL-REPLY-RECOVERY-RELIABILITY: الغياب الأول **مش** نجاحًا — الحدث
+    # بيتأجّل بثبات (pending + محاولة استرجاع مسجّلة) ومفيش إرسال لحد ما الميزانية
+    # تخلص أو الرد يظهر.
+    assert bot.sent == []
+    item = db.list_inbox()[0]
+    assert item.delivery_status == "pending"
+    assert item.final_reply_attempts == 1
+    assert item.final_reply_last_outcome == "missing"
+    assert db.get_notification_state("c1").notified_status == "running"
+
+    for _ in range(FINAL_REPLY_MAX_ATTEMPTS - 1):
+        clock.advance()
+        asyncio.run(notifier.tick())
 
     assert len(bot.sent) == 1
     text = _texts(bot)[0]
@@ -195,6 +239,11 @@ def test_empty_final_response_is_stated_explicitly(tmp_path):
     # الغياب لازم يتقال صريح — مفيش ادّعاء اكتمال كامل برد مفقود.
     assert "مفيش رد نهائي متاح" in text
     assert db.get_notification_state("c1").notified_status == "finished"
+    item = db.list_inbox()[0]
+    assert item.delivery_status == "delivered"
+    assert item.final_reply_attempts == FINAL_REPLY_MAX_ATTEMPTS
+    assert item.final_reply_last_outcome == "exhausted"
+    assert item.final_reply_next_retry_at is None
     db.close()
 
 
@@ -330,11 +379,23 @@ def test_stale_reply_is_not_delivered_as_final(tmp_path):
     # العميل بيرجّع None لأن أحدث رد أقدم من آخر برومت (دور سابق/وسيط).
     client = FakeClient([_conv("c1", "finished")], {"c1": None})
     bot = FakeBot()
-    notifier, db = _notifier(tmp_path, client, bot)
+    clock = _FakeClock()
+    notifier, db = _notifier(tmp_path, client, bot, clock=clock)
 
     asyncio.run(notifier.tick())
 
+    # المحاولة الأولى: مفيش إرسال أصلًا — الرد القديم ما يتبعتش نهائيًا، والغياب
+    # الحالي بيتحوّل لاسترجاع مؤجّل محدود بدل تنبيه فوري.
+    assert bot.sent == []
+
+    for _ in range(FINAL_REPLY_MAX_ATTEMPTS - 1):
+        clock.advance()
+        asyncio.run(notifier.tick())
+
+    assert len(bot.sent) == 1
     text = _texts(bot)[0]
     assert "رد الـ agent:" not in text
     assert "مفيش رد نهائي متاح" in text
+    # الاسترجاع اتعمل بالميزانية كاملةً بس — من غير polling لا نهائي.
+    assert client.reply_calls == ["c1"] * FINAL_REPLY_MAX_ATTEMPTS
     db.close()
