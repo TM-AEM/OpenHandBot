@@ -1111,6 +1111,10 @@ class InboxItem:
     final_reply_attempts: int = 0
     final_reply_next_retry_at: str | None = None
     final_reply_last_outcome: str | None = None
+    # F-01: الرد النهائي المُتحقق منه والمُثبَّت عند أول استرجاع ناجح (أول وصول يفوز،
+    # مش بيتبدل أبدًا). إعادة محاولات التسليم بتستخدمه مباشرة من غير جلب API تاني،
+    # ففشل تليجرام ما بيستهلكش ميزانية الاسترجاع وما بيفقدش ردًا اتلقى فعلًا.
+    final_reply_text: str | None = None
 
     @property
     def unread(self) -> bool:
@@ -1390,7 +1394,12 @@ class Database:
                 -- بيتخزّن هنا (بيتقرأ وقت التسليم). الصفوف القديمة تاخد 0/NULL.
                 final_reply_attempts INTEGER NOT NULL DEFAULT 0,
                 final_reply_next_retry_at TEXT,
-                final_reply_last_outcome TEXT
+                final_reply_last_outcome TEXT,
+                -- OHB2-FINAL-REPLY-RECOVERY-FINDINGS-REMEDIATION (F-01): الرد النهائي
+                -- **المُتحقق منه والمُثبَّت** — بيُكتب مرة واحدة عند أول استرجاع ناجح
+                -- (أول وصول يفوز) وبيتعاد استخدامه في إعادة محاولات التسليم لتليجرام
+                -- من غير جلب تاني من الـAPI. NULL = لسه ما اتثبّتش رد.
+                final_reply_text TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_inbox_unread ON notification_inbox(read_at);
             CREATE INDEX IF NOT EXISTS idx_inbox_conversation
@@ -2156,6 +2165,12 @@ class Database:
         if inbox_cols and "final_reply_last_outcome" not in inbox_cols:
             self._conn.execute(
                 "ALTER TABLE notification_inbox ADD COLUMN final_reply_last_outcome TEXT"
+            )
+        # F-01: الرد النهائي المُثبَّت (إعادة استخدام عبر محاولات التسليم من غير جلب).
+        # إضافي nullable ⇒ الصفوف القديمة NULL = ما اتثبّتش رد بعد (سلوك جلب عادي).
+        if inbox_cols and "final_reply_text" not in inbox_cols:
+            self._conn.execute(
+                "ALTER TABLE notification_inbox ADD COLUMN final_reply_text TEXT"
             )
         if inbox_cols:
             self._conn.execute(
@@ -9582,7 +9597,7 @@ class Database:
         "delivery_status, delivery_attempts, last_attempt_at, delivered_at, last_error, "
         "next_retry_at, chat_id, transition_status, transition_seq, claim_token, claim_at, "
         "archived_at, final_reply_attempts, final_reply_next_retry_at, "
-        "final_reply_last_outcome"
+        "final_reply_last_outcome, final_reply_text"
     )
 
     @staticmethod
@@ -9594,7 +9609,7 @@ class Database:
             r["delivered_at"], r["last_error"], r["next_retry_at"], r["chat_id"],
             r["transition_status"], r["transition_seq"], r["claim_token"], r["claim_at"],
             r["archived_at"], r["final_reply_attempts"], r["final_reply_next_retry_at"],
-            r["final_reply_last_outcome"],
+            r["final_reply_last_outcome"], r["final_reply_text"],
         )
 
     @staticmethod
@@ -9905,21 +9920,23 @@ class Database:
 
         محور مستقل عن محاولات التسليم (`record_inbox_attempt`): هنا بنزوّد
         `final_reply_attempts` بس، وبنخزّن `outcome` (تصنيف آمن قصير من كود المُبلّغ:
-        missing/ambiguous/api_error/found/exhausted) وموعد المحاولة الجاية
+        missing/ambiguous/api_error/exhausted) وموعد المحاولة الجاية
         (`final_reply_next_retry_at`). الحجز (claim) بيتحرّر في نفس الكتابة عشان الحدث
-        يبقى متاحًا لميعاده. ولو `next_retry_at` موجود بنحدّث كمان عمود جدولة التسليم
-        `next_retry_at` **بنفس القيمة** — كده `list_due_pending_inbox` (مسار الاسترجاع)
-        بيحترم ميعاد الاسترجاع من غير أي تغيير في استعلامه؛ ولو None (نتیجة found أو
-        exhausted) عمود التسليم بيفضل كما هو. الكتابة كلها في معاملة واحدة (commit واحد).
+        يبقى متاحًا لميعاده.
+
+        OHB2-FINAL-REPLY-RECOVERY-FINDINGS-REMEDIATION (F-02): موعد الاسترجاع
+        **مش** بيتزامن لأي عمود تاني. عمود جدولة التسليم (`next_retry_at`) يخص
+        محور التسليم وحده (RetryAfter/محاولات تليجرام)، وموعد الاسترجاع يخص محور
+        الاسترجاع وحده — والاتنين بيتحققوا مستقلًا في `list_due_pending_inbox` فأي
+        واحد ما يدوسش على التاني. الكتابة كلها في معاملة واحدة (commit واحد).
         """
         conn = self._conn
         conn.execute(
             "UPDATE notification_inbox SET "
             "final_reply_attempts=final_reply_attempts+1, "
             "final_reply_last_outcome=?, final_reply_next_retry_at=?, "
-            "next_retry_at=COALESCE(?, next_retry_at), "
             "claim_token=NULL, claim_at=NULL WHERE id=?",
-            (str(outcome), next_retry_at, next_retry_at, int(item_id)),
+            (str(outcome), next_retry_at, int(item_id)),
         )
         row = conn.execute(
             "SELECT final_reply_attempts FROM notification_inbox WHERE id=?",
@@ -9927,6 +9944,29 @@ class Database:
         ).fetchone()
         conn.commit()
         return int(row["final_reply_attempts"]) if row else 0
+
+    def persist_final_reply_text(self, item_id: int, reply_text: str) -> bool:
+        """يثبّت الرد النهائي المُتحقق منه على صف الحدث (F-01). يرجّع True لو الكتابة حصلت.
+
+        **أول كتابة تفوز ولا تُستبدل أبدًا**: الشرط `final_reply_text IS NULL` في نفس
+        جملة UPDATE الذرّية معناه إن ردًا مُثبَّتًا ما بيتبدلش بنتيجة أقدم/أغرب أبدًا،
+        وإعادة الجلب بعد التثبيت ما بتحصلش أصلًا في المُبلّغ (بيستخدم المُثبَّت مباشرة).
+        الكتابة بتزوّد عدّاد الاسترجاع مرة واحدة (محاولة ناجحة حقيقية) وتخزّن النتيجة
+        `found` وتمسح موعد الاسترجاع الجاي. **مش** بتمس رمز الحجز (claim): المستدعي في
+        مسار الاسترجاع لسه ماسك الحجز لحد ما الإرسال يخلص (`mark_inbox_delivered`/
+        `record_inbox_attempt` بيحررّوه كالعادة) — التحرير المبكر كان هيضعف حماية الـ
+        claim lease أثناء نافذة الإرسال.
+        """
+        conn = self._conn
+        cur = conn.execute(
+            "UPDATE notification_inbox SET final_reply_text=?, "
+            "final_reply_attempts=final_reply_attempts+1, "
+            "final_reply_last_outcome='found', final_reply_next_retry_at=NULL "
+            "WHERE id=? AND final_reply_text IS NULL",
+            (reply_text, int(item_id)),
+        )
+        conn.commit()
+        return bool(cur.rowcount)
 
     def list_due_pending_inbox(
         self,
@@ -9937,7 +9977,12 @@ class Database:
         unclaimed: bool = False,
         claim_cutoff: str | None = None,
     ) -> list[InboxItem]:
-        """أحداث تسليم معلّقة **حان وقتها** (next_retry_at فاضي/عدّى)، الأقدم أولًا.
+        """أحداث تسليم معلّقة **حان وقتها** (موعدا التسليم والاسترجاع فاضيين/عدّوا)، الأقدم أولًا.
+
+        F-02: المحوران مستقلان — الحدث ما يبقاش مستحقًا إلا لو **الاتنين** حان وقتهما:
+        `next_retry_at` (تسليم تليجرام) **و**`final_reply_next_retry_at` (استرجاع الرد
+        النهائي). الصفوف بلا محور استرجاع عندها العمود NULL ⇒ الشرط التاني دائمًا صح
+        ليها (سلوك ما قبل فصل المحاور كما هو).
 
         `kinds` = أنواع الإشعارات المسموحة (لكل مالك تسليم مساحته).
 
@@ -9949,8 +9994,9 @@ class Database:
         clauses = [
             "delivery_status='pending'",
             "(next_retry_at IS NULL OR next_retry_at<=?)",
+            "(final_reply_next_retry_at IS NULL OR final_reply_next_retry_at<=?)",
         ]
-        params: list[object] = [now]
+        params: list[object] = [now, now]
         if kinds is not None:
             placeholders = ",".join("?" for _ in kinds)
             clauses.append(f"kind IN ({placeholders})")

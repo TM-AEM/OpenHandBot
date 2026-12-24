@@ -164,6 +164,8 @@ def test_first_attempt_success_records_found_state(tmp_path):
     assert item.final_reply_attempts == 1
     assert item.final_reply_last_outcome == "found"
     assert item.final_reply_next_retry_at is None
+    # F-01: الرد اتثبّت في الصف نفسه (مش بس نتيجة) ليعاد استخدامه بلا جلب.
+    assert item.final_reply_text == "التقرير النهائي"
     assert db.get_notification_state("c1").notified_status == "finished"
     db.close()
 
@@ -431,21 +433,25 @@ def test_telegram_failure_keeps_retrieval_and_delivery_separate(tmp_path):
     _tick(notifier)
     assert bot.sent == []
     item = _item(db, "c1")
-    # الرد اتسترجع فعلًا (found) لكن التسليم لتليجرام فشل — المحوران منفصلان:
+    # الرد اتسترجع فعلًا (found) واتثبّت، لكن التسليم لتليجرام فشل — المحوران منفصلان:
     assert item.delivery_status == "pending"
     assert item.final_reply_last_outcome == "found"
     assert item.final_reply_attempts == 1
     assert item.delivery_attempts == 1
     assert item.final_reply_next_retry_at is None  # مفيش تأجيل استرجاع
+    assert item.final_reply_text == "الرد الجاهز"  # F-01: مُثبَّت في الصف
     assert db.get_notification_state("c1").notified_status == "running"
 
     clock.advance()
     _tick(notifier)
     assert len(bot.sent) == 1
     assert "الرد الجاهز" in _texts(bot)[0]
+    # F-01: إعادة التسليم استخدمت المُثبَّت — صفر جلب إضافي وصفر استهلاك ميزانية.
+    assert client.calls == ["c1"]
     item = _item(db, "c1")
     assert item.delivery_status == "delivered"
     assert item.delivery_attempts == 1  # نجاح التسليم ما زوّدش عدّاد الفشل
+    assert item.final_reply_attempts == 1  # ← كان 2 قبل إصلاح F-01 (جلب مكرر)
     assert item.final_reply_last_outcome == "found"
     db.close()
 
@@ -713,7 +719,7 @@ def test_migration_adds_retrieval_columns_to_existing_db(tmp_path):
     cols = {row[1] for row in raw.execute("PRAGMA table_info(notification_inbox)")}
     raw.close()
     assert {"final_reply_attempts", "final_reply_next_retry_at",
-            "final_reply_last_outcome"} <= cols
+            "final_reply_last_outcome", "final_reply_text"} <= cols
 
     item = db.get_inbox_item(eid)
     assert item is not None
@@ -722,4 +728,521 @@ def test_migration_adds_retrieval_columns_to_existing_db(tmp_path):
     assert item.final_reply_attempts == 0
     assert item.final_reply_next_retry_at is None
     assert item.final_reply_last_outcome is None
+    assert item.final_reply_text is None
     db.close()
+
+    # إعادة فتح القاعدة المهاجَرة: التهيئة التانية idempotent (نفس الأعمدة بالضبط،
+    # والصف ما اتمسش) — آمن على القواعد المهاجَرة جزئيًا والمهاجَرة كاملة.
+    db2 = Database(path)
+    raw2 = sqlite3.connect(path)
+    cols2 = {row[1] for row in raw2.execute("PRAGMA table_info(notification_inbox)")}
+    raw2.close()
+    assert cols2 == cols
+    item2 = db2.get_inbox_item(eid)
+    assert item2.delivery_status == "pending"
+    assert item2.final_reply_attempts == 0
+    assert item2.final_reply_text is None
+    db2.close()
+
+
+# ------------------------------------- F-01: الرد المُثبَّت عبر محاولات التسليم
+
+
+def _bare_event(db, cid="c1"):
+    return db.add_inbox_event(
+        cid, "t", "proactive", "m", "t", event_key=f"{cid}-k", chat_id=1,
+        transition_status="finished", transition_seq=1,
+    )
+
+
+def test_found_reply_persisted_and_reused_without_refetch(tmp_path):
+    clock = _FakeClock()
+    client = ClassifiedClient([_conv("c1")], {"c1": [("نص مُثبَّت", None)]})
+    bot = FakeBot(fail_times=2)
+    notifier, db, _ = _make(tmp_path, client, bot, clock)
+    _seed(db, "c1")
+
+    _tick(notifier)  # found + persisted، تليجرام يفشل
+    item = _item(db, "c1")
+    assert item.final_reply_text == "نص مُثبَّت"
+    assert item.final_reply_attempts == 1
+    assert client.calls == ["c1"]
+
+    clock.advance()
+    _tick(notifier)  # تليجرام يفشل تاني — صفر جلب وصفر استهلاك ميزانية استرجاع
+    assert client.calls == ["c1"]
+    item = _item(db, "c1")
+    assert item.final_reply_attempts == 1
+    assert item.delivery_attempts == 2
+    assert item.final_reply_last_outcome == "found"
+    assert item.final_reply_text == "نص مُثبَّت"
+
+    clock.advance()
+    _tick(notifier)  # النجاح التالت من المُثبَّت وحده
+    assert len(bot.sent) == 1
+    assert "نص مُثبَّت" in _texts(bot)[0]
+    assert client.calls == ["c1"]
+    assert _item(db, "c1").final_reply_attempts == 1
+    db.close()
+
+
+def test_persisted_reply_survives_api_outage(tmp_path):
+    clock = _FakeClock()
+    client = ClassifiedClient([_conv("c1")], {"c1": [("النص الثابت", None)]})
+    bot = FakeBot(fail_times=1)
+    notifier, db, _ = _make(tmp_path, client, bot, clock)
+    _seed(db, "c1")
+
+    _tick(notifier)
+    assert _item(db, "c1").final_reply_text == "النص الثابت"
+
+    # الـ API يقع تمامًا بعد التثبيت — التسليم بيكمل من المُثبَّت من غير أي جلب.
+    client._outcomes["c1"] = [ApiError("down")]
+    clock.advance()
+    _tick(notifier)
+    assert len(bot.sent) == 1
+    assert "النص الثابت" in _texts(bot)[0]
+    assert client.calls == ["c1"]  # جلب واحد بس في العمر كله
+    db.close()
+
+
+def test_persisted_reply_survives_restart(tmp_path):
+    clock = _FakeClock()
+    client = ClassifiedClient([_conv("c1")], {"c1": [("رد ناجٍ", None)]})
+    bot = FakeBot(fail_times=1)
+    notifier, db, path = _make(tmp_path, client, bot, clock)
+    _seed(db, "c1")
+
+    _tick(notifier)
+    assert _item(db, "c1").final_reply_text == "رد ناجٍ"
+    db.close()
+
+    db2 = Database(path)
+    notifier2 = Notifier(
+        client, db2, bot, chat_id=1, base_url="https://app.test", clock=clock
+    )
+    clock.advance()
+    _tick(notifier2)
+    assert len(bot.sent) == 1
+    assert "رد ناجٍ" in _texts(bot)[0]
+    assert client.calls == ["c1"]  # إعادة التشغيل ما جلبتش تاني
+    db2.close()
+
+
+def test_persisted_reply_cannot_be_overwritten(tmp_path):
+    db = Database(str(tmp_path / "ow.sqlite3"))
+    eid = _bare_event(db)
+
+    assert db.persist_final_reply_text(eid, "الأصلي") is True
+    # أول تثبيت يفوز: أي كتابة لاحقة (أقدم/أغرب) مرفوضة ولا تستهلك ميزانية.
+    assert db.persist_final_reply_text(eid, "المُبدَّل") is False
+    item = db.get_inbox_item(eid)
+    assert item.final_reply_text == "الأصلي"
+    assert item.final_reply_attempts == 1
+    assert item.final_reply_last_outcome == "found"
+    db.close()
+
+
+def test_recovery_path_uses_persisted_reply_without_fetch(tmp_path):
+    clock = _FakeClock()
+    client = ClassifiedClient([], {"c9": [("رد جديد", None)]})
+    bot = FakeBot()
+    notifier, db, _ = _make(tmp_path, client, bot, clock)
+    eid = _seed_pending_finished(db, clock)
+    assert db.persist_final_reply_text(eid, "نص مُثبَّت مسبقًا") is True
+
+    _tick(notifier)  # مسار الاسترجاع: المُثبَّت يتسلّم بصفر جلب
+
+    assert len(bot.sent) == 1
+    assert "نص مُثبَّت مسبقًا" in _texts(bot)[0]
+    assert client.calls == []
+    item = db.get_inbox_item(eid)
+    assert item.delivery_status == "delivered"
+    assert item.final_reply_attempts == 1
+    assert item.final_reply_text == "نص مُثبَّت مسبقًا"
+    db.close()
+
+
+# --------------------------------------- F-02: فصل مواعيد الاسترجاع والتسليم
+
+
+def test_retrieval_deadline_cannot_overwrite_delivery_deadline(tmp_path):
+    db = Database(str(tmp_path / "f02.sqlite3"))
+    eid = _bare_event(db)
+    t_delivery = "2026-01-01T01:00:00+00:00"
+    t_retrieval = "2026-01-01T00:05:00+00:00"
+    db.set_inbox_retry_deadline(eid, t_delivery)
+    db.record_final_reply_attempt(eid, outcome="missing", next_retry_at=t_retrieval)
+    item = db.get_inbox_item(eid)
+    assert item.next_retry_at == t_delivery  # موعد التسليم سليم لم يُدَس
+    assert item.final_reply_next_retry_at == t_retrieval
+    db.close()
+
+
+def test_delivery_deadline_cannot_overwrite_retrieval_deadline(tmp_path):
+    db = Database(str(tmp_path / "f02.sqlite3"))
+    eid = _bare_event(db)
+    t_delivery = "2026-01-01T01:00:00+00:00"
+    t_retrieval = "2026-01-01T00:05:00+00:00"
+    db.record_final_reply_attempt(eid, outcome="api_error", next_retry_at=t_retrieval)
+    db.set_inbox_retry_deadline(eid, t_delivery)
+    item = db.get_inbox_item(eid)
+    assert item.final_reply_next_retry_at == t_retrieval
+    assert item.next_retry_at == t_delivery
+    db.close()
+
+
+def test_list_due_requires_both_deadlines(tmp_path):
+    clock = _FakeClock()
+    db = Database(str(tmp_path / "f02.sqlite3"))
+    eid = _bare_event(db)
+    now = clock().isoformat()
+    past = clock.iso_after(-3600)
+    future = clock.iso_after(3600)
+
+    # الاسترجاع متأخر والتسليم مستحق ⇒ مش مستحق.
+    db.record_final_reply_attempt(eid, outcome="missing", next_retry_at=future)
+    assert db.list_due_pending_inbox(now, kinds=("proactive",)) == []
+
+    # التسليم متأخر والاسترجاع مستحق ⇒ مش مستحق.
+    db.record_final_reply_attempt(eid, outcome="missing", next_retry_at=past)
+    db.set_inbox_retry_deadline(eid, future)
+    assert db.list_due_pending_inbox(now, kinds=("proactive",)) == []
+
+    # الاتنين مستحقين ⇒ مستحق.
+    db.set_inbox_retry_deadline(eid, past)
+    due = db.list_due_pending_inbox(now, kinds=("proactive",))
+    assert [it.id for it in due] == [eid]
+    db.close()
+
+
+def test_both_deadlines_survive_restart(tmp_path):
+    path = str(tmp_path / "f02.sqlite3")
+    db = Database(path)
+    eid = _bare_event(db)
+    db.set_inbox_retry_deadline(eid, "2026-01-01T01:00:00+00:00")
+    db.record_final_reply_attempt(
+        eid, outcome="missing", next_retry_at="2026-01-01T00:05:00+00:00"
+    )
+    db.close()
+
+    db2 = Database(path)
+    item = db2.get_inbox_item(eid)
+    assert item.next_retry_at == "2026-01-01T01:00:00+00:00"
+    assert item.final_reply_next_retry_at == "2026-01-01T00:05:00+00:00"
+    db2.close()
+
+
+# ------------------------------------------- F-03: سياسة موحدة في المسارين
+
+
+def test_both_paths_share_retrieval_policy(tmp_path):
+    # نفس الناتج (missing) في مسار `_process` ومسار `_deliver_pending_event`
+    # ⇒ نفس الحالة المخزّنة بالضبط (سياسة واحدة `_resolve_final_reply`).
+    results = {}
+    for label, via_recovery in (("process", False), ("recovery", True)):
+        clock = _FakeClock()
+        client = ClassifiedClient(
+            [] if via_recovery else [_conv("c1")], {"c1": [(None, "missing")]}
+        )
+        bot = FakeBot()
+        notifier, db, _ = _make(tmp_path, client, bot, clock, name=f"{label}.sqlite3")
+        if via_recovery:
+            db.upsert_notification_state(
+                "c1", status="running", notified_status="running", updated_at="t"
+            )
+            seq = db.note_transition(
+                "c1", "finished", terminal=True, now=clock().isoformat()
+            )
+            db.add_inbox_event(
+                "c1", "t", "proactive", "pmsg", clock().isoformat(),
+                event_key=f"c1|proactive|{seq}", chat_id=1,
+                transition_status="finished", transition_seq=seq,
+            )
+        else:
+            _seed(db, "c1")
+        _tick(notifier)
+        item = _item(db, "c1")
+        results[label] = (
+            bot.sent, item.delivery_status, item.final_reply_attempts,
+            item.final_reply_last_outcome,
+            item.final_reply_next_retry_at is not None, list(client.calls),
+        )
+        db.close()
+    assert results["process"] == results["recovery"] == (
+        [], "pending", 1, "missing", True, ["c1"]
+    )
+
+
+# --------------------------------------------- F-06: فشل الكتابة وأمان الحجز
+
+
+def test_recovery_persistence_failure_releases_claim_safely(tmp_path, monkeypatch):
+    clock = _FakeClock()
+    client = ClassifiedClient([], {"c9": [(None, "missing")]})
+    bot = FakeBot()
+    notifier, db, _ = _make(tmp_path, client, bot, clock)
+    eid = _seed_pending_finished(db, clock)
+
+    real_record = db.record_final_reply_attempt
+    state = {"fail": True}
+
+    def flaky(item_id, **kw):
+        if state["fail"]:
+            raise RuntimeError("disk full")
+        return real_record(item_id, **kw)
+
+    monkeypatch.setattr(db, "record_final_reply_attempt", flaky)
+
+    _tick(notifier)
+    item = db.get_inbox_item(eid)
+    assert bot.sent == []
+    assert item.delivery_status == "pending"
+    # الحجز اتحرّر فورًا بالرمز بتاعنا — مش انتظار انتهاء الـ lease (5 دقائق):
+    assert item.claim_token is None
+    assert item.claim_at is None
+    assert item.final_reply_attempts == 0  # الكتابة فشلت ⇒ العدّاد ما اتزودش
+
+    # محاولة تانية (الكتابة سليمة دلوقتي) بتتأجل طبيعيًا بلا انتظار:
+    state["fail"] = False
+    _tick(notifier)
+    item = db.get_inbox_item(eid)
+    assert item.final_reply_attempts == 1
+    assert item.final_reply_last_outcome == "missing"
+    assert item.final_reply_next_retry_at is not None
+    db.close()
+
+
+def test_process_persistence_failure_sends_nothing_and_recovers(tmp_path, monkeypatch):
+    clock = _FakeClock()
+    client = ClassifiedClient(
+        [_conv("c1")], {"c1": [(None, "missing"), ("الرد بعد الإصلاح", None)]}
+    )
+    bot = FakeBot()
+    notifier, db, _ = _make(tmp_path, client, bot, clock)
+    _seed(db, "c1")
+
+    real_record = db.record_final_reply_attempt
+    state = {"fail": True}
+
+    def flaky(item_id, **kw):
+        if state["fail"]:
+            raise RuntimeError("disk full")
+        return real_record(item_id, **kw)
+
+    monkeypatch.setattr(db, "record_final_reply_attempt", flaky)
+
+    _tick(notifier)
+    assert bot.sent == []  # مفيش إرسال ولا نجاح كاذب عند فشل الكتابة
+    item = _item(db, "c1")
+    assert item.delivery_status == "pending"
+    assert item.final_reply_attempts == 0
+    assert db.get_notification_state("c1").notified_status == "running"
+
+    state["fail"] = False
+    _tick(notifier)  # الناتج التاني في الطابور found ⇒ إرسال طبيعي
+    assert len(bot.sent) == 1
+    assert "الرد بعد الإصلاح" in _texts(bot)[0]
+    assert _item(db, "c1").delivery_status == "delivered"
+    db.close()
+
+
+def test_claim_release_is_token_guarded(tmp_path):
+    db = Database(str(tmp_path / "f06.sqlite3"))
+    eid = _bare_event(db)
+    now = "2026-01-01T00:00:00+00:00"
+
+    assert db.claim_pending_inbox(eid, "token-A", now) is True
+    # تحرير برمز غلط (عامل منتهي/غريب) ما بيمسش حجز صاحب الحجز الحالي:
+    db.clear_inbox_claim(eid, "token-B")
+    assert db.get_inbox_item(eid).claim_token == "token-A"
+    # المنافس ما يقدرش يحجز فوق الحجز القائم:
+    assert db.claim_pending_inbox(eid, "token-B", now) is False
+    # التحرير بالرمز الصح بيشتغل، وبعده الحجز متاح فورًا لعامل تاني:
+    db.clear_inbox_claim(eid, "token-A")
+    assert db.get_inbox_item(eid).claim_token is None
+    assert db.claim_pending_inbox(eid, "token-C", now) is True
+    db.close()
+
+
+def test_stale_claim_recovered_after_lease_expiry(tmp_path):
+    clock = _FakeClock()
+    client = ClassifiedClient([], {"c9": [("بعد الـ lease", None)]})
+    bot = FakeBot()
+    notifier, db, _ = _make(tmp_path, client, bot, clock)
+    eid = _seed_pending_finished(db, clock)
+    # حجز أخده عامل وقع قبل ما يحرّره — عمره أطول من الـ lease (5 دقائق):
+    stale_at = (clock() - timedelta(minutes=10)).isoformat()
+    assert db.claim_pending_inbox(eid, "dead-token", stale_at) is True
+
+    _tick(notifier)
+
+    assert len(bot.sent) == 1
+    assert "بعد الـ lease" in _texts(bot)[0]
+    assert db.get_inbox_item(eid).delivery_status == "delivered"
+    db.close()
+
+
+# --------------------------------------------- F-05: حدود نافذة البحث (100)
+
+
+def _limited_client(msg_items, action_items):
+    """عميل حقيقي بمعالِج بيحترم `limit` زي السيرفر (أحدث N حدث) — لاختبار حدود
+    نافذة `FINAL_REPLY_WINDOW` عند السطح الحقيقي للطلب."""
+    import httpx
+
+    from tests.test_openhands_client import make_client
+
+    def handler(request):
+        kind = request.url.params.get("kind__eq")
+        limit = int(request.url.params.get("limit") or 0)
+        items = msg_items if kind == "MessageEvent" else action_items
+        return httpx.Response(200, json={"items": items[:limit]})
+
+    return make_client(handler)
+
+
+def test_final_reply_window_boundary():
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    def ts(sec):
+        return (base + timedelta(seconds=sec)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def build(n_agents, actions=()):
+        # الأحدث أولًا كما يرجّع السيرفر (TIMESTAMP_DESC): agents ثم البرومبت أخيرًا.
+        msgs = [_msg("agent", f"رسالة {i}", ts(i)) for i in range(n_agents, 0, -1)]
+        msgs.append(_msg("user", "البرومت", ts(0)))
+        return _limited_client(msgs, list(actions))
+
+    # 99 رسالة agent + البرومبت = 100 حدث بالضبط ⇒ داخل النافذة، الأخير يُوجد.
+    assert asyncio.run(build(99).get_final_reply_classified("c")) == (
+        "رسالة 99", None,
+    )
+    # 100 رسالة agent ⇒ البرومبت بره النافذة (100 الأحدث كلهم agent) ⇒
+    # مرشّح بلا أساس مقارنة ⇒ ambiguous وفشل مغلق (موثّق في F-05) — مش رد غلط.
+    assert asyncio.run(build(100).get_final_reply_classified("c")) == (
+        None, FINAL_REPLY_AMBIGUOUS,
+    )
+    # حتى FinishAction الصالح زمنيًا محتاج مرساة البرومبت داخل النافذة لنثبت
+    # حداثته للدور الحالي — بلا برومبت في النافذة ⇒ ambiguous وفشل مغلق أيضًا
+    # (نفس سياسة F-05 الموثّقة: لا اختيار بلا إثبات حداثة).
+    fin = _finish("تقرير النهاية", ts(500))
+    assert asyncio.run(build(100, [fin]).get_final_reply_classified("c")) == (
+        None, FINAL_REPLY_AMBIGUOUS,
+    )
+    # وبوجود البرومبت داخل النافذة (99) الـ FinishAction الأحدث يفوز كالعادة.
+    assert asyncio.run(build(99, [fin]).get_final_reply_classified("c")) == (
+        "تقرير النهاية", None,
+    )
+
+
+# --------------------------------------------- F-07: اختيار الرد النهائي
+
+
+def test_intermediate_then_final_answer_selected():
+    # ترتيب نزولي كما يرجّع السيرفر فعليًا (TIMESTAMP_DESC): الأحدث أولًا —
+    # الاختيار لازم يثبت على الأحدث ولا ينزل للوسيطة.
+    client = _exchange_client(
+        [_msg("agent", "الإجابة النهائية", "2026-01-01T00:03:00Z"),
+         _msg("agent", "رسالة وسيطة", "2026-01-01T00:01:00Z"),
+         _msg("user", "البرومت", "2026-01-01T00:00:00Z")],
+        [],
+    )
+    assert asyncio.run(client.get_final_reply_classified("c")) == (
+        "الإجابة النهائية", None,
+    )
+
+
+def test_finish_action_selection_variants():
+    # FinishAction أحدث من رسالة agent وسيطة ⇒ نص التقرير هو النهائي.
+    c1 = _exchange_client(
+        [_msg("user", "p", "2026-01-01T00:00:00Z"),
+         _msg("agent", "وسيطة", "2026-01-01T00:01:00Z")],
+        [_finish("تقرير النهاية", "2026-01-01T00:02:00Z")],
+    )
+    assert asyncio.run(c1.get_final_reply_classified("c")) == (
+        "تقرير النهاية", None,
+    )
+    # FinishAction بنص فاضي ⇒ مش مرشّح؛ رسالة agent مؤهّلة أحدث من البرومبت تفوز.
+    c2 = _exchange_client(
+        [_msg("user", "p", "2026-01-01T00:00:00Z"),
+         _msg("agent", "الرد الحقيقي", "2026-01-01T00:01:00Z")],
+        [_finish("   ", "2026-01-01T00:02:00Z")],
+    )
+    assert asyncio.run(c2.get_final_reply_classified("c")) == (
+        "الرد الحقيقي", None,
+    )
+
+
+def test_finish_preferred_on_timestamp_tie():
+    client = _exchange_client(
+        [_msg("user", "p", "2026-01-01T00:00:00Z"),
+         _msg("agent", "رسالة", "2026-01-01T00:01:00Z")],
+        [_finish("تقرير", "2026-01-01T00:01:00Z")],
+    )
+    assert asyncio.run(client.get_final_reply_classified("c")) == ("تقرير", None)
+
+
+def test_agent_message_newer_than_finish_wins_by_timestamp():
+    # سياسة موثّقة (F-07): الاختيار بالأحدث القابل للإثبات زمنيًا؛ FinishAction
+    # يفوز عند التساوي فقط — مفيش تخمين هوية.
+    client = _exchange_client(
+        [_msg("user", "p", "2026-01-01T00:00:00Z"),
+         _msg("agent", "رسالة لاحقة", "2026-01-01T00:03:00Z")],
+        [_finish("تقرير", "2026-01-01T00:02:00Z")],
+    )
+    assert asyncio.run(client.get_final_reply_classified("c")) == (
+        "رسالة لاحقة", None,
+    )
+
+
+def test_malformed_identity_and_empty_content_classification():
+    # رد بلا timestamp ⇒ مرشّح موجود لكن حداثته مش قابلة للإثبات ⇒ ambiguous.
+    c1 = _exchange_client(
+        [_msg("user", "p", "2026-01-01T00:00:00Z"), _msg("agent", "بلا وقت")], []
+    )
+    assert asyncio.run(c1.get_final_reply_classified("c")) == (
+        None, FINAL_REPLY_AMBIGUOUS,
+    )
+    # محتوى فاضي ⇒ مش مرشّح أصلًا ⇒ missing.
+    c2 = _exchange_client(
+        [_msg("user", "p", "2026-01-01T00:00:00Z"),
+         _msg("agent", "   ", "2026-01-01T00:01:00Z")],
+        [],
+    )
+    assert asyncio.run(c2.get_final_reply_classified("c")) == (
+        None, FINAL_REPLY_MISSING,
+    )
+
+
+def test_stale_finish_and_previous_run_text_rejected():
+    # FinishAction من دور سابق (أقدم من برومبت الدور الحالي) ⇒ missing.
+    c1 = _exchange_client(
+        [_msg("user", "برومبت جديد", "2026-01-01T00:05:00Z")],
+        [_finish("نهاية دور قديم", "2026-01-01T00:01:00Z")],
+    )
+    assert asyncio.run(c1.get_final_reply_classified("c")) == (
+        None, FINAL_REPLY_MISSING,
+    )
+    # نص دور فاشل سابق قبل البرومبت الحالي ⇒ عمره ما بيُختار نهائيًا للدور الحالي
+    # (لا توجد علامات خطأ منفصلة في النموذج — الحداثة وحدها هي الحكم).
+    c2 = _exchange_client(
+        [_msg("agent", "خطأ الدور السابق", "2026-01-01T00:01:00Z"),
+         _msg("user", "إعادة المحاولة", "2026-01-01T00:02:00Z")],
+        [],
+    )
+    assert asyncio.run(c2.get_final_reply_classified("c")) == (
+        None, FINAL_REPLY_MISSING,
+    )
+    assert asyncio.run(c2.get_final_reply("c")) is None
+
+
+def test_reply_at_exact_prompt_timestamp_rejected():
+    client = _exchange_client(
+        [_msg("user", "p", "2026-01-01T00:00:00Z"),
+         _msg("agent", "نفس اللحظة", "2026-01-01T00:00:00Z")],
+        [],
+    )
+    assert asyncio.run(client.get_final_reply_classified("c")) == (
+        None, FINAL_REPLY_MISSING,
+    )
