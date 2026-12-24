@@ -164,32 +164,19 @@ def test_format_conversation_includes_pr_link():
 # TASK 55 (المرحلة B): truncate + format_conversation_view
 # =====================================================================
 from bot.messages import (  # noqa: E402
-    FOOTER_RESERVE,
-    PROMPT_PREVIEW,
-    REPLY_PREVIEW,
+    PREVIEW_CHARS_PER_LINE,
+    PREVIEW_MAX_LINES,
     TELEGRAM_LIMIT,
     format_conversation_view,
-    truncate,
 )
 
 FOOTER = ""  # إرشاد التوجيه اتشال من رسالة فتح الشات.
 
 
-def test_truncate_short_unchanged():
-    assert truncate("مرحبا", 10) == ("مرحبا", False)
-
-
-def test_truncate_long_marks_cut():
-    text, cut = truncate("x" * 50, 10)
-    assert cut is True
-    assert text.endswith("…")
-    assert text.startswith("x" * 10)
-
-
-def test_truncate_empty_and_whitespace():
-    assert truncate(None, 10) == ("", False)
-    assert truncate("", 10) == ("", False)
-    assert truncate("   \n ", 10) == ("", False)
+# OHB2-CHAT-DASHBOARD-COMPACT-PREVIEW-REMEDIATION: دالة `truncate` القديمة
+# (قص بعدد الحروف) اتشالت — كانت مستخدمة بس في عرض الشات — وحلّت محلها معاينة
+# سطرين مرئيين (`_preview_text`). اختبارات المعاينة الجديدة في
+# tests/test_conversation_dashboard_preview.py.
 
 
 def test_view_without_user_text():
@@ -221,7 +208,7 @@ def test_view_long_reply_is_cut():
     conv = {"title": "شات", "execution_status": "finished"}
     out, cut = format_conversation_view(conv, None, "ر" * 5000)
     assert cut is True
-    # المعاينة محصورة بحد الرد (REPLY_PREVIEW لما المساحة تسمح).
+    # المعاينة محصورة بسطرين مرئيين، فالناتج قصير مهما طال الرد الأصلي.
     assert len(out) < 2000
     assert "…" in out
 
@@ -229,8 +216,10 @@ def test_view_long_reply_is_cut():
 def test_view_long_prompt_is_truncated():
     conv = {"title": "شات", "execution_status": "running"}
     out, _ = format_conversation_view(conv, "ب" * 5000, None)
-    # معاينة البرومت عند PROMPT_PREVIEW (300) مش النص الكامل.
-    assert len(out) < PROMPT_PREVIEW + 400
+    # معاينة البرومت محصورة بسطرين مرئيين (مش النص الكامل)، والحالة تحتها ظاهرة.
+    assert out.count("ب") <= PREVIEW_MAX_LINES * PREVIEW_CHARS_PER_LINE
+    assert "…" in out
+    assert out.rstrip().endswith("الحالة: شغال 🟢")
 
 
 def test_view_very_long_title_stays_within_limit_with_footer():
@@ -240,20 +229,24 @@ def test_view_very_long_title_stays_within_limit_with_footer():
     assert len(out) + len(FOOTER) <= TELEGRAM_LIMIT
 
 
-def test_view_reply_limit_never_below_floor():
-    # الحد الأدنى 200 يمنع تقليص الرد لنص تافه لما الهيدر ياخد مساحة كبيرة.
+def test_view_reply_preview_two_lines_even_with_large_header():
+    # OHB2-CHAT-DASHBOARD-COMPACT-PREVIEW-REMEDIATION: عقد جديد — معاينة الرد
+    # سطرين مرئيين كحد أقصى دايمًا (أُلغي حد/أرضية الحروف القديم)، لكنها بتفضل
+    # معاينة جوهرية مش تافهة، والحالة تحتها ظاهرة دائمًا.
     conv = {"title": "ع" * 100, "execution_status": "running"}
-    out, _ = format_conversation_view(conv, None, "ر" * 5000)
-    # الرد المعروض أطول من 200 حرف (مفيش تقليص مفرط).
-    assert out.count("ر") >= 200
-    assert REPLY_PREVIEW <= 800  # ثابت موثّق
-    assert FOOTER_RESERVE == 250
+    out, cut = format_conversation_view(conv, None, "ر" * 5000)
+    assert cut is True
+    assert PREVIEW_MAX_LINES * PREVIEW_CHARS_PER_LINE >= out.count("ر") >= 80
+    assert out.rstrip().endswith("الحالة: شغال 🟢")
+    assert len(out) <= TELEGRAM_LIMIT
 
 
 def test_view_long_title_and_prompt_stay_within_limit():
-    # انحراف مقصود: عنوان + برومت طويلين جداً ⇒ العنوان بيتقص عشان الضمان ≤4096
-    # والأرضية 200 يفضلوا مضمونين مع بعض.
+    # عنوان + برومت + رد طويلين جداً ⇒ العنوان بيتقص عشان الضمان ≤4096،
+    # والمعاينات محصورة بسطرين مرئيين، والحالة آخر سطر ظاهرة دائمًا.
     conv = {"title": "ع" * 6000, "execution_status": "running", "selected_repository": "o/r"}
-    out, _ = format_conversation_view(conv, "ب" * 6000, "ر" * 6000)
+    out, cut = format_conversation_view(conv, "ب" * 6000, "ر" * 6000)
     assert len(out) + len(FOOTER) <= TELEGRAM_LIMIT
-    assert out.count("ر") >= 200
+    assert cut is True
+    assert out.count("ر") >= 80
+    assert out.rstrip().endswith("الحالة: شغال 🟢")

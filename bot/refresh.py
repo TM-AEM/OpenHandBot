@@ -502,7 +502,8 @@ class ConversationRefreshService:
         # that the keyboard a user is currently looking at carried every button,
         # and it is not repaired merely by capacity becoming available — an
         # unchanged refresh stays a no-op. The digest also covers the payload
-        # that is actually sent (the raw text; ``_edit`` only HTML-escapes it),
+        # that is actually sent (the HTML-ready text from the shared builder;
+        # ``_edit`` sends it as-is),
         # so it cannot drift from the delivered message body.
         fingerprint = view_fingerprint(text, preview_markup)
         return fingerprint, render
@@ -786,7 +787,7 @@ class ConversationRefreshService:
             await self.bot.edit_message_text(
                 chat_id=target.chat_id,
                 message_id=target.message_id,
-                text=escape_html(text),
+                text=text,
                 parse_mode=ParseMode.HTML,
                 reply_markup=markup,
             )

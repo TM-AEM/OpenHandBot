@@ -6,7 +6,7 @@ from typing import Callable
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from .callback_refs import CallbackRefCapacityExhausted
-from .messages import format_conversation_view
+from .messages import escape_html, format_conversation_view
 
 CALLBACK_DATA_LIMIT = 64  # حد تيليجرام بالبايت
 
@@ -115,7 +115,7 @@ def conversation_view_text(
     text, reply_cut = format_conversation_view(conv, user_text, reply)
     if not conversation_callbacks_fit(conversation_id):
         # نفس الصياغة اللي كانت في `handlers._long_id_note` (سطرين فاصلين + النص البديل).
-        text += "\n\n" + long_id_fallback_text(conversation_id)
+        text += "\n\n" + escape_html(long_id_fallback_text(conversation_id))
     return text, reply_cut
 
 

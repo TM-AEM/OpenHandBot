@@ -3,13 +3,14 @@ from __future__ import annotations
 
 TELEGRAM_LIMIT = 4096
 MAX_PARTS = 3
-# TASK 55 (المرحلة B): حدود معاينة العرض الخفيف + هامش أمان لتنسيق تيليجرام.
-PROMPT_PREVIEW = 300
-REPLY_PREVIEW = 800
-FOOTER_RESERVE = 250  # هامش أمان (مفيش ذيل توجيه بعد إزالة الميزة)
+# OHB2-CHAT-DASHBOARD-COMPACT-PREVIEW-REMEDIATION: حدود معاينة الداشبورد المدمجة —
+# سطران مرئيان كحد أقصى لكل بلوك (آخر برومبت / آخر رد)، بتقدير عرض السطر المرئي
+# في تيليجرام. الأصول الكاملة محفوظة كما هي في المصدر (أحداث المزود)؛ المعاينة
+# للقراءة السريعة فقط، والرد الكامل متاح من زر «عرض كامل».
+PREVIEW_MAX_LINES = 2
+PREVIEW_CHARS_PER_LINE = 45
 _REPLY_LABEL = "\n\nرد الـ agent:\n"
 _NO_REPLY = "لسه مفيش رد."
-_REPLY_MIN = 200
 _ELLIPSIS = " …"
 
 # حالة نهائية خاصة بفشل بيئة التنفيذ (مش من execution_status؛ مشتقة من sandbox_status).
@@ -146,10 +147,17 @@ def state_label(state: str | None) -> str:
     return STATE_LABELS.get(state, "")
 
 
-def status_footer(conversation: dict) -> str:
-    """سطر الحالة النهائي في الرسالة؛ الحالة الغائبة لا تُعرض ولا تُستبدل بـ«غير معروف»."""
+def status_footer(conversation: dict, *, always: bool = False) -> str:
+    """سطر الحالة النهائي في الرسالة.
+
+    الحالة الغائبة لا تُعرض ولا تُستبدل بـ«غير معروف» — إلا لو `always` مضبوطة
+    (عرض الشات في الداشبورد): ساعتها بيظهر سطر صريح «غير متاحة حاليًا» عشان
+    الحالة ما تختفيش أبدًا من العرض، من غير ما نخترع حالة غير موجودة في المصدر.
+    """
     label = state_label(get_status(conversation))
-    return f"\n\nالحالة: {label}" if label else ""
+    if label:
+        return f"\n\nالحالة: {label}"
+    return "\n\nالحالة: غير متاحة حاليًا" if always else ""
 
 
 def format_status_lines(conversations: list[dict]) -> str:
@@ -215,55 +223,127 @@ def format_conversation(conv: dict, reply: str | None) -> str:
     return "\n".join(lines) + status_footer(conv)
 
 
-def truncate(text: str | None, limit: int) -> tuple[str, bool]:
-    """يقصّ نص خام عند حد، ويرجّع (النص، هل اتقص). مسافات بس = نص فاضي."""
-    text = (text or "").strip()
-    if len(text) <= limit:
-        return text, False
-    return text[:limit].rstrip() + " …", True
+def _preview_text(text: str | None) -> tuple[str, bool]:
+    """معاينة مدمجة من سطرين مرئيين كحد أقصى؛ ترجّع (النص، هل اتقص).
+
+    السطر المرئي يُقدَّر بـ `PREVIEW_CHARS_PER_LINE` حرف: سطر مصدر أطول من كده
+    بيستهلك أكتر من سطر مرئي واحد، فالنص الطويل أحادي السطر بيتقص لمعاينة
+    سطرين برضه. القص على الحروف الخام **قبل** الهروب (HTML) فما تتقسمش كيانات
+    الهروب (`&lt;` إلخ) أبدًا. الدالة نقية: بترجّع مقطعًا جديدًا والأصل محفوظ
+    عند المستدعي/المصدر ولا يتغيّر.
+    """
+    normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized:
+        return "", False
+    budget = PREVIEW_MAX_LINES * PREVIEW_CHARS_PER_LINE
+    lines = normalized.split("\n")
+    out: list[str] = []
+    used = 0
+    cut = False
+    for line in lines:
+        if used >= PREVIEW_MAX_LINES:
+            cut = True
+            break
+        remaining = PREVIEW_MAX_LINES - used
+        visual = max(1, -(-len(line) // PREVIEW_CHARS_PER_LINE))
+        if visual <= remaining:
+            out.append(line)
+            used += visual
+        else:
+            out.append(line[: remaining * PREVIEW_CHARS_PER_LINE].rstrip())
+            used = PREVIEW_MAX_LINES
+            cut = True
+            break
+    preview = "\n".join(out)
+    if cut:
+        if len(preview) + len(_ELLIPSIS) > budget:
+            preview = preview[: max(budget - len(_ELLIPSIS), 0)].rstrip()
+        preview = (preview + _ELLIPSIS) if preview else "…"
+    return preview, cut
+
+
+def _escaped_prefix(raw: str, room: int) -> str:
+    """أطول بادئة مهروبة من `raw` تسع في `room` حرف (مع «…» عند القص).
+
+    القص على النص الخام ثم الهروب، فما تتقسمش كيانات HTML. `room <= 0` ⇒ "".
+    """
+    if room <= 0:
+        return ""
+    escaped = escape_html(raw)
+    if len(escaped) <= room:
+        return escaped
+    budget = room - 1  # مكان لـ «…»
+    lo, hi = 0, len(raw)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if len(escape_html(raw[:mid])) <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    return escape_html(raw[:lo]) + "…"
 
 
 def format_conversation_view(conv: dict, user_text: str | None, reply: str | None) -> tuple[str, bool]:
-    """نص خام (يتهرّب عند العرض). بيرجّع (النص، هل الرد اتقص).
+    """عرض الشات في الداشبورد — نص **HTML جاهز** للإرسال (مش خام).
 
-    العرض خفيف (رؤوس + آخر برومت + معاينة الرد) عشان الجهاز يستلم نص صغير بس، والرد
-    الكامل بيتبعت عند الطلب من زر «عرض كامل». العنوان الطويل ما يخلّيش الرسالة تعدّي
-    حد تيليجرام: بنحجز FOOTER_RESERVE كهامش أمان ونحسب حد الرد من المساحة الباقية.
+    OHB2-CHAT-DASHBOARD-COMPACT-PREVIEW-REMEDIATION: كل مقطع مشتق من المزود
+    (عنوان/مستودع/برومبت/رد) بيتهرّب هنا بـ `escape_html`، وأوسمة الاقتباس
+    (`<blockquote>`) حقيقية. المُسلِّم (فتح صريح أو تحديث تلقائي) بيبعت النص
+    كما هو بـ ParseMode.HTML **من غير تهريب إضافي** — ده عقد هذا الباني
+    تحديدًا، وباقي البُناة (`format_conversation`) بيبقوا خامًا كما كانوا.
+    بيرجّع (النص، هل الرد اتقص في المعاينة).
 
-    انحراف عن البرومت (مقصود، ومغطّى باختبار): البرومت حدّد أرضية 200 للرد دايماً،
-    لكن ده بيكسر ضمان ≤4096 لما العنوان يبقى طويل جداً. فبنحصر مساحة الهيدر (العنوان
-    + بلوك البرومت) في `TELEGRAM_LIMIT - _REPLY_MIN - FOOTER_RESERVE`؛ العنوان اللي
-    أطول من كده بيتقص عشان الأرضية 200 والحد الكلي يفضلوا مضمونين مع بعض.
+    الشكل:
+      الهيدر: عنوان + مستودع (+ رابط PR)
+      آخر برومت منك: + بلوك اقتباس بمعاينة البرومبت (لو فيه برومبت)
+      رد الـ agent: + بلوك اقتباس بمعاينة الرد (أو «لسه مفيش رد.»)
+      الحالة: <التسمية المعيارية> — دائمًا تحت اقتباس الرد مباشرة وبره أي بلوك
+
+    سطر الحالة محسوب من `get_status` (المصدر المعياري الوحيد) وبـ `always=True`:
+    حتى لو الحالة غير متاحة بيظهر صريحًا ولا يختفي أبدًا، ومش مرتبط بحدود
+    المعاينة. الطول الكلي مضمون ≤ `TELEGRAM_LIMIT` حتى مع عنوان/مستودع/نصوص
+    مهربّة ضخمة: العنوان (والمستودع عند الحاجة الباثولوجية) بيتقص على مستوى
+    الخام قبل الهروب، والمعاينات محصورة بسطرين مرئيين بأي حال.
     """
     title = conv.get("title") or "بدون عنوان"
     repo = conv.get("selected_repository") or "بدون مستودع"
-    footer = status_footer(conv)
-    base = f"المستودع: {repo}"
     link = pr_url(conv)
-    if link:
-        base += f"\nالـ PR: {link}"
+    footer = status_footer(conv, always=True)
     user_block = ""
-    if user_text:
-        preview, _ = truncate(user_text, PROMPT_PREVIEW)
-        user_block = "\n\nآخر برومت منك:\n" + preview
-    reply_block = _REPLY_LABEL
-    total_budget = TELEGRAM_LIMIT - FOOTER_RESERVE
-    header_budget = (
-        total_budget - len(user_block) - len(reply_block) - _REPLY_MIN - len(footer)
-    )
-    if len(title) + len(base) + 1 > header_budget:
-        room = header_budget - len(base) - 1
-        cut = title[: max(room - len(_ELLIPSIS), 1)].rstrip() + _ELLIPSIS
-        header = cut + "\n" + base
+    if user_text and user_text.strip():
+        preview, _ = _preview_text(user_text)
+        if preview:
+            user_block = (
+                "\n\nآخر برومت منك:\n<blockquote>"
+                + escape_html(preview)
+                + "</blockquote>"
+            )
+    if reply and reply.strip():
+        preview, cut = _preview_text(reply)
+        reply_block = (
+            _REPLY_LABEL + "<blockquote>" + escape_html(preview) + "</blockquote>"
+        )
     else:
-        header = title + "\n" + base
-    head_len = len(header) + len(user_block) + len(reply_block)
-    reply_limit = min(REPLY_PREVIEW, total_budget - head_len - len(footer))
-    reply_limit = max(reply_limit, _REPLY_MIN)
-    if reply:
-        preview, cut = truncate(reply, reply_limit)
-        return header + user_block + reply_block + preview + footer, cut
-    return header + user_block + reply_block + _NO_REPLY + footer, False
+        cut = False
+        reply_block = _REPLY_LABEL + "<blockquote>" + _NO_REPLY + "</blockquote>"
+    tail = user_block + reply_block + footer
+    repo_label = "المستودع: "
+    link_line = ("\nالـ PR: " + escape_html(link)) if link else ""
+    title_reserve = len(_ELLIPSIS) + 2
+    if link_line and (
+        len(repo_label) + 1 + len(link_line) > TELEGRAM_LIMIT - len(tail) - title_reserve
+    ):
+        # مستودع باثولوجي الطول: سطر الرابط نفسه مش هيسع ⇒ يُترك السطر كله.
+        link_line = ""
+    # نحجز مكان الذيل كله + سطر العنوان الأدنى، ونقص المستودع عند الحاجة،
+    # وبعدين نقص العنوان في المساحة الباقية الفعلية — فالمجموع ≤ الحد دائمًا.
+    repo_room = (
+        TELEGRAM_LIMIT - len(tail) - len(repo_label) - len(link_line) - 1 - title_reserve
+    )
+    base = repo_label + _escaped_prefix(str(repo), max(repo_room, 0)) + link_line
+    title_room = TELEGRAM_LIMIT - len(tail) - len(base) - 1
+    header = _escaped_prefix(str(title), max(title_room, 0)) + "\n" + base
+    return header + tail, cut
 
 
 def escape_html(text: str) -> str:

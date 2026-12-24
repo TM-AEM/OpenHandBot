@@ -198,7 +198,8 @@ async def _safe_edit(query, text: str, **kwargs) -> bool:
 
 
 async def _edit_or_send(
-    query, text: str, chat_id: int, bot, *, return_message: bool = False, **kwargs
+    query, text: str, chat_id: int, bot, *, return_message: bool = False,
+    html_ready: bool = False, **kwargs
 ):
     """يعدّل الرسالة الحالية؛ ولو طويلة عليها يبعتها مقسّمة من جديد.
 
@@ -208,7 +209,9 @@ async def _edit_or_send(
     """
     try:
         async with _query_edit_lock(query):
-            await query.edit_message_text(escape_html(text), parse_mode=ParseMode.HTML, **kwargs)
+            await query.edit_message_text(
+                text if html_ready else escape_html(text), parse_mode=ParseMode.HTML, **kwargs
+            )
         return (True, getattr(query, "message", None)) if return_message else True
     except Exception as exc:  # noqa: BLE001
         message = str(exc).lower()
@@ -233,6 +236,7 @@ async def _display_conversation_view(
     q=None,
     reply_markup=None,
     return_message: bool = False,
+    html_ready: bool = False,
 ):
     """يعرض عرض الشات في مسار الكولباك (تعديل) أو مسار الأمر (رسالة جديدة).
 
@@ -243,14 +247,15 @@ async def _display_conversation_view(
     if q is not None:
         displayed, message = await _edit_or_send(
             q, text, q.message.chat_id, context.bot,
-            return_message=True, reply_markup=reply_markup,
+            return_message=True, reply_markup=reply_markup, html_ready=html_ready,
         )
         if not return_message:
             return displayed
         return displayed, (message if displayed else None)
     try:
         message = await update.message.reply_text(
-            escape_html(text), parse_mode=ParseMode.HTML, reply_markup=reply_markup
+            text if html_ready else escape_html(text),
+            parse_mode=ParseMode.HTML, reply_markup=reply_markup
         )
         return (True, message) if return_message else True
     except Exception as exc:  # noqa: BLE001 — فشل العرض يُبلَّغ، لا يُخفى
@@ -1722,8 +1727,9 @@ async def _open_conversation_view(
                 edit_text = getattr(status_message, "edit_text", None)
                 if edit_text is not None:
                     try:
+                        # نص العرض HTML جاهز من الباني المشترك — من غير تهريب إضافي.
                         edited = await edit_text(
-                            escape_html(text),
+                            text,
                             parse_mode=ParseMode.HTML,
                             reply_markup=markup,
                         )
@@ -1742,7 +1748,7 @@ async def _open_conversation_view(
             if not skip_direct_send:
                 try:
                     sent = await update.message.reply_text(
-                        escape_html(text),
+                        text,
                         parse_mode=ParseMode.HTML,
                         reply_markup=markup,
                     )
@@ -1794,7 +1800,8 @@ async def _open_conversation_view(
         displayed, view_message = True, result.message
     else:
         displayed, view_message = await _display_conversation_view(
-            update, context, text, q=q, reply_markup=markup, return_message=True
+            update, context, text, q=q, reply_markup=markup, return_message=True,
+            html_ready=True,
         )
     if displayed:
         db.set_awaiting_and_record_outcome(
