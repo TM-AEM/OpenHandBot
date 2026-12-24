@@ -8,7 +8,8 @@ implementation (ISP / DIP) **without** changing any runtime behaviour, transacti
 ownership, or public API.
 
 ``Database`` already satisfies this protocol structurally — no subclassing, no
-adapter, no registration is required, and :data:`bot.app.APP_REAPER` wiring stays
+adapter, no registration is required, and the ``AttachmentReaper`` wiring in
+``bot/app.py:236`` stays
 unchanged (``Database`` *is* an ``AttachmentStore``). The protocol is also the
 seam that lets tests inject a dependency-free :class:`FakeAttachmentStore`
 (``tests/test_attachment_store_r1.py``) to exercise the reaper in isolation.

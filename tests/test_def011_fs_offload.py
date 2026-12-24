@@ -249,7 +249,15 @@ def test_T5_sqlite_calls_stay_on_loop_thread_during_store_async(tmp_path):
 
 
 def test_T6_no_database_object_crosses_to_worker_thread(tmp_path):
-    """T-6: الخيط العامل ما بيمسكش `_db`/`_conn` — الوظيفة المنقولة بتاخد مسار/بايتات بس."""
+    """T-6: الخيط العامل ما بيمسكش أي كائن قاعدة — الوظيفة المنقولة بتاخد مسار/بايتات بس.
+
+    الحدّ الحالي للملكية: ``StagingStore`` بيحتفظ بالـ Database عبر الحامل
+    الوحيد ``_staging_db`` (بورت ``AttachmentStagingStore``)، ومفيش أي حامل
+    مباشر باسم ``_db``. القياس القديم ``hasattr(store, "_db")`` بقى فارغًا بعد
+    إعادة التسمية (وكمان نتيجته ما كانتش بتتأكَّد أصلًا)؛ الاستبدال هنا
+    بيثبّت مجموعة الحوامل الحالية ويثبّت إن وسائط العامل مسار/قطع/سقف فقط
+    بلا أي نسخة ``Database``.
+    """
     db, store = make_store(tmp_path)
     add_batch(db)
 
@@ -258,7 +266,12 @@ def test_T6_no_database_object_crosses_to_worker_thread(tmp_path):
     def fake_write(path, chunks, cap):
         # نسجّل ما هو متاح للخيط العامل: لازم يكون مسار/قطع/سقف فقط.
         captured["args"] = (type(path).__name__, cap)
-        captured["has_db"] = hasattr(store, "_db")
+        captured["holders"] = [
+            name for name in ("_db", "_staging_db") if hasattr(store, name)
+        ]
+        captured["args_carry_db"] = any(
+            isinstance(arg, Database) for arg in (path, chunks, cap)
+        )
         return 0  # صفر بايت ⇒ رفض نظيف بلا كتابة
 
     store._write_to_path = fake_write
@@ -270,6 +283,11 @@ def test_T6_no_database_object_crosses_to_worker_thread(tmp_path):
     # الوظيفة المنقولة بتاخد مسار/سقف فقط؛ مفيش تمرير لكائن القاعدة.
     assert captured["args"][0] == "PosixPath"
     assert isinstance(captured["args"][1], int)
+    # الحامل الحالي الوحيد هو `_staging_db`؛ عودة `_db` المباشر أو إعادة
+    # تسمية الحامل من غير تحديث هتكسّر التأكيد ده (نفس أسماء F-01 في
+    # tests/test_db_thread_affinity.py).
+    assert captured["holders"] == ["_staging_db"]
+    assert captured["args_carry_db"] is False
     assert res.status is StageStatus.REJECTED_EMPTY
 
 

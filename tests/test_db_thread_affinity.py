@@ -45,7 +45,23 @@ RUNTIME_SOURCES = [*sorted((REPO_ROOT / "bot").rglob("*.py")), REPO_ROOT / "main
 
 # Names that hold the single SQLite connection / ``Database`` instance.
 DB_HOLDER_ATTRS = frozenset(
-    {"_db", "db", "_database", "database", "_conn", "conn", "_connection", "connection"}
+    {
+        "_db",
+        "db",
+        "_database",
+        "database",
+        "_conn",
+        "conn",
+        "_connection",
+        "connection",
+        # Renamed Database-port holders (SOLID R1 Phases 1-2): ``StagingStore``,
+        # ``AttachmentService`` and ``AttachmentReaper`` in bot/attachments.py,
+        # plus the outbox delivery worker's attachment store in bot/outbox.py.
+        # Touching any of them is touching the single Database connection.
+        "_attachment_store",
+        "_staging_db",
+        "_intake_store",
+    }
 )
 DB_HOLDER_NAMES = frozenset({"db", "database", "conn", "connection"})
 SQLITE_MODULE = "sqlite3"
@@ -389,6 +405,36 @@ from anyio import to_thread
 async def run(conn):
     await to_thread.run_sync(lambda: conn.execute("select 1"))
 """,
+    # Renamed Database-port holders (Phases 1-2): each snippet must be
+    # rejected; removing its attribute from DB_HOLDER_ATTRS fails its control.
+    "renamed_attachment_store": """
+import functools
+from anyio import to_thread
+
+class S:
+    def _db_work(self):
+        return self._attachment_store.list_all_attachment_batches()
+    async def run(self):
+        await to_thread.run_sync(functools.partial(self._db_work))
+""",
+    "renamed_staging_db": """
+from anyio import to_thread
+
+class S:
+    async def run(self):
+        def _worker():
+            self._staging_db.add_attachment_item("b1", "i1")
+        await to_thread.run_sync(_worker)
+""",
+    "renamed_intake_store": """
+from anyio import to_thread
+
+class S:
+    async def run(self):
+        await to_thread.run_sync(
+            lambda: self._intake_store.accept_attachment_item("b1")
+        )
+""",
 }
 
 SAFE_SNIPPETS = {
@@ -426,6 +472,16 @@ from anyio import to_thread
 async def run(remove):
     await to_thread.run_sync(lambda: remove())
 """,
+    "similar_name_fs_only": """
+import os
+from anyio import to_thread
+
+class S:
+    async def run(self):
+        def _worker():
+            return os.lstat(self._staging_root)
+        await to_thread.run_sync(_worker)
+""",
 }
 
 
@@ -447,3 +503,32 @@ def test_positive_control_is_accepted(name: str) -> None:
     assert not any(s.touches_db for s in sites), (
         f"safe snippet {name} wrongly rejected: {sites}"
     )
+
+
+# The three Database-port holder attributes introduced by the SOLID R1
+# Phases 1-2 renames (bot/attachments.py, plus the outbox delivery worker).
+# If any name is dropped from DB_HOLDER_ATTRS, both this test and the
+# matching UNSAFE_SNIPPETS negative control above fail.
+RENAMED_DB_HOLDER_ATTRS = frozenset(
+    {"_attachment_store", "_staging_db", "_intake_store"}
+)
+
+
+def test_renamed_db_holder_attrs_are_recognized() -> None:
+    """Renamed Database holders must be detected as database access."""
+    assert RENAMED_DB_HOLDER_ATTRS <= DB_HOLDER_ATTRS
+    for attr in sorted(RENAMED_DB_HOLDER_ATTRS):
+        source = f"""
+from anyio import to_thread
+
+class S:
+    async def run(self):
+        def _worker():
+            return self.{attr}.get_attachment_batch("b1")
+        await to_thread.run_sync(_worker)
+"""
+        sites = scan_source(source, f"<renamed:{attr}>")
+        assert sites, f"no offload site found for {attr}"
+        assert sites[0].touches_db is True, (
+            f"renamed holder {attr} not detected as database access: {sites}"
+        )
