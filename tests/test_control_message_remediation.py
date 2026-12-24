@@ -341,6 +341,11 @@ def _chat_update_with_too_long_once(bot, *, control_error=None):
     calls = {"n": 0}
 
     async def reply_text(text, **kwargs):
+        # OHB2-CHAT-COMMAND-LATENCY-REMEDIATION: رسالة «جارٍ فتح آخر شات…» هي أول
+        # reply_text الآن ولا تدخل في عدّاد محاولات العرض — «too long» يفجّر إرسال
+        # العرض نفسه كما كان القصد الأصلي لهذا المساعد.
+        if text == h._CHAT_PROCESSING_TEXT:
+            return await original(text, **kwargs)
         calls["n"] += 1
         if calls["n"] == 1:
             raise BadRequest("Message is too long")
@@ -495,15 +500,16 @@ def test_chat_long_fallback_persist_failure_with_failed_rollback_retains_marker(
         raise RuntimeError("settings write failed")
 
     monkeypatch.setattr(db, "set_active_control_message", fail_persist)
-    # Content is 5000; the fallback control message is 5001. Rollback must fail.
-    bot.delete_errors[5001] = Forbidden("Forbidden: bot is not a member")
+    # OHB2-CHAT-COMMAND-LATENCY-REMEDIATION: status=5000, content fragment=5001,
+    # fallback control message=5002. Rollback must fail.
+    bot.delete_errors[5002] = Forbidden("Forbidden: bot is not a member")
 
     asyncio.run(h.chat(update, ctx))
 
     assert db.get_active_control_message(CHAT_ID) is None
     assert db.get_control_message_replacement(CHAT_ID) is not None
     assert db.get_control_message_diagnostic(CHAT_ID)["code"] == "rollback_delete_failed"
-    assert 5001 in bot.live
+    assert 5002 in bot.live
     assert 9000 in bot.live
 
 
@@ -531,11 +537,15 @@ def test_chat_rejection_keeps_previous_control_message(tmp_path):
     db = ctx.bot_data["db"]
     _seed_previous(db, bot)
 
-    _run_chat(ctx, bot)
+    update = _run_chat(ctx, bot)
 
     assert db.get_active_control_message(CHAT_ID)["message_id"] == 700
     assert 700 in bot.live
-    assert bot.deleted == []
+    # OHB2-CHAT-COMMAND-LATENCY-REMEDIATION: الحذف الوحيد المسموح هو مسح رسالة
+    # الحالة المؤقتة الأولى — رسالة التحكم السابقة (700) لا تُمَسّ في الرفض.
+    status_id = update.message.reply_messages[0].message_id
+    assert bot.deleted == [(CHAT_ID, status_id)]
+    assert 700 not in {message_id for _chat_id, message_id in bot.deleted}
 
 
 def test_delete_not_confirmed_is_fail_closed(tmp_path):

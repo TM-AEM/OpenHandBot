@@ -146,12 +146,15 @@ def test_chat_without_previous_persists_active(tmp_path):
     update = _run_chat(ctx, bot)
 
     active = ctx.bot_data["db"].get_active_control_message(CHAT_ID)
+    # OHB2-CHAT-COMMAND-LATENCY-REMEDIATION: أول reply رسالة الحالة المؤقتة،
+    # والرسالة الأخيرة هي عرض التحكم الفعلي (الدوبلز هنا بلا edit_text فتُرسل
+    # من جديد وتُمسح الحالة) — الـactive يجب أن يشير للعرض النهائي وحده يتيمًا حيًّا.
     assert active == {
         "chat_id": CHAT_ID,
-        "message_id": update.message.reply_messages[0].message_id,
+        "message_id": update.message.reply_messages[-1].message_id,
         "command": "chat",
     }
-    assert bot.deleted == []
+    assert bot.deleted == [(CHAT_ID, update.message.reply_messages[0].message_id)]
     assert len(bot.live) == 1
 
 
@@ -176,7 +179,8 @@ def test_command_replaces_previous_control_message(
     else:
         update = _run_chat(ctx, bot)
 
-    new_id = update.message.reply_messages[0].message_id
+    # /chat: الأخيرة هي العرض الفعلي (الأولى رسالة الحالة المؤقتة المحذوفة).
+    new_id = update.message.reply_messages[-1].message_id
     assert (CHAT_ID, 700) in bot.deleted
     assert 700 not in bot.live
     assert ctx.bot_data["db"].get_active_control_message(CHAT_ID)["message_id"] == new_id
@@ -197,7 +201,8 @@ def test_repeated_commands_do_not_accumulate(tmp_path):
     assert active is not None
     assert active["message_id"] in bot.live
     assert len(bot.live) == 1
-    assert len(bot.deleted) == 11
+    # 11 استبدال تحكم (كل أمر بعد الأول) + 4 مسح رسائل حالة /chat المؤقتة.
+    assert len(bot.deleted) == 15
 
 
 def test_previous_delete_precedes_replacement_send(tmp_path):
@@ -347,7 +352,8 @@ def test_concurrent_start_and_chat_leave_one_active(tmp_path):
     assert active is not None
     assert active["message_id"] in bot.live
     assert len(bot.live) == 1
-    assert len(bot.sent) == 2
+    # /start رسالة + /chat رسالة حالة مؤقتة + عرض /chat النهائي.
+    assert len(bot.sent) == 3
 
 
 def test_restart_restores_active_identity(tmp_path):
@@ -366,7 +372,7 @@ def test_restart_restores_active_identity(tmp_path):
     try:
         assert reopened.get_active_control_message(CHAT_ID)["message_id"] == first_id
         second = _run_chat(ctx2, bot)
-        second_id = second.message.reply_messages[0].message_id
+        second_id = second.message.reply_messages[-1].message_id
         assert (CHAT_ID, first_id) in bot.deleted
         assert reopened.get_active_control_message(CHAT_ID)["message_id"] == second_id
         assert first_id not in bot.live

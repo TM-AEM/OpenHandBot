@@ -78,7 +78,10 @@ def test_chat_clears_inaccessible_last_conversation(tmp_path):
     update = _chat(ctx)
 
     assert update.message.replies
-    assert "مش موجود" in update.message.replies[0]
+    # OHB2-CHAT-COMMAND-LATENCY-REMEDIATION: الحالة الفورية أولًا، والرفض النهائي
+    # بعدها (تعديل نفس الرسالة في الإنتاج؛ إرسال احتياطي مع دوبلز الاختبار القديمة).
+    assert update.message.replies[0] == h._CHAT_PROCESSING_TEXT
+    assert any("مش موجود" in reply for reply in update.message.replies)
     assert ctx.bot_data["db"].get_last_accessed_conversation(OWNER) is None
     # F-01: لا نبدّل التوجيه ولا نترك route قديمًا؛ الرسالة التالية لا تُسجّل outbox.
     assert ctx.bot_data["db"].get_awaiting(OWNER) == (None, None)

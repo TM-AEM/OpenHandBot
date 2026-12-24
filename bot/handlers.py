@@ -86,6 +86,10 @@ _STATUS_REF_DENIED = "مش مسموح."
 _LONG_CONTENT_CONTROL_TEXT = (
     "تم فتح الشات. الرد طويل، واترسل في رسائل منفصلة. استخدم الأزرار تحت."
 )
+# OHB2-CHAT-COMMAND-LATENCY-REMEDIATION: رسالة حالة مؤقتة فورية لأمر /chat — تُرسل قبل
+# أي استرجاع بعيد، ثم تُعدَّل لتصبح رسالة العرض/الرفض النهائية نفسها (أو تُمسح كبديل
+# احتياطي)، فلا ينتظر المستخدم صامتًا أثناء تفويض الملكية وجلب آخر تبادل.
+_CHAT_PROCESSING_TEXT = "جارٍ فتح آخر شات…"
 
 
 def _allowed(update: Update, config) -> bool:
@@ -276,6 +280,46 @@ async def _safe_send_html(bot, chat_id: int, text: str) -> bool:
         return True
     except (TelegramError, asyncio.TimeoutError) as exc:
         log.warning("تعذّر إرسال رسالة تيليجرام (%s)", type(exc).__name__)
+        return False
+
+
+async def _delete_chat_status_message(bot, status_message) -> None:
+    """يمسح رسالة حالة `/chat` المؤقتة (best-effort) من غير ما يخفي أي نتيجة.
+
+    يلتقط `(TelegramError, asyncio.TimeoutError)` بس — زي نمط `_safe_send_html`:
+    الإلغاء (`CancelledError`) وأخطاء البرمجة بينتشروا، والفشل هنا حميد دايمًا
+    (الرسالة مجرد مؤشر معالجة مؤقت، والنتيجة النهائية اتعرضت/هتتعرض بمسارها الأصلي).
+    بيسجّل نوع الخطأ بس (من غير نصه، ممكن يحتوي أسرار).
+    """
+    if status_message is None:
+        return
+    chat_id = getattr(status_message, "chat_id", None)
+    message_id = getattr(status_message, "message_id", None)
+    if chat_id is None or message_id is None:
+        return
+    delete_message = getattr(bot, "delete_message", None)
+    if delete_message is None:
+        return
+    try:
+        await delete_message(chat_id, message_id)
+    except (TelegramError, asyncio.TimeoutError) as exc:
+        log.warning("تعذّر مسح رسالة حالة /chat (%s)", type(exc).__name__)
+
+
+async def _try_edit_chat_status_message(status_message, text: str) -> bool:
+    """يعدّل رسالة حالة `/chat` لنص نهائي (رفض/خطأ). False يعني: كمّل بالمسار الأصلي.
+
+    `False` عند غياب `edit_text` (دوبلز قديمة) أو أي فشل تيليجرام حميد — المستدعي
+    يرجع لعرض رسالة جديدة ثم يمسح الحالة. الإلغاء ما بيتبلعش.
+    """
+    edit_text = getattr(status_message, "edit_text", None)
+    if edit_text is None:
+        return False
+    try:
+        await edit_text(escape_html(text), parse_mode=ParseMode.HTML)
+        return True
+    except (TelegramError, asyncio.TimeoutError) as exc:
+        log.warning("تعذّر تعديل رسالة حالة /chat (%s)", type(exc).__name__)
         return False
 
 
@@ -1513,17 +1557,57 @@ async def _open_conversation_view(
     conversation_id: str,
     *,
     q=None,
+    status_message=None,
+    _status_state: dict | None = None,
 ) -> bool:
-    """يفتح شات موجود بنفس مسار العرض/الاختيار، للكولباك أو للأمر."""
+    """يفتح شات موجود بنفس مسار العرض/الاختيار، للكولباك أو للأمر.
+
+    `status_message` (مسار أمر `/chat` فقط): رسالة المعالجة («جارٍ فتح آخر شات…») المُرسلة فورًا
+    قبل أي استرجاع بعيد. تُستهلك هنا بإحدى طريقتين: تُعدَّل لتصبح رسالة العرض/
+    الرفض/الخطأ النهائية نفسها، أو (احتياطي التعديل الفاشل) تُمسح بعد عرض البديل
+    الأصلي. `_status_state` قاموس مشترك مع `chat()` يعلّم هل الحالة لسه «معلّقة»
+    (`pending`) عشان الـwrapper يمسحها عند أي استثناء/إلغاء **غير مُستهلَكة** — ولا
+    يمسح أبدًا رسالة نهائية اتعدّلت بالفعل. بلا `status_message` السلوك الأصلي حرفيًا.
+    """
     client = context.bot_data["client"]
+    status_pending = status_message is not None
+
+    def _set_status_pending(value: bool) -> None:
+        nonlocal status_pending
+        status_pending = value
+        if _status_state is not None:
+            _status_state["pending"] = value
+
+    async def _clear_status() -> None:
+        # تعليم الاستهلاك **قبل** المسح: أي إعادة دخول/استثناء أثناء المسح ما يكررش.
+        if status_pending:
+            _set_status_pending(False)
+            await _delete_chat_status_message(context.bot, status_message)
+
+    async def _display_with_status(text: str) -> bool:
+        """يعرض نصًا نهائيًا (رفض/خطأ) — بتعديل رسالة الحالة لو أمكن، وإلا بالمسار الأصلي."""
+        if status_message is not None and await _try_edit_chat_status_message(
+            status_message, text
+        ):
+            _set_status_pending(False)
+            return True
+        displayed = await _display_conversation_view(update, context, text, q=q)
+        await _clear_status()
+        return displayed
+
     # OHB2-09-06: تفويض ملكية الشات أولًا (نفس عقد FileService)، بعدين نجيب آخر تبادل طازة.
     # (فتح الشات بيقرا طازة دايماً — مش من كاش full.)
-    conv, status, message, auth_exc = await _authorized_conversation_status(
-        client, context, conversation_id
-    )
+    try:
+        conv, status, message, auth_exc = await _authorized_conversation_status(
+            client, context, conversation_id
+        )
+    except BaseException:
+        # إلغاء/فشل غير متوقع أثناء التفويض: الحالة المؤقتة ما تفضلش «جارٍ» معلّقة.
+        await _clear_status()
+        raise
     if conv is None:
         # OHB2-SW-05: ناخد بالنا من نتيجة العرض؛ فشل عرض رسالة الرفض يتسجّل بدل ما يتخفي.
-        displayed = await _display_conversation_view(update, context, message, q=q)
+        displayed = await _display_with_status(message)
         if not displayed:
             log.warning("تعذّر عرض رسالة رفض فتح الشات %s (فشل تسليم تيليجرام).", conversation_id)
             mark_display_failed(update, context, "open_rejection_display_failed")
@@ -1565,7 +1649,7 @@ async def _open_conversation_view(
         user_text, reply = await client.get_last_exchange(conversation_id)
     except ApiError as exc:
         # نفس المسار المتسامح لرسالة الخطأ: مفيش اختيار جديد ولا انهيار في الـ callback.
-        displayed = await _display_conversation_view(update, context, error_text(exc), q=q)
+        displayed = await _display_with_status(error_text(exc))
         if not displayed:
             log.warning("تعذّر عرض خطأ آخر تبادل للشات %s (فشل تسليم تيليجرام).", conversation_id)
             mark_display_failed(update, context, "open_exchange_error_display_failed")
@@ -1585,6 +1669,10 @@ async def _open_conversation_view(
         else:
             mark_explicitly_ignored(update, context)
         return False
+    except BaseException:
+        # إلغاء/فشل غير ApiError أثناء الجلب: امسح الحالة المؤقتة وبعدين انشر الأصل.
+        await _clear_status()
+        raise
     _store_exchange(context, conversation_id, user_text, reply)
     db = context.bot_data["db"]
     # R-01: النص من **نفس** الباني المشترك اللي `refresh` بيستخدمه، فالملاحظة بتاعة
@@ -1624,32 +1712,67 @@ async def _open_conversation_view(
     if q is None:
         async def _send_control():
             nonlocal long_content_fallback
-            try:
-                return await update.message.reply_text(
-                    escape_html(text),
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=markup,
-                )
-            except Exception as exc:  # noqa: BLE001 - only the too-long branch is recoverable
-                if "too long" not in str(exc).lower():
-                    raise
+            # OHB2-CHAT-COMMAND-LATENCY-REMEDIATION: لو رسالة الحالة قادرة على التعديل،
+            # تبقى **هي** رسالة العرض/التحكم النهائية (نفس الـmessage_id) — بلا رسالة
+            # دائمة إضافية وبلا تغيير في عقد `ControlMessageLifecycle.replace` (بيرجع
+            # بالرسالة المُعدَّلة كرسالة تحكم جديدة). فشل التعديل الحميد ⇒ المسار الأصلي
+            # (إرسال جديد) ثم مسح الحالة؛ وفشل «too long» ⇒ فرع المحتوى الطويل الأصلي.
+            skip_direct_send = False
+            if status_message is not None:
+                edit_text = getattr(status_message, "edit_text", None)
+                if edit_text is not None:
+                    try:
+                        edited = await edit_text(
+                            escape_html(text),
+                            parse_mode=ParseMode.HTML,
+                            reply_markup=markup,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - edit failure falls back safely
+                        skip_direct_send = "too long" in str(exc).lower()
+                        if not skip_direct_send:
+                            log.warning(
+                                "تعذّر تعديل رسالة حالة /chat (%s) — إرسال العرض من جديد.",
+                                type(exc).__name__,
+                            )
+                    else:
+                        _set_status_pending(False)
+                        return edited if edited is not None else status_message
+            if not skip_direct_send:
+                try:
+                    sent = await update.message.reply_text(
+                        escape_html(text),
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=markup,
+                    )
+                except Exception as exc:  # noqa: BLE001 - only the too-long branch is recoverable
+                    if "too long" not in str(exc).lower():
+                        raise
+                else:
+                    await _clear_status()
+                    return sent
             try:
                 await send_long(update.effective_chat.id, text, context.bot)
             except Exception as send_exc:  # noqa: BLE001 - content delivery failed
+                await _clear_status()
                 raise control_message.ControlMessageError("long_content_failed") from send_exc
             long_content_fallback = True
             try:
-                return await update.message.reply_text(
+                control_sent = await update.message.reply_text(
                     _LONG_CONTENT_CONTROL_TEXT,
                     reply_markup=markup,
                 )
             except Exception as control_exc:  # noqa: BLE001 - content already delivered
+                await _clear_status()
                 raise control_message.ControlMessageError(
                     "control_replacement_failed",
                     definitive_send_rejection=control_message.is_definitive_send_rejection(
                         control_exc
                     ),
                 ) from control_exc
+            await _clear_status()
+            return control_sent
 
         try:
             result = await _control_message_lifecycle(context).replace(
@@ -1658,7 +1781,11 @@ async def _open_conversation_view(
                 send=_send_control,
                 allow_non_control=True,
             )
+        except asyncio.CancelledError:
+            await _clear_status()
+            raise
         except Exception as exc:  # noqa: BLE001 - lifecycle failure is a display failure
+            await _clear_status()
             log.warning(
                 "تعذّر استبدال رسالة تحكم /chat (%s).", type(exc).__name__
             )
@@ -1708,7 +1835,31 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         mark_explicitly_ignored(update, context)
         return
-    await _open_conversation_view(update, context, last_conversation_id)
+    # OHB2-CHAT-COMMAND-LATENCY-REMEDIATION: ملاحظة فورية **قبل** أي استرجاع بعيد —
+    # التفويض (`get_conversations` + هوية) وجلب آخر تبادل مرحلتان متسلسلتان ممكن
+    # ياخدوا ثواني، والمستخدم كان بيقابل صمت كامل لحد ما العرض النهائي يوصل.
+    # فشل إرسال الحالة نفسها (تيليجرام/مهلة) ما يوقفش الأمر: بيكمل بالمسار الأصلي
+    # والعرض النهائي بيتبعت كرسالة جديدة. الإلغاء ما بيتبلعش هنا.
+    status_message = None
+    status_state = {"pending": False}
+    try:
+        status_message = await update.message.reply_text(_CHAT_PROCESSING_TEXT)
+    except (TelegramError, asyncio.TimeoutError) as exc:
+        log.warning("تعذّر إرسال رسالة حالة /chat (%s)", type(exc).__name__)
+        status_message = None
+    if status_message is not None:
+        status_state["pending"] = True
+    try:
+        await _open_conversation_view(
+            update, context, last_conversation_id,
+            status_message=status_message, _status_state=status_state,
+        )
+    except BaseException:
+        # شبكة أمان أخيرة: الحالة لو لسه «معلّقة» (مش مُستهلَكة برسالة نهائية)
+        # تُمسح قبل إعادة نشر الاستثناء/الإلغاء كما هو — مفيش مهام يتيمة ولا أخطاء ضائعة.
+        if status_state["pending"]:
+            await _delete_chat_status_message(context.bot, status_message)
+        raise
 
 
 async def open_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
