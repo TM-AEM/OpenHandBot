@@ -209,7 +209,7 @@ def test_view_long_reply_is_cut():
     conv = {"title": "شات", "execution_status": "finished"}
     out, cut = format_conversation_view(conv, None, "ر" * 5000)
     assert cut is True
-    # المعاينة محصورة بسطرين مرئيين، فالناتج قصير مهما طال الرد الأصلي.
+    # معاينة الرد محصورة بخمسة أسطر مرئية كحد أقصى، فالناتج قصير مهما طال الأصل.
     assert len(out) < 2000
     assert "…" in out
 
@@ -244,7 +244,7 @@ def test_view_reply_preview_five_lines_even_with_large_header():
 
 def test_view_long_title_and_prompt_stay_within_limit():
     # عنوان + برومت + رد طويلين جداً ⇒ العنوان بيتقص عشان الضمان ≤4096،
-    # والمعاينات محصورة بسطرين مرئيين، والحالة آخر سطر ظاهرة دائمًا.
+    # والمعاينات محصورة بحدودها (سطران للبرومبت، خمسة للرد)، والحالة آخر سطر ظاهرة دائمًا.
     conv = {"title": "ع" * 6000, "execution_status": "running", "selected_repository": "o/r"}
     out, cut = format_conversation_view(conv, "ب" * 6000, "ر" * 6000)
     assert len(out) + len(FOOTER) <= TELEGRAM_LIMIT
