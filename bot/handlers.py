@@ -666,6 +666,107 @@ def _conversation_preview_fingerprint(
     return view_fingerprint(text, preview)
 
 
+# OHB2-CHAT-NEW-PROMPT-ASYNC-OLD-REPLY-CLEANUP: حذف غير حاجب للرد القديم عند
+# قبول برومبت جديد. السجلات في الذاكرة (bot_data) على نمط list_cache/repo_nav:
+# آخر رسالة عرض لكل (شات، محادثة) ورسايل «عرض كامل» المرسلة. عند قبول البرومبت
+# بتتلقط المعرفات الحالية وتتجدول مهمة حذف best-effort — مسار الإرسال نفسه
+# لا عمل DB/شبكة إضافيًا ولا انتظارًا أبدًا.
+_DASHBOARD_MESSAGE_IDS_KEY = "dashboard_message_ids"
+_FULL_REPLY_MESSAGE_IDS_KEY = "full_reply_message_ids"
+_OLD_REPLY_CLEANUP_TASKS_KEY = "old_reply_cleanup_tasks"
+_OLD_REPLY_DELETE_TIMEOUT_SECONDS = 15.0
+
+
+def _valid_telegram_message_id(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _dashboard_message_registry(context) -> dict:
+    return context.bot_data.setdefault(_DASHBOARD_MESSAGE_IDS_KEY, {})
+
+
+def _full_reply_message_registry(context) -> dict:
+    return context.bot_data.setdefault(_FULL_REPLY_MESSAGE_IDS_KEY, {})
+
+
+async def _delete_old_reply_messages(bot, context, chat_id, conversation_id, message_ids) -> None:
+    """حذف best-effort لرسايل الرد القديم — لا ترفع أبدًا (إلا الإلغاء نفسه).
+
+    كل معرف بيمر بحارسين قبل الحذف: لو بقى هو رسالة العرض الحالية لنفس
+    (الشات، المحادثة) — اتعدّل مكانه بمحتوى جديد — أو بقى رسالة التحكم الحية
+    ⇒ يُتخطى. أي فشل تيليجرام (محذوفة أصلًا/ممنوع/عابر/مهلة) بيتلوج وبيكمل
+    للي بعده؛ الفشل هنا لا يمسّ أي برومبت جديد.
+    """
+    for message_id in message_ids:
+        try:
+            if (
+                _dashboard_message_registry(context).get((chat_id, conversation_id))
+                == message_id
+            ):
+                continue
+            db = context.bot_data.get("db")
+            if db is not None:
+                active = db.get_active_control_message(chat_id)
+                if active and active.get("message_id") == message_id:
+                    continue
+            await asyncio.wait_for(
+                bot.delete_message(chat_id, message_id),
+                timeout=_OLD_REPLY_DELETE_TIMEOUT_SECONDS,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — best-effort: أي فشل حذف ما يوقفش الباقي
+            log.warning(
+                "تعذّر حذف رسالة رد قديم %s في الشات %s (%s)",
+                message_id, chat_id, type(exc).__name__,
+            )
+
+
+def _schedule_old_reply_cleanup(context, chat_id, conversation_id, *, exclude_ids=()) -> None:
+    """يلتقط معرفات الرد القديم الحالية ويجدول حذفها بلا انتظار — ولا يرفع أبدًا.
+
+    اللقطة لحظية عند قبول البرومبت: أي رسالة تُنشأ بعدها (برومبت جديد/حالة/
+    تحكم جديد) ليست في القائمة أصلًا، والاستبعادات الصريحة طبقة إضافية. فشل
+    الجدولة نفسه بيتلوج وبيعدي — الإرسال يكمل طبيعي في كل الأحوال.
+    """
+    try:
+        targets: list[int] = []
+        dashboard_id = _dashboard_message_registry(context).pop(
+            (chat_id, conversation_id), None
+        )
+        if _valid_telegram_message_id(dashboard_id):
+            targets.append(dashboard_id)
+        full_ids = _full_reply_message_registry(context).pop(
+            (chat_id, conversation_id), None
+        )
+        if full_ids:
+            targets.extend(i for i in full_ids if _valid_telegram_message_id(i))
+        excluded = {i for i in exclude_ids if _valid_telegram_message_id(i)}
+        targets = [i for i in dict.fromkeys(targets) if i not in excluded]
+        if not targets:
+            return
+        task = asyncio.create_task(
+            _delete_old_reply_messages(
+                context.bot, context, chat_id, conversation_id, tuple(targets)
+            )
+        )
+        tasks = context.bot_data.setdefault(_OLD_REPLY_CLEANUP_TASKS_KEY, set())
+        tasks.add(task)
+
+        def _finished(done_task, _tasks=tasks) -> None:
+            _tasks.discard(done_task)
+            if not done_task.cancelled():
+                exc = done_task.exception()
+                if exc is not None:  # احتياطي دفاعي: جسم المهمة يبلع كل شيء أصلًا
+                    log.warning(
+                        "مهمة تنظيف الرد القديم انتهت بخطأ (%s)", type(exc).__name__
+                    )
+
+        task.add_done_callback(_finished)
+    except Exception as exc:  # noqa: BLE001 — الجدولة ما توقفش الإرسال أبدًا
+        log.warning("تعذّرت جدولة تنظيف الرد القديم (%s)", type(exc).__name__)
+
+
 def _register_conversation_view(
     context,
     *,
@@ -682,11 +783,22 @@ def _register_conversation_view(
     فشل التسجيل لا يغيّر نجاح الفتح: العرض اتّم بالفعل، والتحديث التلقائي ميزة
     مساعدة مش شرط للفتح. مفيش أي تغيير لـ `last_accessed` هنا.
     """
+    chat_id = getattr(message, "chat_id", None)
+    message_id = getattr(message, "message_id", None)
+    # OHB2-CHAT-NEW-PROMPT-ASYNC-OLD-REPLY-CLEANUP: سجل خفيف في الذاكرة لآخر
+    # رسالة عرض لكل (شات، محادثة) — يُلتقط عند قبول برومبت جديد لجدولة حذف
+    # الرد القديم بلا أي عمل DB/شبكة على مسار الإرسال. مستقل عن refresh_service:
+    # الرسالة موجودة في تيليجرام سواء التحديث التلقائي مربوط ولا لا.
+    # chat_id ممكن يبقى سالبًا في مجموعات تيليجرام (-100…) ⇒ الصلاحية هنا
+    # "عدد حقيقي غير صفري" لا "موجب"؛ معرف الرسالة نفسه موجب دائمًا.
+    if (
+        isinstance(chat_id, int) and not isinstance(chat_id, bool) and chat_id != 0
+        and _valid_telegram_message_id(message_id)
+    ):
+        _dashboard_message_registry(context)[(chat_id, conversation_id)] = message_id
     service = context.bot_data.get("refresh_service")
     if service is None or message is None:
         return
-    chat_id = getattr(message, "chat_id", None)
-    message_id = getattr(message, "message_id", None)
     service.record_view(
         telegram_id=telegram_id,
         conversation_id=conversation_id,
@@ -1928,13 +2040,32 @@ async def full_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             return
         mark_explicitly_ignored(update, context)
         return
+    # OHB2-CHAT-NEW-PROMPT-ASYNC-OLD-REPLY-CLEANUP: تتبّع معرفات رسايل «عرض
+    # كامل» المرسلة فعليًا عشان تتحذف مع الرد القديم عند برومبت جديد.
+    sent_message_ids: list[int] = []
+
+    def _collect_sent_part(message_id) -> bool:
+        # عقد send_long: on_part بيستقبل message_id (int) مش كائن الرسالة.
+        if _valid_telegram_message_id(message_id):
+            sent_message_ids.append(message_id)
+        return True
+
     try:
-        await send_long(chat_id, reply, context.bot)
+        await send_long(chat_id, reply, context.bot, on_part=_collect_sent_part)
     except (TelegramError, asyncio.TimeoutError) as exc:
         # OHB2-WP-03 (NEW-DEF-04): فشل تسليم الرد الكامل (فشل عرض) ⇒ failed_transient.
         log.warning("تعذّر إرسال الرد الكامل (%s)", type(exc).__name__)
+        # أجزاء وصلت فعلًا قبل الفشل ⇒ تُتتبّع برضه عشان التنظيف ما يسيبهاش يتيمة.
+        if sent_message_ids:
+            _full_reply_message_registry(context).setdefault(
+                (chat_id, conversation_id), []
+            ).extend(sent_message_ids)
         mark_display_failed(update, context, "full_reply_display_failed")
         return
+    if sent_message_ids:
+        _full_reply_message_registry(context).setdefault(
+            (chat_id, conversation_id), []
+        ).extend(sent_message_ids)
     mark_explicitly_ignored(update, context)
 
 
@@ -3796,6 +3927,13 @@ async def _send_prompt(
         return False
     # TASK 55 (C): ترتيب القايمة بيتغيّر بعد البرومت ⇒ نبطّل كاش القايمة.
     context.bot_data.pop("list_cache", None)
+    # OHB2-CHAT-NEW-PROMPT-ASYNC-OLD-REPLY-CLEANUP: البرومبت اتقبل بثبات خلاص ⇒
+    # جدولة حذف الرد القديم (الداشبورد + «عرض كامل») كمهمة غير حاجبة. الدالة لا
+    # تنتظر ولا ترفع: أي فشل جدولة/حذف لا يمسّ الإرسال.
+    _schedule_old_reply_cleanup(
+        context, chat_id, conversation_id,
+        exclude_ids=(getattr(message, "message_id", None),),
+    )
     # OHB2-R3: مفيش إقرار لكل رسالة/جزء. الدفعة بتتجمّع 2 ثانية وبعدها بيتبعت
     # **تأكيد واحد عابر** ("تم الإرسال بنجاح") بعد تأكيد التسليم الفعلي، وبيتحذف فورًا.
     worker = context.bot_data.get("outbox_worker")
